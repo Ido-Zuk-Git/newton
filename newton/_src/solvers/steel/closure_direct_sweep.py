@@ -430,6 +430,10 @@ def allocate_row_offset_rows(solver) -> None:
     """
     buf = solver._closure_direct_sparse
     size, M, R0 = buf.size, buf.M_D, buf.R0
+    if solver._has_drive_rows:
+        # Rows are laid out [drives][mimic][connect]...: the drive rows come first, so the factored rows are not the
+        # world's leading rows.
+        raise NotImplementedError("closure_sweep_row_offset does not support drive_mode='rows'")
     if R0 >= M:
         raise ValueError(
             f"closure_sweep_row_offset: {R0} factored rows leave no row of articulation_constraint_max={M}"

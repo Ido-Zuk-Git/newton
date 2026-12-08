@@ -6210,14 +6210,19 @@ def _four_bar_drop(
     heights=None,
     nesterov_momentum=None,
     contact_warmstart=False,
+    model_setup=None,
+    **solver_kwargs,
 ):
     """Drop the floating four-bar; return the solver, the body origins [m] per step and the resting impulses.
 
     Per world: ``"contact"`` the last step's normal rows; ``"closure"`` the loop-closure rows and ``"parent_f"`` the
     ``body_parent_f`` [N, N m], each the median over the last ``rest`` steps. The loop is planar, so its out-of-plane
     closure row is nearly redundant with the hinges and a single step can carry an indeterminate self-stress.
+    ``model_setup`` edits the model before the solver is built; ``solver_kwargs`` go to :class:`SolverSteel`.
     """
     model = _build_landing_four_bar(device, worlds, heights)
+    if model_setup is not None:
+        model_setup(model)
     with kernel_overrides(overrides):
         solver = SolverSteel(
             model,
@@ -6227,6 +6232,7 @@ def _four_bar_drop(
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             nesterov_momentum=nesterov_momentum,
             contact_warmstart=contact_warmstart,
+            **solver_kwargs,
         )
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -6576,6 +6582,31 @@ def test_sparse_direct_contact_sweep_follows_the_serial_sweep_per_step(test, dev
             test.assertLess(parent_f, 2.0e-3, msg=msg)
             test.assertLess(far, 2.0e-2, msg=msg)
             test.assertLess(near, 5.0e-2 * far, msg=msg)
+
+
+def test_sparse_direct_sweep_drive_rows_match_the_serial_sweep(test, device):
+    """sweep: PGS drive rows (``drive_mode="rows"``) on the looped mechanism follow the serial sweep.
+
+    A drive row's update is precomputed from its unit response, the row diagonal; on the mechanism that is
+    ``J K^-1 J^T``, which the direct solve adds after the factor, so the descriptors are formed after it (formed from
+    the stage-4 diagonal, the mechanism's drive rows saw no response and the four-bar ended 0.4 m off). Without the
+    implicit drive terms on ``H``'s diagonal this planar loop's factor at eps 1e-4 meets pivots between 1e-5 and
+    1e-4 of ``K_jj``, so the pivot floor is lowered to keep the pivot shift off. Against 256 serial iterations
+    (RTX PRO 6000): 0.38 mm through the landing, 0.09 mm at rest. The row offset needs the factored rows first and
+    refuses drive rows, which lead every world's rows.
+    """
+    _, serial, serial_last = _four_bar_drop(device, {}, iterations=256, drive_mode="rows")
+    overrides = {**_SPARSE_SWEEP, "closure_direct_contact_sweeps": 64, "closure_direct_pivot_floor": 1.0e-5}
+    solver, bodies, last = _four_bar_drop(device, overrides, iterations=2, drive_mode="rows")
+    test.assertTrue(solver._has_drive_rows)
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    _assert_landing_matches(test, bodies, last, serial, serial_last, 1.0e-3, 2.0e-4)
+    model = _build_landing_four_bar(device)
+    with (
+        kernel_overrides({**_SPARSE_SWEEP, "closure_sweep_row_offset": True}),
+        test.assertRaisesRegex(NotImplementedError, "closure_sweep_row_offset does not support drive_mode='rows'"),
+    ):
+        SolverSteel(model, iterations=2, articulation_constraint_max=256, drive_mode="rows")
 
 
 def test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction(test, device):
@@ -8314,6 +8345,7 @@ for _name in (
     "test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor",
     "test_sparse_direct_contact_sweep_matches_the_serial_sweep",
     "test_sparse_direct_contact_sweep_follows_the_serial_sweep_per_step",
+    "test_sparse_direct_sweep_drive_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
@@ -8343,6 +8375,7 @@ for _name in (
     "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_sweep_matches_the_serial_sweep",
+    "test_sparse_direct_sweep_drive_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_sweep_row_offset_matches_the_full_layout",

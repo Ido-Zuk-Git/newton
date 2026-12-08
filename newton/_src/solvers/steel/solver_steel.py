@@ -10316,6 +10316,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if buf.row_offset:
             closure_direct_sweep.launch_check_row_offset(self)
         closure_direct_sparse.launch_solve(self, rhs, iterations, self._closure_direct_dt)
+        if self._has_drive_rows:
+            # The diagonal now holds the mechanism's J K^-1 J^T: the drive rows' unit responses.
+            self._launch_drive_desc(self._closure_direct_dt)
         sweeps = self._closure_ds_contact_sweeps
         if not self._ds_contacts_present or sweeps <= 0:
             return
@@ -11729,6 +11732,32 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
 
+    def _launch_drive_desc(self, dt: float) -> None:
+        """Precompute every PGS drive row's impulse update from its unit response (the row diagonal)."""
+        wp.launch(
+            compute_physx_pgs_drive_desc,
+            dim=self._world_count * self._articulation_constraint_max,
+            inputs=[
+                self._constraint_count,
+                self._articulation_constraint_max,
+                self._row_type,
+                self._diag,
+                self._target_velocity,
+                self._drive_stiffness,
+                self._drive_damping,
+                self._drive_geom_error,
+                self._drive_max_force,
+                dt,
+            ],
+            outputs=[
+                self._drive_target_vel_bias,
+                self._drive_vel_multiplier,
+                self._drive_impulse_multiplier,
+                self._drive_max_impulse,
+            ],
+            device=self.model.device,
+        )
+
     def _contact_stream(self, contacts: Contacts | None) -> int:
         """Return the warm-start stream id of a contact buffer; 0 for no contacts."""
         if contacts is None:
@@ -11824,30 +11853,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._diag, self._rhs, self._row_w, self._impulses],
             device=model.device,
         )
-        if self._has_drive_rows:
-            wp.launch(
-                compute_physx_pgs_drive_desc,
-                dim=self._world_count * self._articulation_constraint_max,
-                inputs=[
-                    self._constraint_count,
-                    self._articulation_constraint_max,
-                    self._row_type,
-                    self._diag,
-                    self._target_velocity,
-                    self._drive_stiffness,
-                    self._drive_damping,
-                    self._drive_geom_error,
-                    self._drive_max_force,
-                    dt,
-                ],
-                outputs=[
-                    self._drive_target_vel_bias,
-                    self._drive_vel_multiplier,
-                    self._drive_impulse_multiplier,
-                    self._drive_max_impulse,
-                ],
-                device=model.device,
-            )
+        if self._has_drive_rows and not (self._closure_ds_active and self._closure_ds_sweep):
+            # "sweep": the drive rows' unit responses include the mechanism's J K^-1 J^T, which the direct solve
+            # adds to the diagonal later; the descriptors are formed there (_launch_ds_regular_sweep).
+            self._launch_drive_desc(dt)
         if self._has_free_rigid_bodies:
             self._mf_pgs_setup(state_aug, dt)
             if self._mf_rows_possible:
@@ -18020,9 +18029,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ("rod joints", self._rod_material is not None),
                 # The immediate colors replace the sweep.
                 ("solve_mode='colored'", self._color_immediate),
-                # Built and run, but they diverge from the serial sweep (not traced): PGS drive rows refactor K with
-                # the pivot shift every step; joint velocity-limit rows drift the landing four-bar away.
-                ("drive_mode='rows'", self._has_drive_rows),
                 ("joint velocity limits", self._enable_joint_velocity_limits),
             )
             if enabled
