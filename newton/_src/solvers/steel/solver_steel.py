@@ -18056,26 +18056,54 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _check_ds_sweep_support(self) -> None:
         """Reject what ``closure_direct_contacts="sweep"`` does not run: other response paths and solve schedules.
 
-        The regular rows and their sweep are Steel's own, so the row features of the immediate dense path work; what
-        is rejected replaces that path or splits its sweep (the direct solve runs once per solve, before one sweep).
+        The regular rows and their sweep are Steel's own, so the row features of the immediate dense path work
+        (including contact compliance, adhesion and the velocity-only iterations); what is rejected replaces that path
+        or splits its sweep (the direct solve runs once per solve, before one sweep). Each entry names its reason.
         """
         unsupported = [
             name
             for name, enabled in (
-                ("the sparse mass matrix", self._sparse_mass_matrix_active),
-                ("bilateral pre-elimination", self._preelim_active),
-                ("the paired response", self._paired_response_primary_size is not None),
-                ("the sparse-diagonal contact solve", self._sparse_diagonal_contact_solve),
-                ("articulated_contact_response='propagation'", self._propagation_active),
-                (f"row_schedule={self._row_schedule!r}", self._row_schedule != "interleaved"),
-                ("rod joints", self._rod_material is not None),
-                # The immediate colors replace the sweep.
-                ("solve_mode='colored'", self._color_immediate),
+                # Automatic choices that need a model without loop-closing joints (or, for the paired response, a
+                # group other than the mechanism's), so a sweep-mode model never selects them; kept as guards.
+                (
+                    "the sparse mass matrix (its sparse sweep replaces the regular row sweep)",
+                    self._sparse_mass_matrix_active,
+                ),
+                (
+                    "the paired response (it writes the mechanism's H^-1 J^T and diagonal the factor replaces)",
+                    self._paired_response_primary_size is not None,
+                ),
+                (
+                    "the sparse-diagonal contact solve (it replaces the regular row sweep)",
+                    self._sparse_diagonal_contact_solve,
+                ),
+                (
+                    "bilateral pre-elimination (the closure factor already eliminates the loop-closure rows; "
+                    "pre-eliminated mimic rows would project with H^-1, not the factor: use "
+                    "closure_direct_mimic='factor' instead)",
+                    self._preelim_active,
+                ),
+                (
+                    "articulated_contact_response='propagation' (its contact responses come from the articulated-"
+                    "body propagation through H^-1, not from dense rows the factor can correct; it would need a "
+                    "closure-corrected propagation: use 'immediate')",
+                    self._propagation_active,
+                ),
+                (
+                    f"row_schedule={self._row_schedule!r} (the direct solve precedes one interleaved sweep; the "
+                    "schedule would need row-phase variants of the factored-row-skipping sweep: use 'interleaved')",
+                    self._row_schedule != "interleaved",
+                ),
+                ("rod joints (the direct solve takes no rod materials)", self._rod_material is not None),
+                (
+                    "solve_mode='colored' (the immediate colors would replace the sweep: use 'serial')",
+                    self._color_immediate,
+                ),
             )
             if enabled
         ]
         if unsupported:
-            raise NotImplementedError(f"closure_direct_contacts='sweep' does not support {', '.join(unsupported)}")
+            raise NotImplementedError(f"closure_direct_contacts='sweep' does not support {'; '.join(unsupported)}")
 
     def _check_ds_compact_support(self) -> None:
         """Reject the contact options the sparse direct solve's compact contact rows do not implement.
