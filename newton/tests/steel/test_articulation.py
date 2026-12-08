@@ -7853,6 +7853,235 @@ def test_packed_contact_sweep_sizes_shared_memory_from_the_device(test, device):
             test.assertEqual(closure_direct_compact.worlds_per_warp(buf.D, buf.C, 65536, dev), 4)
 
 
+def _general_sweep_run(device, model, overrides, G, iterations=2, steps=180, rows=64, matching=False, **kw):
+    """Step ``model`` with ``general_sweep_worlds_per_warp=G``; return the solver, the per-step body poses and joint
+    velocities, the last dense and free-body impulses, and the grid of every general-sweep launch.
+
+    A general-sweep kernel carries ``worlds_per_warp``; its launches are recorded from ``wp.launch_tiled`` itself, so a
+    sweep that ignores the packing fails the caller's launch check even when its results match.
+    """
+    launches = []
+    launch_tiled = wp.launch_tiled
+
+    def recorded(kernel, *a, **k):
+        if hasattr(kernel, "worlds_per_warp"):
+            launches.append((kernel.worlds_per_warp, list(k["dim"] if "dim" in k else a[0])))
+        return launch_tiled(kernel, *a, **k)
+
+    with kernel_overrides({**overrides, "general_sweep_worlds_per_warp": G}):
+        solver = SolverSteel(
+            model,
+            iterations=iterations,
+            update_mass_matrix_interval=1,
+            articulation_constraint_max=rows,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            **kw,
+        )
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    control = model.control()
+    pipe = newton.CollisionPipeline(model, contact_matching="latest" if matching else "disabled", deterministic=True)
+    contacts = pipe.contacts()
+    trajectory = []
+    with mock.patch.object(wp, "launch_tiled", recorded):
+        for _ in range(steps):
+            state_0.clear_forces()
+            pipe.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+            state_0, state_1 = state_1, state_0
+            trajectory.append(np.concatenate([state_0.body_q.numpy().ravel(), state_0.joint_qd.numpy()]))
+    impulses = (solver._impulses.numpy(), solver._mf_impulses.numpy())
+    return solver, np.asarray(trajectory), impulses, launches
+
+
+def _limited_four_bar(device, worlds, heights):
+    """The landing four-bar with crank limits that the landing reaches and joint friction on its tree joints."""
+    model = _build_landing_four_bar(device, worlds, heights)
+    in_tree = (model.joint_articulation.numpy() >= 0) & (model.joint_type.numpy() != newton.JointType.FREE)
+    model.joint_friction.assign(np.where(np.repeat(in_tree, np.diff(model.joint_qd_start.numpy())), 0.05, 0.0))
+    q, q_start, qd_start = model.joint_q.numpy(), model.joint_q_start.numpy(), model.joint_qd_start.numpy()
+    lower, upper = model.joint_limit_lower.numpy(), model.joint_limit_upper.numpy()
+    for j in np.flatnonzero(in_tree & (model.joint_type.numpy() == newton.JointType.REVOLUTE)):
+        lower[qd_start[j]], upper[qd_start[j]] = q[q_start[j]] - 0.25, q[q_start[j]] + 0.12
+    model.joint_limit_lower.assign(lower)
+    model.joint_limit_upper.assign(upper)
+    return model
+
+
+def _box_stack(device, worlds, pendulum=False):
+    """Four free boxes stacked on the ground per world, each world's stack offset and dropped from its own height;
+    ``pendulum`` adds a world-hinged two-link pendulum beside each stack, clear of it and of the ground."""
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(density=500.0, mu=0.6, gap=0.01)
+    for w in range(worlds):
+        builder.begin_world()
+        if pendulum:
+            links = [builder.add_link(mass=0.2, inertia=wp.mat33(np.eye(3) * 1.0e-3)) for _ in range(2)]
+            joints = [
+                builder.add_joint_revolute(
+                    -1,
+                    links[0],
+                    axis=wp.vec3(0.0, 1.0, 0.0),
+                    parent_xform=wp.transform(wp.vec3(1.0, 0.0, 1.5), wp.quat_identity()),
+                    child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()),
+                ),
+                builder.add_joint_revolute(
+                    links[0],
+                    links[1],
+                    axis=wp.vec3(0.0, 1.0, 0.0),
+                    parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.2), wp.quat_identity()),
+                    child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()),
+                ),
+            ]
+            builder.add_articulation(joints)
+        for level in range(4):
+            box = builder.add_body(
+                xform=wp.transform(
+                    wp.vec3(0.01 * level - 0.015 * w, 0.0, 0.055 + 0.105 * level + 0.02 * w),
+                    wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.1 * level),
+                )
+            )
+            builder.add_shape_box(box, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+        builder.end_world()
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.6, gap=0.01))
+    return builder.finalize(device=device)
+
+
+def test_packed_general_sweep_matches_one_world_per_warp(test, device):
+    """The general sweep with several worlds per warp computes, bit for bit, what one world per warp computes.
+
+    Six landing four-bars start at different heights, so warp mates differ in contact count and some have none while
+    others sweep; at 4 worlds per warp the second warp holds two worlds. A packed world's lane keeps the partial sums
+    of the one-world lanes it stands for and folds them in the one-world butterfly's order, so the sums, and with them
+    the trajectories, joint velocities and impulses, are identical at 2, 4 and 8 worlds per warp (16, 8 and 4 lanes
+    for 9 DOFs): with the direct solve's "sweep" mode (plain; Nesterov with contact warm start and the row offset)
+    and on Steel's default serial path (plain; Nesterov with joint limits and joint friction). Every general-sweep
+    launch covers ``ceil(6 / G)`` warps.
+    """
+    heights = [0.0, 0.15, 0.03, 0.3, 0.08, 0.2]
+    sweep = {**_SPARSE_SWEEP, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
+    cases = (
+        ("sweep", _build_landing_four_bar, sweep, {}),
+        (
+            "sweep_nesterov_warmstart_row_offset",
+            _build_landing_four_bar,
+            {**sweep, "closure_direct_contact_sweeps": 8, "closure_sweep_row_offset": True},
+            {"nesterov_momentum": True, "contact_warmstart": True, "matching": True},
+        ),
+        ("serial", _build_landing_four_bar, {}, {"iterations": 8}),
+        (
+            "serial_nesterov_limits_friction",
+            _limited_four_bar,
+            {},
+            {"iterations": 8, "nesterov_momentum": True, "enable_joint_limits": True, "enable_joint_friction": True},
+        ),
+    )
+    for name, build, overrides, kw in cases:
+        with test.subTest(case=name):
+            _, reference, reference_impulses, launches = _general_sweep_run(
+                device, build(device, 6, heights), overrides, 1, **kw
+            )
+            test.assertTrue(launches)
+            test.assertTrue(all(dim == [6] for _, dim in launches))
+            test.assertTrue(np.isfinite(reference).all())
+            for G in (2, 4, 8):
+                solver, traj, impulses, launches = _general_sweep_run(
+                    device, build(device, 6, heights), overrides, G, **kw
+                )
+                test.assertEqual(solver._mfgs_worlds_per_warp, G)
+                test.assertTrue(launches)
+                test.assertEqual({(g, d[0]) for g, d in launches}, {(G, -(-6 // G))}, msg=f"{name} G={G}")
+                np.testing.assert_array_equal(traj, reference, err_msg=f"{name} G={G}")
+                for a, b in zip(impulses, reference_impulses, strict=True):
+                    np.testing.assert_array_equal(a, b, err_msg=f"{name} G={G}")
+
+
+def test_packed_general_sweep_matches_with_free_bodies(test, device):
+    """Free-body rows span 12 lanes of their world, so the general sweep packs at most 2 worlds per warp beside them.
+
+    The four-bar with a second articulation and a free box in the direct solve's "sweep" mode (3 worlds: the second
+    warp holds one), and a stack of free boxes on Steel's default serial path (5 worlds), are identical at 2 worlds per
+    warp; 4 raises at construction, and so does any packing beside the articulation-local solve fast path (the box
+    stack with a contact-free pendulum per world), whose general sweep keeps one world per warp.
+    """
+    sweep = {**_SPARSE_SWEEP, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
+    cases = (
+        ("sweep_paddle_and_box", lambda: _build_landing_four_bar_with_paddle(device, 3), sweep, 3, 64),
+        ("serial_box_stack", lambda: _box_stack(device, 5), {}, 5, 64),
+    )
+    for name, build, overrides, worlds, rows in cases:
+        with test.subTest(case=name):
+            _, reference, reference_impulses, _ = _general_sweep_run(device, build(), overrides, 1, rows=rows)
+            solver, traj, impulses, launches = _general_sweep_run(device, build(), overrides, 2, rows=rows)
+            test.assertTrue(solver._mf_rows_possible)
+            test.assertEqual({(g, d[0]) for g, d in launches}, {(2, -(-worlds // 2))})
+            test.assertGreater(np.abs(reference_impulses[1]).max(), 0.0)
+            np.testing.assert_array_equal(traj, reference, err_msg=name)
+            for a, b in zip(impulses, reference_impulses, strict=True):
+                np.testing.assert_array_equal(a, b, err_msg=name)
+            with (
+                test.assertRaisesRegex(ValueError, "free-body rows need 12 lanes"),
+                kernel_overrides({**overrides, "general_sweep_worlds_per_warp": 4}),
+            ):
+                SolverSteel(build(), articulation_constraint_max=rows)
+    with kernel_overrides({"general_sweep_worlds_per_warp": "auto"}):
+        local = SolverSteel(_box_stack(device, 5, pendulum=True), articulation_constraint_max=64)
+    test.assertTrue(local._local_internal_fast_path)
+    test.assertEqual(local._mfgs_worlds_per_warp, 1)
+    with (
+        test.assertRaisesRegex(ValueError, "articulation-local solve"),
+        kernel_overrides({"general_sweep_worlds_per_warp": 2}),
+    ):
+        SolverSteel(_box_stack(device, 5, pendulum=True), articulation_constraint_max=64)
+
+
+def test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants(test, device):
+    """An explicit ``general_sweep_worlds_per_warp`` must fit the block's shared memory and a packed variant.
+
+    G worlds take G slices of the sweep's shared arrays: at 256 rows, with resident row metadata and the friction-pair
+    cache, a world needs about 7 KiB, so 8 worlds do not fit the 48 KiB static limit. Contact torsion, the other friction modes and the row-phase schedules keep one world
+    per warp ("auto" picks 1 there) and raise on an explicit G, as does a G that is not a power of two dividing 16.
+    "auto" keeps one world per warp at small world counts and packs only once the warps no longer fit on the device.
+    """
+    from newton._src.solvers.steel import solver_steel  # noqa: PLC0415
+
+    model = _build_landing_four_bar(device)
+
+    def build(G, **kw):
+        with kernel_overrides({"general_sweep_worlds_per_warp": G}), warnings.catch_warnings():
+            if "friction_mode" in kw:
+                # The bisection modes warn about this scene's friction at construction; only G is checked here.
+                warnings.simplefilter("ignore", newton.NewtonWarning)
+            return SolverSteel(model, iterations=2, articulation_constraint_max=256, **kw)
+
+    test.assertEqual(build(4)._mfgs_worlds_per_warp, 4)
+    test.assertEqual(build("auto")._mfgs_worlds_per_warp, 1)
+    for G in (3, 32):
+        with test.assertRaisesRegex(ValueError, "general_sweep_worlds_per_warp must be"):
+            build(G)
+    with test.assertRaisesRegex(ValueError, "shared memory"):
+        build(8)
+    for kw, reason in (
+        ({"friction_mode": "bisection"}, "friction_mode"),
+        ({"row_schedule": "phased"}, "row phases"),
+    ):
+        test.assertEqual(build("auto", **kw)._mfgs_worlds_per_warp, 1)
+        with test.assertRaisesRegex(ValueError, reason):
+            build(2, **kw)
+
+    # 9 DOFs, 1 KiB per world: one world per warp while 20 warps per SM hold them all, then packed while at least 18
+    # packed blocks stay resident per SM (5 KiB blocks: 20; 9 KiB: 11).
+    def auto(worlds, sm_count=188, max_worlds=16):
+        return solver_steel._auto_mfgs_worlds_per_warp(
+            9, 1024, worlds, sm_count, max_worlds=max_worlds, max_block_bytes=48 * 1024
+        )
+
+    test.assertEqual(auto(20 * 188), 1)
+    test.assertEqual(auto(65536), 4)
+    test.assertEqual(auto(65536, max_worlds=2), 2)
+    test.assertEqual(auto(65536, sm_count=0), 1)
+
+
 class TestSteelRevoluteLoop(unittest.TestCase):
     pass
 
@@ -7942,6 +8171,9 @@ for _name in (
     "test_dense_direct_closure_solve_stores_only_the_fill_pattern",
     "test_dense_direct_closure_solve_is_chosen_by_factor_size_and_world_count",
     "test_packed_contact_sweep_matches_the_unpacked_sweep",
+    "test_packed_general_sweep_matches_one_world_per_warp",
+    "test_packed_general_sweep_matches_with_free_bodies",
+    "test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants",
     "test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts",
     "test_packed_contact_sweep_sizes_shared_memory_from_the_device",
 ):
