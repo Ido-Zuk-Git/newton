@@ -18061,8 +18061,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         unsupported = [
             name
             for name, enabled in (
-                # Automatic choices that need a model without loop-closing joints (or, for the paired response, a
-                # group other than the mechanism's), so a sweep-mode model never selects them; kept as guards.
+                # Never reached with the sweep mode's loop closures, kept as guards: the sparse mass matrix and the
+                # sparse-diagonal solve are chosen only without loop-closing joints, the paired response only for a
+                # group other than the mechanism's, and the constructor rejects loop-closing joints with propagation.
                 (
                     "the sparse mass matrix (its sparse sweep replaces the regular row sweep)",
                     self._sparse_mass_matrix_active,
@@ -18076,16 +18077,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._sparse_diagonal_contact_solve,
                 ),
                 (
-                    "bilateral pre-elimination (the closure factor already eliminates the loop-closure rows; "
-                    "pre-eliminated mimic rows would project with H^-1, not the factor: use "
-                    "closure_direct_mimic='factor' instead)",
-                    self._preelim_active,
-                ),
-                (
                     "articulated_contact_response='propagation' (its contact responses come from the articulated-"
                     "body propagation through H^-1, not from dense rows the factor can correct; it would need a "
                     "closure-corrected propagation: use 'immediate')",
                     self._propagation_active,
+                ),
+                (
+                    "bilateral pre-elimination (the closure factor already eliminates the loop-closure rows; "
+                    "pre-eliminated mimic rows would project with H^-1, not the factor: use "
+                    "closure_direct_mimic='factor' instead)",
+                    self._preelim_active,
                 ),
                 (
                     f"row_schedule={self._row_schedule!r} (the direct solve precedes one interleaved sweep; the "
