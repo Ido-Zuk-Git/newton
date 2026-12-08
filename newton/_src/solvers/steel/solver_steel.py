@@ -9602,6 +9602,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mfgs_pair_cache = False
         self._mfgs_torsion_links = False
         self._mfgs_torsion_link_rows = None
+        self._mfgs_worlds_per_warp = 1
         self._init_propagation_kernels(model)
         triples = self._sparse_diagonal_contact_triples
         self._mark_independent_sparse_contact_candidates_kernel = (
@@ -9714,6 +9715,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 symmetric_momentum=self._symmetric_momentum,
             )
             self._mf_gs_row_phases = row_phases
+            self._mfgs_worlds_per_warp = self._resolve_mfgs_worlds_per_warp(
+                model, mfgs_dims, mfgs_metadata, row_phases=row_phases
+            )
             split_momentum = self._nesterov_momentum and (self._propagation_active or self._row_schedule == "phased")
             if split_momentum:
                 self._setup_split_momentum(model)
@@ -9741,7 +9745,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     phase: self._pgs_solve_mf_gs_kernel_for_phase(row_phase=phase) for phase in phases
                 }
             else:
-                self._pgs_solve_mf_gs_kernels = {0: self._pgs_solve_mf_gs_kernel_for_phase()}
+                self._pgs_solve_mf_gs_kernels = {
+                    0: self._pgs_solve_mf_gs_kernel_for_phase(worlds_per_warp=self._mfgs_worlds_per_warp)
+                }
             if model.device.is_cuda:
                 self._pgs_solve_mf_gs_kernel = next(iter(self._pgs_solve_mf_gs_kernels.values()))
             self._init_local_solve_kernels(device_arch, mf_rows)
@@ -9844,6 +9850,66 @@ class SolverSteel(SolverBase, CouplingInterface):
         ):
             return
         self._contact_unit_sweep = ContactUnitSweep(self)
+
+    def _resolve_mfgs_worlds_per_warp(
+        self, model: Model, mfgs_dims: tuple[int, int, int], mfgs_metadata: dict, *, row_phases: bool
+    ) -> int:
+        """Worlds per warp ``G`` of the general sweep (kernel override ``general_sweep_worlds_per_warp``).
+
+        ``"auto"`` (the default) packs only the variants :func:`_get_pgs_solve_mf_gs_kernel` packs and only once the
+        one-world warps no longer fit on the device at once (:func:`_auto_mfgs_worlds_per_warp`); a packed world
+        computes bit for bit what a one-world warp computes. An explicit ``G`` the variant or shared memory does not
+        allow raises :class:`ValueError`.
+        """
+        request = self._kernel_overrides.get("general_sweep_worlds_per_warp", "auto")
+        explicit = request != "auto"
+        if explicit and int(request) not in _MFGS_WORLDS_PER_WARP_CHOICES:
+            raise ValueError(
+                f"general_sweep_worlds_per_warp must be 'auto' or one of {_MFGS_WORLDS_PER_WARP_CHOICES}, got {request!r}"
+            )
+        blocked = {
+            "a CPU device": not model.device.is_cuda,
+            "row phases (row_schedule or propagation)": row_phases,
+            "the paired factor-coordinate solve": self._paired_factor_coordinates,
+            "the articulation-local solve fast path": self._local_internal_fast_path,
+            "contact torsion": self._contact_torsion_enabled,
+            "free-rigid angular friction rows": self._free_rigid_angular_rows,
+            f"friction_mode={self._friction_mode!r}": self._friction_mode != "fixed_normal",
+        }
+        reasons = [name for name, on in blocked.items() if on]
+        # Free-body rows span lanes 0-11 of their world.
+        max_G = 32 // _MFGS_FREE_BODY_ROW_LANES if self._mf_rows_possible else max(_MFGS_WORLDS_PER_WARP_CHOICES)
+        world_bytes = _mfgs_block_shared_bytes(*mfgs_dims, **mfgs_metadata, pair_cache=self._mfgs_pair_cache)
+        world_bytes -= _MFGS_TILE_SHARED_STORAGE_BYTES
+        smem = min(
+            int(getattr(model.device, "max_shared_memory_per_block", 0)) or _STATIC_SHARED_MEMORY_BYTES,
+            _STATIC_SHARED_MEMORY_BYTES,
+        )
+        if explicit:
+            G = int(request)
+            if G > 1 and reasons:
+                raise ValueError(f"general_sweep_worlds_per_warp={G} is not supported with {', '.join(reasons)}")
+            if G > max_G:
+                raise ValueError(
+                    f"general_sweep_worlds_per_warp={G}: free-body rows need {_MFGS_FREE_BODY_ROW_LANES} lanes per world "
+                    f"(at most {max_G} worlds per warp)"
+                )
+            if G > 1 and _MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes > smem:
+                raise ValueError(
+                    f"general_sweep_worlds_per_warp={G}: the general sweep needs "
+                    f"{_MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes} bytes of shared memory, {smem} allowed"
+                )
+            return G
+        if reasons:
+            return 1
+        return _auto_mfgs_worlds_per_warp(
+            self._max_world_dofs,
+            world_bytes,
+            self._world_count,
+            int(getattr(model.device, "sm_count", 0) or 0),
+            max_worlds=max_G,
+            max_block_bytes=smem,
+        )
 
     def _allocate_mf_gs_momentum_scratch(self) -> None:
         mf_rows = self._mf_meta_packed.shape[1] // 4
@@ -10251,11 +10317,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             closure_direct_sweep.launch_warmstart(self)
         if self._ds_sweep_kernel is None:
             self._ds_sweep_kernel = self._pgs_solve_mf_gs_kernel_for_phase(
-                skip_factored_rows=True, world_rows=(buf.M_D - buf.row_offset) if buf.row_offset else None
+                skip_factored_rows=True,
+                world_rows=(buf.M_D - buf.row_offset) if buf.row_offset else None,
+                worlds_per_warp=self._mfgs_worlds_per_warp,
             )
         wp.launch_tiled(
             self._ds_sweep_kernel,
-            dim=[self._world_count],
+            dim=[-(-self._world_count // self._mfgs_worlds_per_warp)],
             inputs=[
                 self._mfgs_torsion_link_rows,
                 *self._mf_gs_inputs(rhs),
@@ -18021,7 +18089,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._pgs_solve_mf_gs_kernels[row_phase] = kernel
         wp.launch_tiled(
             kernel,
-            dim=[self._world_count],
+            dim=[-(-self._world_count // kernel.worlds_per_warp)],
             inputs=[
                 *owner,
                 self._mfgs_torsion_link_rows,
@@ -22089,10 +22157,12 @@ def _get_pgs_solve_mf_gs_kernel(
     symmetric_momentum: bool = False,
     skip_factored_rows: bool = False,
     world_rows: int | None = None,
+    worlds_per_warp: int = 1,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
-    One warp (32 threads) solves one world. Every iteration sweeps, in order:
+    One warp (32 threads) solves one world, or ``worlds_per_warp`` worlds on ``32 / worlds_per_warp`` lanes each
+    (:func:`_pack_mf_gs_worlds`). Every iteration sweeps, in order:
 
     1. the dense rows (joint drives, mimic and connect rows, joint limits, contacts and
        friction of articulated bodies): a warp-parallel ``J v`` over the world's ``D``
@@ -22175,7 +22245,29 @@ def _get_pgs_solve_mf_gs_kernel(
             rows and starts at the first row it would solve (:func:`_skip_leading_factored_rows`).
         world_rows: Rows the world J / Y buffers store per world (default ``max_constraints``); fewer with the
             direct solve's row offset, whose factored leading rows are not stored.
+        worlds_per_warp: Worlds ``G`` each warp solves, each on ``32 / G`` lanes with its own lane mask and shared
+            memory slice (:func:`_pack_mf_gs_worlds`). Every reduction keeps the one-world warp's 32 partial sums
+            and their butterfly order, so the results are bitwise those of ``G = 1``. Free-body rows need 12 lanes
+            (``G <= 2``); the interleaved fixed-normal sweep without contact torsion is the only packed variant.
     """
+    G = int(worlds_per_warp)
+    if G not in _MFGS_WORLDS_PER_WARP_CHOICES:
+        raise ValueError(f"worlds_per_warp must be one of {_MFGS_WORLDS_PER_WARP_CHOICES}, got {worlds_per_warp}")
+    if G > 1:
+        unpacked = {
+            "row_phases": row_phases,
+            "factor_coordinates": factor_coordinates,
+            "skip_local_internal_worlds": skip_local_internal_worlds,
+            "split_phases_only": split_phases_only,
+            "contact_torsion": contact_torsion,
+            "free_rigid_angular_friction": free_rigid_angular_friction,
+            "friction_mode != 'fixed_normal'": friction_mode != "fixed_normal",
+        }
+        blocked = [name for name, on in unpacked.items() if on]
+        if blocked:
+            raise ValueError(f"worlds_per_warp={G} is not supported with {', '.join(blocked)}")
+    # Lanes per world.
+    L = 32 // G
     if free_rigid_angular_friction and (friction_mode != "fixed_normal" or factor_coordinates):
         raise ValueError("free-rigid angular friction rows require the fixed-normal free-body solve")
     if fuse_vel_limits and not has_drive_rows:
@@ -22203,15 +22295,21 @@ def _get_pgs_solve_mf_gs_kernel(
     M_D = max_constraints
     M_MF = free_body_constraint_max
     D = max_world_dofs
-    ELEMS_PER_LANE = (D + 31) // 32
+    ELEMS_PER_LANE = (D + L - 1) // L
     # A rolling row's type (articulated rolling pairs on dense rows) needs the fourth type bit too.
     type_bits = _dense_meta_type_bits(joint_friction or articulated_rolling)
     type_mask = (1 << type_bits) - 1
 
     def lanes(template: str) -> str:
-        """Repeat a per-lane snippet for each strided DOF element of the lane."""
+        """Repeat a per-lane snippet for each strided DOF element of the lane.
+
+        ``{acc}`` names the partial sum of the element's lane in a one-world warp: element ``k`` of a packed world's
+        lane is element ``k // G`` of lane ``lane + (k % G) * L`` there (:func:`_pack_mf_gs_worlds`).
+        """
         return "\n".join(
-            template.replace("{k}", str(k)).replace("{d}", f"lane + {k * 32}" if k else "lane")
+            template.replace("{k}", str(k))
+            .replace("{d}", f"lane + {k * L}" if k else "lane")
+            .replace("{acc}", f"_{k % G}" if k % G else "")
             for k in range(ELEMS_PER_LANE)
         )
 
@@ -22226,23 +22324,23 @@ def _get_pgs_solve_mf_gs_kernel(
         "                if ({d} < " + str(D) + ") { pre_dJ_{k} = J_world.data[next_jy_base + {d}]; "
         "pre_dY_{k} = Y_world.data[next_jy_base + {d}]; }"
     )
-    dense_dot = lanes("            if ({d} < " + str(D) + ") my_sum += cur_dJ_{k} * s_v[{d}];")
+    dense_dot = lanes("            if ({d} < " + str(D) + ") my_sum{acc} += cur_dJ_{k} * s_v[{d}];")
     # A friction pair's sibling J v and cross term J_i Y_sib, with row i's J from the prefetch registers.
     dense_sib_dot = lanes(
         "                        if ({d} < "
         + str(D)
-        + ") sibling_residual += J_world.data[sib_row_base + {d}] * s_v[{d}];"
+        + ") sibling_residual{acc} += J_world.data[sib_row_base + {d}] * s_v[{d}];"
     )
     prologue_cross = lanes(
         "            if ({d} < "
         + str(D)
-        + ") cross += J_world.data[row_base + {d}] * Y_world.data[sib_row_base + {d}];"
+        + ") cross{acc} += J_world.data[row_base + {d}] * Y_world.data[sib_row_base + {d}];"
     )
     dense_pair_dot = lanes(
         "                    if ({d} < "
         + str(D)
-        + ") { sibling_residual += J_world.data[sib_row_base + {d}] * s_v[{d}]; "
-        "cross += cur_dJ_{k} * Y_world.data[sib_row_base + {d}]; }"
+        + ") { sibling_residual{acc} += J_world.data[sib_row_base + {d}] * s_v[{d}]; "
+        "cross{acc} += cur_dJ_{k} * Y_world.data[sib_row_base + {d}]; }"
     )
     dense_v_update = lanes("                if ({d} < " + str(D) + ") s_v[{d}] += cur_dY_{k} * delta_impulse;")
 
@@ -22773,6 +22871,8 @@ def _get_pgs_solve_mf_gs_kernel(
                 if symmetric_momentum
                 else "global_iter == friction_start_iteration"
             ),
+            lanes=L,
+            virtual_lanes=G,
         )
         momentum_init += declarations
         # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
@@ -23298,9 +23398,14 @@ def _get_pgs_solve_mf_gs_kernel(
     if skip_factored_rows:
         snippet = _skip_leading_factored_rows(snippet, D, symmetric_momentum=symmetric_momentum)
 
-    helpers = (
-        FRICTION_PAIR_CUDA
-        + """
+    if G > 1:
+        # The packed prologue defines the lane-mask helpers after the world's lanes.
+        snippet = _pack_mf_gs_worlds(snippet, G)
+        helpers = FRICTION_PAIR_CUDA
+    else:
+        helpers = (
+            FRICTION_PAIR_CUDA
+            + """
     // Each butterfly level adds the same pair as lane 0's down sweep, in either order, so every
     // lane ends with that sum and no broadcast is needed.
     auto warp_sum = [&](float value) {
@@ -23308,7 +23413,7 @@ def _get_pgs_solve_mf_gs_kernel(
         return value;
     };
 """
-    )
+        )
     snippet = snippet.replace("#if defined(__CUDA_ARCH__)", "#if defined(__CUDA_ARCH__)\n" + helpers, 1)
 
     name = _mf_gs_kernel_name(
@@ -23344,6 +23449,8 @@ def _get_pgs_solve_mf_gs_kernel(
         name += "_dsfactored"
     if world_rows:
         name += f"_wr{world_rows}"
+    if G > 1:
+        name += f"_g{G}"
     if skip_local_internal_worlds:
         return _mf_gs_skip_local_kernel(snippet, name + "_local")
 
@@ -23496,6 +23603,8 @@ def _get_pgs_solve_mf_gs_kernel(
     kernel = wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(pgs_solve_mf_gs)
     # The device function, for the fused latency loop.
     kernel.native = pgs_solve_mf_gs_native
+    # A launch covers ceil(worlds / worlds_per_warp) one-warp blocks.
+    kernel.worlds_per_warp = G
     return kernel
 
 
@@ -23600,6 +23709,180 @@ def _skip_leading_factored_rows(snippet: str, D: int, *, symmetric_momentum: boo
 """
     snippet = snippet[:start] + region + snippet[end:]
     return snippet.replace(head, scan + head, 1)
+
+
+# Worlds per warp of the general matrix-free sweep (``general_sweep_worlds_per_warp``): 32 / G lanes per world.
+_MFGS_WORLDS_PER_WARP_CHOICES = (1, 2, 4, 8, 16)
+# Lanes a free-body row spans: body A on lanes 0-5, body B on lanes 6-11.
+_MFGS_FREE_BODY_ROW_LANES = 12
+# The automatic G (:func:`_auto_mfgs_worlds_per_warp`); the residency model is sm_120's, like the compact sweep's.
+_MFGS_AUTO_WARPS_PER_SM = 20
+_MFGS_AUTO_MIN_LANES = 4
+_MFGS_AUTO_DOFS_PER_LANE = 4
+_MFGS_AUTO_MIN_RESIDENT_WARPS = 18
+_MFGS_SM_MAX_BLOCKS = 24
+_MFGS_SM_SHARED_MEMORY = 100 * 1024
+_MFGS_SM_SMEM_PER_BLOCK_RESERVED = 1024
+_MFGS_SM_SMEM_GRANULARITY = 128
+
+
+def _mfgs_resident_warps(block_bytes: int) -> int:
+    """One-warp sweep blocks of ``block_bytes`` shared memory that one SM holds at once (at most 24)."""
+    smem = -(-block_bytes // _MFGS_SM_SMEM_GRANULARITY) * _MFGS_SM_SMEM_GRANULARITY
+    return min(_MFGS_SM_MAX_BLOCKS, _MFGS_SM_SHARED_MEMORY // (smem + _MFGS_SM_SMEM_PER_BLOCK_RESERVED))
+
+
+def _auto_mfgs_worlds_per_warp(
+    dofs: int, world_bytes: int, worlds: int, sm_count: int, *, max_worlds: int, max_block_bytes: int
+) -> int:
+    """Worlds per warp of the general sweep when ``general_sweep_worlds_per_warp`` is ``"auto"``.
+
+    One world per warp gives each world the shortest sweep, so G stays 1 while the warps fit on the device at once
+    (``_MFGS_AUTO_WARPS_PER_SM`` per SM) and then doubles until they fit, within the caps: ``max_worlds``, at least
+    ``max(_MFGS_AUTO_MIN_LANES, dofs / _MFGS_AUTO_DOFS_PER_LANE)`` lanes per world, the block's shared memory
+    (``world_bytes`` per world) within ``max_block_bytes``, and at least ``_MFGS_AUTO_MIN_RESIDENT_WARPS`` packed blocks
+    resident per SM.
+
+    Args:
+        dofs: Response DOFs per world.
+        world_bytes: Shared memory [B] of one world's slice.
+        worlds: Number of worlds.
+        sm_count: Streaming multiprocessors of the device (0 if unknown: no packing).
+        max_worlds: Largest G the variant allows.
+        max_block_bytes: Shared memory [B] a block may declare.
+    """
+    if sm_count <= 0:
+        return 1
+    G = 1
+    while (
+        -(-worlds // G) > _MFGS_AUTO_WARPS_PER_SM * sm_count
+        and 2 * G <= max_worlds
+        and 32 // (2 * G) >= max(_MFGS_AUTO_MIN_LANES, dofs / _MFGS_AUTO_DOFS_PER_LANE)
+        and _MFGS_TILE_SHARED_STORAGE_BYTES + 2 * G * world_bytes <= max_block_bytes
+        and _mfgs_resident_warps(_MFGS_TILE_SHARED_STORAGE_BYTES + 2 * G * world_bytes) >= _MFGS_AUTO_MIN_RESIDENT_WARPS
+    ):
+        G *= 2
+    return G
+
+
+# Partial sums whose warp reductions a packed world splits by one-world lane (see :func:`_pack_mf_gs_worlds`).
+_MFGS_PARTIAL_SUMS = ("my_sum", "sibling_residual", "cross")
+
+
+def _mfgs_fold_source(G: int) -> str:
+    """Return ``fold``: the butterfly levels of a one-world warp that a packed lane's ``G`` partial sums cover.
+
+    Partial ``j`` of lane ``l`` is lane ``l + j * 32 / G`` of the one-world warp, so the levels with offsets 16 down to
+    ``32 / G`` pair partial ``j`` with ``j + w`` for ``w = G / 2, ..., 1``, in that order. The adds are ``__fadd_rn``:
+    a one-world warp receives each partial through a shuffle, rounded, so the compiler must not contract a partial's
+    last product into the fold (an FMA) here either.
+    """
+    args = ", ".join(f"float a{j}" for j in range(G))
+    steps = []
+    w = G // 2
+    while w:
+        steps.extend(f"a{j} = __fadd_rn(a{j}, a{j + w});" for j in range(w))
+        w //= 2
+    return f"    auto fold = [](  {args}) {{ {' '.join(steps)} return a0; }};\n"
+
+
+def _pack_mf_gs_worlds(snippet: str, G: int) -> str:
+    """Rewrite a one-world MF-GS snippet so each warp solves ``G`` worlds, each on ``L = 32 / G`` consecutive lanes.
+
+    World ``sub = threadIdx.x / L`` of block ``b`` is world ``b * G + sub``. Every sync, shuffle and ballot runs on
+    the world's lane mask, every lane stride becomes ``L``, ballots return the world's own ``L`` bits, and every
+    ``__shared__`` array gets one slice per world. Worlds past the end and worlds without rows return before any sync,
+    so the other worlds of the warp sweep, exit early and finish independently.
+
+    Bitwise results: lane ``l`` of a packed world holds what lanes ``l + j * L`` (``j < G``) hold in a one-world warp,
+    as ``G`` partial sums (element ``k`` of the lane goes to partial ``k % G``, ``{acc}`` in the generator), which
+    ``fold`` combines in the one-world butterfly's order before the ``L``-lane butterfly. Every other per-lane
+    operation acts on one element at a time, maximum reductions and integer sums are exact, and the row order is
+    unchanged, so a packed world computes bit for bit what the one-world warp computes.
+    """
+    L = 32 // G
+    prologue = "    const unsigned MASK = 0xFFFFFFFF;\n    int lane = threadIdx.x;\n"
+    if snippet.count(prologue) != 1:
+        raise RuntimeError("unexpected MF-GS prologue for world packing")
+    packed_prologue = f"""    // World ``sub`` of this warp owns lanes [sub * {L}, sub * {L} + {L}); every sync, shuffle and ballot stays on them.
+    const int sub = threadIdx.x / {L};
+    int lane = threadIdx.x - sub * {L};
+    const unsigned MASK = 0x{(1 << L) - 1:X}u << (sub * {L});
+    world = world * {G} + sub;
+    if (world >= world_constraint_count.shape[0]) return;
+    auto warp_sum = [&](float value) {{
+        for (int offset = {L // 2}; offset > 0; offset >>= 1) value += __shfl_xor_sync(MASK, value, offset);
+        return value;
+    }};
+    // The world's own ballot bits, lane 0 first.
+    auto wballot = [&](bool predicate) -> unsigned {{ return (__ballot_sync(MASK, predicate) & MASK) >> (sub * {L}); }};
+{_mfgs_fold_source(G)}"""
+    body = snippet.replace(prologue, "@@PROLOGUE@@\n", 1)
+
+    # Strided dot products outside the per-element templates: unroll them over the lane's elements, partial k % G.
+    def unroll(match: re.Match) -> str:
+        indent, dofs, var, expr = match.group(1), int(match.group(2)), match.group(3), match.group(4)
+        lines = []
+        for k in range((dofs + L - 1) // L):
+            d = f"(lane + {k * L})" if k else "lane"
+            acc = f"_{k % G}" if k % G else ""
+            term = re.sub(r"\bd\b", d, expr)
+            lines.append(f"{indent}if ({d} < {dofs}) {var}{acc} += {term};")
+        return "\n".join(lines)
+
+    body = re.sub(
+        r"( *)for \(int d = lane; d < (\d+); d \+= 32\) (" + "|".join(_MFGS_PARTIAL_SUMS) + r") \+= ([^;]+);",
+        unroll,
+        body,
+    )
+    for var in _MFGS_PARTIAL_SUMS:
+        extra = ", ".join(f"{var}_{j} = 0.0f" for j in range(1, G))
+        body = body.replace(f"float {var} = 0.0f;", f"float {var} = 0.0f, {extra};")
+        partials = ", ".join([var] + [f"{var}_{j}" for j in range(1, G)])
+        body = body.replace(f"warp_sum({var})", f"warp_sum(fold({partials}))")
+    if re.search(r"warp_sum\(\w+\)", body):
+        raise RuntimeError("world packing left a warp sum of one partial")
+
+    # One shared slice per world.
+    def slice_1d(match: re.Match) -> str:
+        indent, ctype, name, size = match.groups()
+        ctype = ctype.strip()
+        return f"{indent}__shared__ {ctype} {name}_all[{G} * {size}];\n{indent}{ctype}* {name} = {name}_all + sub * {size};"
+
+    shared = body.count("__shared__")
+    # A 2-D table is indexed through its world's slice (Warp's native source rejects pointer-to-array declarators).
+    for ctype, name, rows, cols in re.findall(r"__shared__ ([\w ]+?) +(\w+)\[(\d+)\]\[(\d+)\];", body):
+        body = body.replace(f"{name}[", f"{name}_all[sub][")
+        body = body.replace(
+            f"__shared__ {ctype} {name}_all[sub][{rows}][{cols}];",
+            f"__shared__ {ctype} {name}_all[{G}][{rows}][{cols}];",
+        )
+    body = re.sub(r"( *)__shared__ ([\w ]+?) +(\w+)\[(\d+)\];", slice_1d, body)
+    if body.count("__shared__") != shared or any(
+        "_all[" not in line for line in body.splitlines() if "__shared__" in line
+    ):
+        raise RuntimeError("world packing missed a shared array")
+
+    body = body.replace("__syncwarp()", "__syncwarp(MASK)")
+    body = body.replace("__shfl_xor_sync(0xFFFFFFFF,", "__shfl_xor_sync(MASK,")
+    body = re.sub(
+        r"for \(int (\w+) = 16; \1( > 0)?; \1 >>= 1\)",
+        lambda m: f"for (int {m.group(1)} = {L // 2}; {m.group(1)}{m.group(2) or ''}; {m.group(1)} >>= 1)",
+        body,
+    )
+    body = re.sub(r"__ballot_sync\((?:MASK|0xFFFFFFFF), ", "wballot(", body)
+    body = re.sub(r"__shfl_sync\(MASK, ([^,()]+), ([^,()]+)\)", rf"__shfl_sync(MASK, \1, \2, {L})", body)
+    # Row windows of the velocity-limit pass: one row per lane of the world.
+    body = body.replace("__ffs(vlim_serial_mask) - 1 : 32;", f"__ffs(vlim_serial_mask) - 1 : {L};")
+    body = body.replace("if (vlim_first == 32) {", f"if (vlim_first == {L}) {{")
+    body = re.sub(r"\+= 32\b", f"+= {L}", body)
+    body = re.sub(r"\bd / 32\b", f"d / {L}", body)
+    for leftover in ("0xFFFFFFFF", "__syncwarp()", "+= 32", "/ 32]", "threadIdx", "__ballot_sync", "== 32", ": 32;"):
+        if leftover in body:
+            raise RuntimeError(f"world packing left {leftover!r} in the MF-GS sweep")
+    if re.search(r"__shfl_sync\(MASK, [^,()]+, [^,()]+\)", body) or re.search(r"= 16; \w+( > 0)?; \w+ >>= 1", body):
+        raise RuntimeError("world packing left a full-warp shuffle in the MF-GS sweep")
+    return body.replace("@@PROLOGUE@@\n", packed_prologue, 1)
 
 
 def _prefetch_streamed_dense_metadata(snippet: str, *, symmetric_momentum: bool = False) -> str:
@@ -23815,7 +24098,11 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
 
     pgs_solve_mf_gs_local.__name__ = name
     pgs_solve_mf_gs_local.__qualname__ = name
-    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(pgs_solve_mf_gs_local)
+    kernel = wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
+        pgs_solve_mf_gs_local
+    )
+    kernel.worlds_per_warp = 1
+    return kernel
 
 
 # Static shared memory available to a CUDA block without opt-in [B].
