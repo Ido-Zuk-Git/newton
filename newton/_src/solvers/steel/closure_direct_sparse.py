@@ -134,7 +134,10 @@ class DirectSparseBuffers:
     def __init__(self, solver):
         model = solver.model
         device = model.device
-        if not solver._jy_world_aliased:
+        # closure_direct_contacts="sweep": the regular dense rows of the world (any articulations and free bodies)
+        # are swept by Steel's regular sweep; only the mechanism group's responses come from this factor.
+        self.sweep = solver._closure_ds_contacts == "sweep"
+        if not solver._jy_world_aliased and not self.sweep:
             raise NotImplementedError("closure_direct_factor='sparse' needs one articulation per world")
         # Mimic rows: "sweep" builds them as compact rows swept with the contacts (responses through the
         # closure factor); "factor" adds each as a one-row closure of the static pattern, factored with the loops.
@@ -142,12 +145,12 @@ class DirectSparseBuffers:
         if self.mimic_mode not in ("sweep", "factor"):
             raise ValueError("closure_direct_mimic must be one of ['factor', 'sweep']")
         self.n_mimic = int(solver._mimic_count)
-        if self.n_mimic and self.mimic_mode == "sweep" and solver._closure_ds_contacts != "elim":
+        if self.n_mimic and self.mimic_mode == "sweep" and solver._closure_ds_contacts not in ("elim", "sweep"):
             raise NotImplementedError(
                 "closure_direct_factor='sparse' sweeps mimic rows only with closure_direct_contacts='elim' "
                 "(or closure_direct_mimic='factor')"
             )
-        size = solver._size_groups[0]
+        size = solver._ds_sweep_size if self.sweep else solver._size_groups[0]
         W = solver._world_count
         M_D = solver._articulation_constraint_max
         D = size
@@ -444,7 +447,21 @@ class DirectSparseBuffers:
         #  contact rows past the capacity, self-contact sides dropped, contact-range rows of other types]
         self.status = wp.zeros(7, dtype=wp.int32, device=device)
         # Contact rows (closure_direct_contacts="elim"): their responses K^-1 J^T come from the closure factor.
-        self.cmode = 1 if solver._closure_ds_contacts == "elim" else 0
+        self.cmode = {"elim": 1, "sweep": 2}.get(solver._closure_ds_contacts, 0)
+        # The mechanism's DOFs in the world's response layout: world DOF table and offset (stride DW). With one
+        # articulation per world the world table is the mechanism's own.
+        self.DW = int(solver._max_world_dofs)
+        if self.DW == D:
+            self.dofi = solver._world_dof_indices
+            self.art_off = wp.zeros(W, dtype=wp.int32, device=device)
+        else:
+            offset = solver._articulation_world_dof_offset.numpy()[g2a].astype(np.int64)
+            world_dofs = solver._world_dof_indices.numpy()
+            dofi = np.stack([world_dofs[w, offset[w] : offset[w] + D] for w in range(W)]).astype(np.int32)
+            if np.any(dofi != dof_start[g2a][:, None] + np.arange(D)[None, :]):
+                raise NotImplementedError("closure_direct_factor='sparse': unexpected world DOF layout")
+            self.dofi = wp.array(dofi, dtype=wp.int32, device=device)
+            self.art_off = i32(offset)
         # Compact contact rows (closure_direct_compact.py): J by depth along each side's root path (KZ floats per side),
         # Y dense over the DOFs, both indexed by the contact row past the world's closure rows; capacity: the
         # contact-row budget M_D minus the closure rows.
@@ -554,6 +571,8 @@ class DirectSparseBuffers:
             "y_rows_per_warp": self.yr,
             "compact_worlds_per_warp": self.compact_g,
             "dense": self.dense,
+            "sweep": self.sweep,
+            "world_dofs": self.DW,
         }
 
 
@@ -1426,7 +1445,16 @@ def get_ds_solve_kernel(
     SIDES: int = 1,
     YR: int = 1,
     REFINE: int = 0,
+    DW: int = 0,
+    MFAC: bool = False,
 ) -> wp.Kernel:
+    """Per-world block solve.
+
+    ``CMODE`` 2 (``closure_direct_contacts="sweep"``): every non-closure row of the world's regular dense rows gets
+    its mechanism response ``Y = K^-1 J^T`` through the factor, read from and written to the world buffers ``Jg`` /
+    ``Yg`` (``[world, row, DW]``, the mechanism's DOFs at offset ``cbase[world]``), and ``cdiag += J Y``; the
+    factored rows' diagonal is set to zero so the regular sweep skips them. ``MFAC``: the mimic rows are factored.
+    """
     TPT = max(1, (TILES + NT - 1) // NT)
     SLOT = NT // BC
     DZ = (528 + NT - 1) // NT  # lower-triangle entries of a 32 x 32 block per thread
@@ -1768,6 +1796,106 @@ def get_ds_solve_kernel(
     }}
 """
 
+    CONNECT = int(PGS_CONSTRAINT_TYPE_CONNECT)
+    if CMODE == 2:
+        factored = f"t == {CONNECT}" + (f" || t == {MIMIC}" if MFAC else "")
+        common2 = f"""
+    const int ccnt = min(constraint_count.data[world], {M_D});
+    const size_t jbase = (size_t)world * {M_D * DW} + (size_t)cbase.data[world];
+"""
+        if YW > 0:
+            body2 = f"""
+    {{
+        float* xw = ds_dyn + {YOFF} + warp * {D};
+        if (warp < {YW}) {{
+            for (int r = warp; r < ccnt; r += {YW}) {{
+                const int t = row_type.data[wrow + r];
+                if ({factored}) continue;
+                const float* Jr = &Jg.data[jbase + (size_t)r * {DW}];
+                bool nonzero = false;
+                for (int d = lane; d < {D}; d += 32) {{
+                    const float j = Jr[d];
+                    xw[iperm.data[d]] = j;
+                    nonzero |= j != 0.0f;
+                }}
+                // A row without a mechanism side keeps its zero mechanism response.
+                if (!__any_sync(0xFFFFFFFF, nonzero)) continue;
+                __syncwarp();
+                // Forward L z = P J^T, column by column; columns still zero are skipped.
+                for (int j = 0; j < {D}; j++) {{
+                    float xj = xw[j];
+                    if (xj == 0.0f) continue;
+                    const int o = co[j], o1 = co[j + 1];
+                    xj /= L[o];
+                    __syncwarp();
+                    if (lane == 0) xw[j] = xj;
+                    for (int q = o + 1 + lane; q < o1; q += 32) xw[ri[q]] -= L[q] * xj;
+                    __syncwarp();
+                }}
+                // Backward L^T y = z.
+                for (int j = {D} - 1; j >= 0; j--) {{
+                    const int o = co[j], o1 = co[j + 1];
+                    float acc = 0.0f;
+                    for (int q = o + 1 + lane; q < o1; q += 32) acc += L[q] * xw[ri[q]];
+                    {wsum("acc")}
+                    if (lane == 0) xw[j] = (xw[j] - acc) / L[o];
+                    __syncwarp();
+                }}
+                float* Yr = &Yg.data[jbase + (size_t)r * {DW}];
+                float part = 0.0f;
+                for (int d = lane; d < {D}; d += 32) {{
+                    const float y = xw[iperm.data[d]];
+                    Yr[d] = y;
+                    part += Jr[d] * y;
+                }}
+                {wsum("part")}
+                if (lane == 0) cdiag.data[wrow + r] += part;
+                __syncwarp();
+            }}
+        }}
+        __syncthreads();
+    }}
+"""
+        else:
+            body2 = f"""
+    for (int r = 0; r < ccnt; r++) {{
+        const int t = row_type.data[wrow + r];
+        if ({factored}) continue;
+        const float* Jr = &Jg.data[jbase + (size_t)r * {DW}];
+        int nonzero = 0;
+        for (int i = tid; i < {D}; i += {NT}) {{
+            const float j = Jr[perm.data[i]];
+            x[i] = j;
+            nonzero |= j != 0.0f;
+        }}
+        if (!__syncthreads_or(nonzero)) continue;
+        trisolve();
+        float* Yr = &Yg.data[jbase + (size_t)r * {DW}];
+        float part = 0.0f;
+        for (int i = tid; i < {D}; i += {NT}) {{
+            const int d = perm.data[i];
+            Yr[d] = x[i];
+            part += Jr[d] * x[i];
+        }}
+        {wsum("part")}
+        if (lane == 0) sInv[warp] = part;
+        __syncthreads();
+        if (tid == 0) {{
+            float sum = 0.0f;
+            for (int z = 0; z < {NW}; z++) sum += sInv[z];
+            cdiag.data[wrow + r] += sum;
+        }}
+        __syncthreads();
+    }}
+"""
+        contact_post = (
+            common2
+            + """
+    // Mechanism responses of the regular rows through the closure factor: Y_r = K^-1 J_r^T, diag_r += J_r Y_r.
+"""
+            + body2
+        )
+
     if CMODE == 1:
         contact_post = (
             contact_common
@@ -1777,6 +1905,16 @@ def get_ds_solve_kernel(
             + compact_responses()
         )
 
+    # CMODE 2: the factored rows are solved here, so the regular sweep must skip them (zero diagonal).
+    factored_diag = (
+        f"""    for (int i = tid; i < {KL * MAXR}; i += {NT}) {{
+        const int kl = i / {MAXR}, r = i - kl * {MAXR};
+        const int slot = connect_slot.data[kbase + kl];
+        if (slot >= 0 && r < rows_local.data[kl]) cdiag.data[wrow + slot + r] = 0.0f;
+    }}"""
+        if CMODE == 2
+        else ""
+    )
     snippet = f"""
 #undef DS_TIMING
 #define DS_TIMING {int(TIMING)}
@@ -2406,6 +2544,7 @@ def get_ds_solve_kernel(
                 impulses.data[wrow + slot + r] = -SW[kl * {MAXR} + r] * ((float)nsolve * Q[kl * {MAXR} + r] + dot);
         }}
     }}
+{factored_diag}
 #if DS_TIMING
     unsigned long long tc;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(tc));
@@ -2646,6 +2785,7 @@ def get_ds_solve_kernel(
         f"closure_ds_solve_{D}_{NNZ}_{KL}_{KJ}_{MAXR}_{'s' if USE_SMEM else 'g'}_{NT}_{BC}_c{CMODE}w{YW}"
         + (f"_cc{C}_{KS}_{SIDES}_r{YR}" if CMODE == 1 else "")
         + (f"_ref{REFINE}" if REFINE else "")
+        + (f"_dw{DW}{'_mf' if MFAC else ''}" if CMODE == 2 else "")
         + ("_t" if TIMING else "")
     )
     ds_solve.__name__ = name
@@ -2704,8 +2844,14 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
             buf.sides,
             buf.yr,
             buf.refine,
+            buf.DW if buf.cmode == 2 else 0,
+            bool(buf.cmode == 2 and buf.mimic_factor),
         ),
         buf.smem_bytes,
+    )
+    # "sweep": the responses go to the world's regular rows (the mechanism block at art_off).
+    rows_j, rows_y, rows_base = (
+        (solver._J_world, solver._Y_world, buf.art_off) if buf.cmode == 2 else (buf.cJ, buf.cY, buf.cbase)
     )
     wp.launch_tiled(
         kernel,
@@ -2715,7 +2861,7 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
             buf.rows_local,
             buf.sup_count,
             buf.sup_dof,
-            solver._world_dof_indices,
+            buf.dofi,
             buf.Ha,
             rhs,
             solver._phi,
@@ -2766,9 +2912,9 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
             solver._row_type,
             solver._row_parent,
             solver._row_mu,
-            buf.cJ,
-            buf.cY,
-            buf.cbase,
+            rows_j,
+            rows_y,
+            rows_base,
             buf.chead,
             solver._diag,
             buf.ancestors_flat,

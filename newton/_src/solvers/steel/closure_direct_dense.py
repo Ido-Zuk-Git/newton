@@ -36,6 +36,7 @@ import warp as wp
 
 from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import (
+    PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
@@ -181,7 +182,9 @@ def factor_pattern(key: tuple) -> list[list[int]]:
 
 
 @cache
-def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True, refine: int = 0) -> wp.Kernel:
+def get_dd_solve_kernel(
+    key: tuple, CF: int, G: int = 1, pattern: bool = True, refine: int = 0, DW: int = 0, MFAC: bool = False
+) -> wp.Kernel:
     """Dense solve kernel for the group described by ``key`` (see :func:`plan_key`), ``G`` threads per world.
 
     The ``G`` threads of a world (consecutive lanes of one warp) all build and factor ``K`` (identical arithmetic,
@@ -190,6 +193,10 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True, r
     triangle, which gives the same outputs bit for bit and serves as the reference in tests. ``refine`` adds that
     many proximal refinements to each contact response (``closure_direct_contact_refinements``) and writes the sum of
     the response's iterates to ``cZ``, from which the sweep takes the closure rows' share of the contact push.
+
+    With ``CMODE`` 2 (``closure_direct_contacts="sweep"``) the world's regular dense rows get their mechanism responses
+    ``Y = K^-1 J^T`` in the world buffers ``Jg`` / ``Yg`` (``[world, row, DW]``, mechanism DOFs at ``cbase[world]``)
+    and ``cdiag += J Y``; the factored rows (closures, and mimic rows with ``MFAC``) get a zero diagonal.
     """
     D, NA, KL, KJ, MAXR, M_D, rows_local, supports, paths, perm, CMODE, C, KS, KZ, SIDES = key
     iperm = [0] * D
@@ -199,6 +206,7 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True, r
     FRICTION = int(PGS_CONSTRAINT_TYPE_FRICTION)
     LIMIT = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
     MIMIC = int(PGS_CONSTRAINT_TYPE_MIMIC)
+    CONNECT = int(PGS_CONSTRAINT_TYPE_CONNECT)
     support_dofs = sorted({d for s in supports for d in s})
     L = []  # output lines
     # Storage of the factor: the packed lower triangle, or only the entries of its fill pattern (column by column).
@@ -465,6 +473,33 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True, r
             for d in range(D):
                 emit(f"        Zc[(size_t)r * {D} + {d}] = zs[{iperm[d]}];")
         emit("    }")
+    if CMODE == 2:
+        emit("    // Mechanism responses of the regular rows through the closure factor: Y_r = K^-1 J_r^T, diag += J_r Y_r.")
+        for kl in range(KL):
+            for r in range(rows_local[kl]):
+                emit(f"    if (writer && slot{kl} >= 0) cdiag.data[wrow + slot{kl} + {r}] = 0.0f;")
+        emit(f"    const int ccnt = min(constraint_count.data[world], {M_D});")
+        emit(f"    const size_t jbase = (size_t)world * {M_D * DW} + (size_t)cbase.data[world];")
+        factored = f"t == {CONNECT}" + (f" || t == {MIMIC}" if MFAC else "")
+        emit("    #pragma unroll 1")
+        emit(f"    for (int r = (world == tid / {G} ? sub : ccnt); r < ccnt; r += {G}) {{")
+        emit("        const int t = row_type.data[wrow + r];")
+        emit(f"        if ({factored}) continue;")
+        emit(f"        const float* Jr = &Jg.data[jbase + (size_t)r * {DW}];")
+        emit(f"        float y[{D}], jd[{D}];")
+        emit("        bool nonzero = false;")
+        for d in range(D):
+            emit(f"        jd[{iperm[d]}] = Jr[{d}]; nonzero |= jd[{iperm[d]}] != 0.0f;")
+        emit("        if (!nonzero) continue;  // no mechanism side: its zero response stays")
+        for i in range(D):
+            emit(f"        y[{i}] = jd[{i}];")
+        tri("y")
+        emit(f"        float* Yr = &Yg.data[jbase + (size_t)r * {DW}];")
+        for d in range(D):
+            emit(f"        Yr[{d}] = y[{iperm[d]}];")
+        dot = " + ".join(f"jd[{i}] * y[{i}]" for i in range(D))
+        emit(f"        cdiag.data[wrow + r] += {dot};")
+        emit("    }")
     emit("#endif")
     snippet = "\n".join(L) + "\n"
 
@@ -579,6 +614,8 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True, r
     digest = abs(hash(key)) % (1 << 40)
     tag = ("" if pattern else "_full") + (f"_r{refine}" if refine else "")
     name = f"closure_dd_solve_{D}_{KL}_{MAXR}_c{CMODE}_g{G}{tag}_{digest:x}"
+    if CMODE == 2:
+        name += f"_dw{DW}{'_mf' if MFAC else ''}"
     dd_solve.__name__ = name
     dd_solve.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(dd_solve)
@@ -591,13 +628,25 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, spring_k: fl
     buf = solver._closure_direct_sparse
     if buf.dense_key is None:
         buf.dense_key = plan_key(buf)
-    kernel = get_dd_solve_kernel(buf.dense_key, CLOSURE_FLOATS, buf.dense_lanes, buf.dense_pattern, buf.refine)
+    sweep = buf.cmode == 2
+    if sweep:
+        kernel = get_dd_solve_kernel(
+            buf.dense_key,
+            CLOSURE_FLOATS,
+            buf.dense_lanes,
+            buf.dense_pattern,
+            buf.refine,
+            buf.DW,
+            bool(buf.mimic_factor),
+        )
+    else:
+        kernel = get_dd_solve_kernel(buf.dense_key, CLOSURE_FLOATS, buf.dense_lanes, buf.dense_pattern, buf.refine)
     wp.launch(
         kernel,
         dim=buf.W * buf.dense_lanes,
         inputs=[
             *buf.closure_tables(solver),
-            solver._world_dof_indices,
+            buf.dofi,
             buf.Ha,
             rhs,
             solver._phi,
@@ -618,9 +667,9 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, spring_k: fl
             buf.status,
             solver._constraint_count,
             solver._row_type,
-            buf.cJ,
-            buf.cY,
-            buf.cbase,
+            solver._J_world if sweep else buf.cJ,
+            solver._Y_world if sweep else buf.cY,
+            buf.art_off if sweep else buf.cbase,
             buf.chead,
             solver._diag,
             buf.cZ,
