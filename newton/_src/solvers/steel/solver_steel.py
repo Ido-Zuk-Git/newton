@@ -9872,14 +9872,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             "row phases (row_schedule or propagation)": row_phases,
             "the paired factor-coordinate solve": self._paired_factor_coordinates,
             "the articulation-local solve fast path": self._local_internal_fast_path,
-            "contact torsion": self._contact_torsion_enabled,
-            "free-rigid angular friction rows": self._free_rigid_angular_rows,
-            f"friction_mode={self._friction_mode!r}": self._friction_mode != "fixed_normal",
+            f"friction_mode={self._friction_mode!r}": self._friction_mode in ("bisection", "bisection_desaxce"),
         }
         reasons = [name for name, on in blocked.items() if on]
         # Free-body rows need at least 8 lanes per world.
         max_G = 32 // _MFGS_FREE_BODY_MIN_LANES if self._mf_rows_possible else max(_MFGS_WORLDS_PER_WARP_CHOICES)
-        world_bytes = _mfgs_block_shared_bytes(*mfgs_dims, **mfgs_metadata, pair_cache=self._mfgs_pair_cache)
+        world_bytes = _mfgs_block_shared_bytes(
+            *mfgs_dims, **mfgs_metadata, pair_cache=self._mfgs_pair_cache, torsion_links=self._mfgs_torsion_links
+        )
         world_bytes -= _MFGS_TILE_SHARED_STORAGE_BYTES
         smem = min(
             int(getattr(model.device, "max_shared_memory_per_block", 0)) or _STATIC_SHARED_MEMORY_BYTES,
@@ -22248,8 +22248,10 @@ def _get_pgs_solve_mf_gs_kernel(
         worlds_per_warp: Worlds ``G`` each warp solves, each on ``32 / G`` lanes with its own lane mask and shared
             memory slice (:func:`_pack_mf_gs_worlds`). Every reduction keeps the one-world warp's 32 partial sums
             and their butterfly order, so the results are bitwise those of ``G = 1``. Free-body rows need at least 8
-            lanes (``G <= 4``; the solver packs no further when free-body rows are possible); the interleaved
-            fixed-normal sweep without contact torsion is the only packed variant.
+            lanes (``G <= 4``; the solver packs no further when free-body rows are possible). Packed: the interleaved
+            sweep with the ``"fixed_normal"`` or ``"coulomb_newton"`` friction update, contact torsion and the
+            free-rigid angular rows; the row phases, factor coordinates, the articulation-local skip, the split
+            phases and the bisection friction modes keep one world per warp.
     """
     G = int(worlds_per_warp)
     if G not in _MFGS_WORLDS_PER_WARP_CHOICES:
@@ -22260,9 +22262,9 @@ def _get_pgs_solve_mf_gs_kernel(
             "factor_coordinates": factor_coordinates,
             "skip_local_internal_worlds": skip_local_internal_worlds,
             "split_phases_only": split_phases_only,
-            "contact_torsion": contact_torsion,
-            "free_rigid_angular_friction": free_rigid_angular_friction,
-            "friction_mode != 'fixed_normal'": friction_mode != "fixed_normal",
+            # The dense block solve (lane 0) rounds differently once the compiler contracts its products into FMAs
+            # differently in the packed kernel (bitwise with fuse_fp off), so it keeps one world per warp.
+            f"friction_mode={friction_mode!r}": friction_mode in ("bisection", "bisection_desaxce"),
         }
         blocked = [name for name, on in unpacked.items() if on]
         if blocked:
@@ -22505,7 +22507,7 @@ def _get_pgs_solve_mf_gs_kernel(
         else ""
     )
     torsion_skip = f"if (row_type == {int(PGS_CONSTRAINT_TYPE_TORSION)}) continue;" if contact_torsion else ""
-    torsion_sweep = torque_sweep_source(D, linked=torsion_links) if contact_torsion else ""
+    torsion_sweep = torque_sweep_source(D, linked=torsion_links, worlds_per_warp=G) if contact_torsion else ""
     torsion_link_build = torque_links_source(M_D, global_lists=global_torsion_links) if torsion_links else ""
     # The velocity-limit pass of every sweep visits only the span of this world's velocity-limit rows.
     # Row phases without that pass skip the scan; velocity_limit_pass is uniform across the warp.
@@ -23878,6 +23880,7 @@ def _pack_mf_gs_worlds(snippet: str, G: int) -> str:
 
     body = body.replace("__syncwarp()", "__syncwarp(MASK)")
     body = body.replace("__shfl_xor_sync(0xFFFFFFFF,", "__shfl_xor_sync(MASK,")
+    body = body.replace("__shfl_sync(0xFFFFFFFF,", "__shfl_sync(MASK,")
     body = re.sub(
         r"for \(int (\w+) = 16; \1( > 0)?; \1 >>= 1\)",
         lambda m: f"for (int {m.group(1)} = {L // 2}; {m.group(1)}{m.group(2) or ''}; {m.group(1)} >>= 1)",
