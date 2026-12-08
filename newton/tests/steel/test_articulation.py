@@ -8024,6 +8024,13 @@ def _box_stack(device, worlds, pendulum=False):
     return builder.finalize(device=device)
 
 
+def _torsion_four_bar(device, worlds, heights):
+    """The landing four-bar with contact torsion (a 2 cm torsion radius) on its feet and the ground."""
+    model = _build_landing_four_bar(device, worlds, heights)
+    set_torsion_radius(model, 0.02)
+    return model
+
+
 def test_packed_general_sweep_matches_one_world_per_warp(test, device):
     """The general sweep with several worlds per warp computes, bit for bit, what one world per warp computes.
 
@@ -8032,9 +8039,11 @@ def test_packed_general_sweep_matches_one_world_per_warp(test, device):
     of the one-world lanes it stands for and folds them in the one-world butterfly's order, so the sums, and with them
     the trajectories, joint velocities and impulses, are identical at 2, 4 and 8 worlds per warp (16, 8 and 4 lanes
     for 9 DOFs): with the direct solve's "sweep" mode (plain; Nesterov with contact warm start and the row offset)
-    and on Steel's default serial path (plain; Nesterov with joint limits and joint friction), and with mimic stars,
-    whose symmetric Nesterov sweeps reverse the non-contact rows on odd sweeps (serial path, a star in every other
-    world; "sweep" mode, a star in every world). Every general-sweep launch covers ``ceil(6 / G)`` warps.
+    and on Steel's default serial path (plain; Nesterov with joint limits and joint friction); with contact torsion on
+    the feet, whose spin rows' ``J v`` a packed lane sums the same way (serial with the host-prepared rows; "sweep" with
+    Nesterov and the device-prepared rows); and with mimic stars, whose symmetric Nesterov sweeps reverse the
+    non-contact rows on odd sweeps (serial path, a star in every other world; "sweep" mode, a star in every world).
+    Every general-sweep launch covers ``ceil(6 / G)`` warps.
     """
     heights = [0.0, 0.15, 0.03, 0.3, 0.08, 0.2]
     sweep = {**_SPARSE_SWEEP, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
@@ -8052,6 +8061,13 @@ def test_packed_general_sweep_matches_one_world_per_warp(test, device):
             _limited_four_bar,
             {},
             {"iterations": 8, "nesterov_momentum": True, "enable_joint_limits": True, "enable_joint_friction": True},
+        ),
+        ("serial_torsion", _torsion_four_bar, {}, {"iterations": 8}),
+        (
+            "sweep_torsion_device_nesterov",
+            _torsion_four_bar,
+            {**sweep, "closure_direct_contact_sweeps": 8},
+            {"nesterov_momentum": True, "contact_torsion_device": True},
         ),
         ("serial_nesterov_mimic_star", _star_four_bar, {}, {"iterations": 8, "nesterov_momentum": True}),
         (
@@ -8090,21 +8106,35 @@ def test_packed_general_sweep_matches_with_free_bodies(test, device):
 
     At 8 lanes body B's last four components run on lanes 0-3 a second time. The four-bar with a second articulation
     and a free box in the direct solve's "sweep" mode (3 worlds: partial last warps), and a stack of free boxes on
-    Steel's default serial path (5 worlds), are identical at 2 and 4 worlds per warp; 8 raises at construction, and so does any packing beside the articulation-local solve fast path (the box
+    Steel's default serial path (5 worlds), are identical at 2 and 4 worlds per warp, also with the free-rigid rolling
+    and spin rows and with the ``"coulomb_newton"`` contact update (lane 0 solves each free-body contact's three rows);
+    8 raises at construction, and so does any packing beside the articulation-local solve fast path (the box
     stack with a contact-free pendulum per world), whose general sweep keeps one world per warp.
     """
     sweep = {**_SPARSE_SWEEP, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
+    angular = {"free_rigid_torsional_friction": 0.01, "free_rigid_rolling_friction": 0.004}
     cases = (
-        ("sweep_paddle_and_box", lambda: _build_landing_four_bar_with_paddle(device, 3), sweep, 3, 64),
-        ("serial_box_stack", lambda: _box_stack(device, 5), {}, 5, 64),
+        ("sweep_paddle_and_box", lambda: _build_landing_four_bar_with_paddle(device, 3), sweep, 3, 64, {}),
+        ("serial_box_stack", lambda: _box_stack(device, 5), {}, 5, 64, {}),
+        ("sweep_paddle_and_box_angular", lambda: _build_landing_four_bar_with_paddle(device, 3), sweep, 3, 64, angular),
+        ("serial_box_stack_angular", lambda: _box_stack(device, 5), {}, 5, 64, angular),
+        (
+            "serial_box_stack_coulomb_newton",
+            lambda: _box_stack(device, 5),
+            {},
+            5,
+            64,
+            {"friction_mode": "coulomb_newton"},
+        ),
     )
-    for name, build, overrides, worlds, rows in cases:
+    for name, build, overrides, worlds, rows, kw in cases:
         with test.subTest(case=name):
-            _, reference, reference_impulses, _ = _general_sweep_run(device, build(), overrides, 1, rows=rows)
+            _, reference, reference_impulses, _ = _general_sweep_run(device, build(), overrides, 1, rows=rows, **kw)
             test.assertGreater(np.abs(reference_impulses[1]).max(), 0.0)
             for G in (2, 4):
-                solver, traj, impulses, launches = _general_sweep_run(device, build(), overrides, G, rows=rows)
+                solver, traj, impulses, launches = _general_sweep_run(device, build(), overrides, G, rows=rows, **kw)
                 test.assertTrue(solver._mf_rows_possible)
+                test.assertEqual(solver._free_rigid_angular_rows, bool(kw.get("free_rigid_torsional_friction")))
                 test.assertEqual({(g, d[0]) for g, d in launches}, {(G, -(-worlds // G))})
                 np.testing.assert_array_equal(traj, reference, err_msg=f"{name} G={G}")
                 for a, b in zip(impulses, reference_impulses, strict=True):
@@ -8113,7 +8143,7 @@ def test_packed_general_sweep_matches_with_free_bodies(test, device):
                 test.assertRaisesRegex(ValueError, "free-body rows need 8 lanes"),
                 kernel_overrides({**overrides, "general_sweep_worlds_per_warp": 8}),
             ):
-                SolverSteel(build(), articulation_constraint_max=rows)
+                SolverSteel(build(), articulation_constraint_max=rows, **kw)
     with kernel_overrides({"general_sweep_worlds_per_warp": "auto"}):
         local = SolverSteel(_box_stack(device, 5, pendulum=True), articulation_constraint_max=64)
     test.assertTrue(local._local_internal_fast_path)
@@ -8129,9 +8159,9 @@ def test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants(
     """An explicit ``general_sweep_worlds_per_warp`` must fit the block's shared memory and a packed variant.
 
     G worlds take G slices of the sweep's shared arrays: at 256 rows, with resident row metadata and the friction-pair
-    cache, a world needs about 7 KiB, so 8 worlds do not fit the 48 KiB static limit. Contact torsion, the other
-    friction modes and the row-phase schedules keep one world per warp ("auto" picks 1 there) and raise on an explicit
-    G, as does a G that is not a power of two dividing 16.
+    cache, a world needs about 7 KiB, so 8 worlds do not fit the 48 KiB static limit. The bisection friction modes
+    and the row-phase schedules keep one world per warp ("auto" picks 1 there) and raise on an explicit G, as does a G
+    that is not a power of two dividing 16.
     "auto" keeps one world per warp at small world counts and packs only once the warps no longer fit on the device.
     """
     from newton._src.solvers.steel import solver_steel  # noqa: PLC0415
@@ -8154,6 +8184,7 @@ def test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants(
         build(8)
     for kw, reason in (
         ({"friction_mode": "bisection"}, "friction_mode"),
+        ({"friction_mode": "bisection_desaxce"}, "friction_mode"),
         ({"row_schedule": "phased"}, "row phases"),
     ):
         test.assertEqual(build("auto", **kw)._mfgs_worlds_per_warp, 1)
