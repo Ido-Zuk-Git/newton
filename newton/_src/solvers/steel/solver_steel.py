@@ -18063,7 +18063,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ("the sparse-diagonal contact solve", self._sparse_diagonal_contact_solve),
                 ("articulated_contact_response='propagation'", self._propagation_active),
                 (f"row_schedule={self._row_schedule!r}", self._row_schedule != "interleaved"),
-                ("contact_compliance", self._contact_compliance),
                 ("steel:adhesion", self._adhesion_enabled),
                 ("rod joints", self._rod_material is not None),
                 # The immediate colors replace the sweep.
