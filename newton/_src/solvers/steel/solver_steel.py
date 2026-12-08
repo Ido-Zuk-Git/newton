@@ -4341,6 +4341,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (self._enable_joint_limits and self._joint_limit_sizes) or (buf.n_mimic and not buf.mimic_factor)
             )
             self._ds_v_closure = wp.zeros_like(self._v_out)
+            if self._kernel_overrides.get("closure_sweep_row_offset", False):
+                blockers = [
+                    name
+                    for name, on in (
+                        ("several articulations per world", not self._jy_world_aliased),
+                        ("joint limits", bool(self._enable_joint_limits and self._joint_limit_sizes)),
+                        ("joint friction", bool(self._joint_friction_warp_kernels)),
+                        ("contact torsion", self._contact_torsion_enabled),
+                    )
+                    if on
+                ]
+                if blockers:
+                    raise NotImplementedError(f"closure_sweep_row_offset does not support {', '.join(blockers)}")
+                closure_direct_sweep.allocate_row_offset_rows(self)
         elif self._closure_ds_active:
             if not model.device.is_cuda:
                 raise NotImplementedError("closure_direct_factor='sparse' requires a CUDA device")
@@ -8138,6 +8152,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not model.requires_grad
             and self._has_free_rigid_bodies
             and not self._color_immediate
+            # The sparse direct closure solve owns the mechanism's internal rows.
+            and not self._closure_ds_active
             and self._articulated_contact_response == "immediate"
             and self._row_schedule == "interleaved"
             and self._drive_mode == "augmented"
@@ -8950,7 +8966,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"articulation of its size ({size} DOFs) in the model"
             )
         if not np.array_equal(plan.articulation_world[group], np.arange(self._world_count)):
-            raise NotImplementedError("closure_direct_contacts='sweep': the loop-closed articulations must be in world order")
+            raise NotImplementedError(
+                "closure_direct_contacts='sweep': the loop-closed articulations must be in world order"
+            )
         return size
 
     def _detect_jy_world_identity(self) -> bool:
@@ -10201,6 +10219,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         The solve kernel also writes the mechanism block of every other row's response through the closure factor
         (``Y = K^-1 J^T``) and the diagonal; see ``closure_direct_sweep.py`` for the step order.
         """
+        buf = self._closure_direct_sparse
+        if buf.row_offset:
+            closure_direct_sweep.launch_check_row_offset(self)
         closure_direct_sparse.launch_solve(self, rhs, iterations, self._closure_direct_dt)
         sweeps = self._closure_ds_contact_sweeps
         if not self._ds_contacts_present or sweeps <= 0:
@@ -10209,7 +10230,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._contact_warmstart:
             closure_direct_sweep.launch_warmstart(self)
         if self._ds_sweep_kernel is None:
-            self._ds_sweep_kernel = self._pgs_solve_mf_gs_kernel_for_phase(skip_factored_rows=True)
+            self._ds_sweep_kernel = self._pgs_solve_mf_gs_kernel_for_phase(
+                skip_factored_rows=True, world_rows=(buf.M_D - buf.row_offset) if buf.row_offset else None
+            )
         wp.launch_tiled(
             self._ds_sweep_kernel,
             dim=[self._world_count],
@@ -17888,9 +17911,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ("the sparse-diagonal contact solve", self._sparse_diagonal_contact_solve),
                 ("articulated_contact_response='propagation'", self._propagation_active),
                 (f"row_schedule={self._row_schedule!r}", self._row_schedule != "interleaved"),
-                ("articulation-local solves", self._local_internal_fast_path),
                 ("contact_compliance", self._contact_compliance),
                 ("steel:adhesion", self._adhesion_enabled),
+                # Built and run, but they diverge from the serial sweep (not traced): PGS drive rows refactor K with
+                # the pivot shift every step; joint velocity-limit rows drift the landing four-bar away.
+                ("drive_mode='rows'", self._has_drive_rows),
+                ("joint velocity limits", self._enable_joint_velocity_limits),
             )
             if enabled
         ]
@@ -22016,6 +22042,7 @@ def _get_pgs_solve_mf_gs_kernel(
     split_phases_only: bool = False,
     symmetric_momentum: bool = False,
     skip_factored_rows: bool = False,
+    world_rows: int | None = None,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -22100,6 +22127,8 @@ def _get_pgs_solve_mf_gs_kernel(
         skip_factored_rows: The sparse direct closure solve owns the loop-closure rows (and factored mimic
             rows) and zeroes their diagonal (``closure_direct_contacts="sweep"``): the dense pass skips connect
             rows and starts at the first row it would solve (:func:`_skip_leading_factored_rows`).
+        world_rows: Rows the world J / Y buffers store per world (default ``max_constraints``); fewer with the
+            direct solve's row offset, whose factored leading rows are not stored.
     """
     if free_rigid_angular_friction and (friction_mode != "fixed_normal" or factor_coordinates):
         raise ValueError("free-rigid angular friction rows require the fixed-normal free-body solve")
@@ -22907,7 +22936,7 @@ def _get_pgs_solve_mf_gs_kernel(
     int off_dense = world * {M_D};
     int off_mf = world * {M_MF};
     int off_meta = off_mf * 4;
-    long long jy_world_base = {offset64("world", M_D * D)};
+    long long jy_world_base = {offset64("world", (world_rows or M_D) * D)};
     int mf6_base = world * {M_MF} * 6;
 
     __shared__ float s_v[{D}];
@@ -23267,6 +23296,8 @@ def _get_pgs_solve_mf_gs_kernel(
         name += "_sym"
     if skip_factored_rows:
         name += "_dsfactored"
+    if world_rows:
+        name += f"_wr{world_rows}"
     if skip_local_internal_worlds:
         return _mf_gs_skip_local_kernel(snippet, name + "_local")
 

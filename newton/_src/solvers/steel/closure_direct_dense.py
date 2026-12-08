@@ -183,7 +183,14 @@ def factor_pattern(key: tuple) -> list[list[int]]:
 
 @cache
 def get_dd_solve_kernel(
-    key: tuple, CF: int, G: int = 1, pattern: bool = True, refine: int = 0, DW: int = 0, MFAC: bool = False
+    key: tuple,
+    CF: int,
+    G: int = 1,
+    pattern: bool = True,
+    refine: int = 0,
+    DW: int = 0,
+    MFAC: bool = False,
+    WROWS: int = 0,
 ) -> wp.Kernel:
     """Dense solve kernel for the group described by ``key`` (see :func:`plan_key`), ``G`` threads per world.
 
@@ -474,12 +481,14 @@ def get_dd_solve_kernel(
                 emit(f"        Zc[(size_t)r * {D} + {d}] = zs[{iperm[d]}];")
         emit("    }")
     if CMODE == 2:
-        emit("    // Mechanism responses of the regular rows through the closure factor: Y_r = K^-1 J_r^T, diag += J_r Y_r.")
+        emit(
+            "    // Mechanism responses of the regular rows through the closure factor: Y_r = K^-1 J_r^T, diag += J_r Y_r."
+        )
         for kl in range(KL):
             for r in range(rows_local[kl]):
                 emit(f"    if (writer && slot{kl} >= 0) cdiag.data[wrow + slot{kl} + {r}] = 0.0f;")
         emit(f"    const int ccnt = min(constraint_count.data[world], {M_D});")
-        emit(f"    const size_t jbase = (size_t)world * {M_D * DW} + (size_t)cbase.data[world];")
+        emit(f"    const size_t jbase = (size_t)world * {(WROWS or M_D) * DW} + (size_t)cbase.data[world];")
         factored = f"t == {CONNECT}" + (f" || t == {MIMIC}" if MFAC else "")
         emit("    #pragma unroll 1")
         emit(f"    for (int r = (world == tid / {G} ? sub : ccnt); r < ccnt; r += {G}) {{")
@@ -615,7 +624,7 @@ def get_dd_solve_kernel(
     tag = ("" if pattern else "_full") + (f"_r{refine}" if refine else "")
     name = f"closure_dd_solve_{D}_{KL}_{MAXR}_c{CMODE}_g{G}{tag}_{digest:x}"
     if CMODE == 2:
-        name += f"_dw{DW}{'_mf' if MFAC else ''}"
+        name += f"_dw{DW}{'_mf' if MFAC else ''}{f'_wr{WROWS}' if WROWS else ''}"
     dd_solve.__name__ = name
     dd_solve.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(dd_solve)
@@ -638,6 +647,7 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, spring_k: fl
             buf.refine,
             buf.DW,
             bool(buf.mimic_factor),
+            (buf.M_D - buf.row_offset) if buf.row_offset else 0,
         )
     else:
         kernel = get_dd_solve_kernel(buf.dense_key, CLOSURE_FLOATS, buf.dense_lanes, buf.dense_pattern, buf.refine)

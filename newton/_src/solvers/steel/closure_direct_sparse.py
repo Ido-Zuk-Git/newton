@@ -324,6 +324,10 @@ class DirectSparseBuffers:
         rows_all = np.array([r for _, _, _, r in locs], dtype=np.int32)
         self.MAXR = int(rows_all.max())
         self.KL = KL
+        # Rows of the factored closures (and factored mimic rows) per world; with "sweep" and its row offset they
+        # are the world's leading rows, which the regular J / Y buffers then do not store.
+        self.R0 = int(rows_all.sum())
+        self.row_offset = 0
         sup_dof = np.full((KL, KJ), 0, dtype=np.int32)
         sup_side = np.zeros((KL, KJ), dtype=np.int32)
         sup_count = np.zeros(KL, dtype=np.int32)
@@ -1447,13 +1451,15 @@ def get_ds_solve_kernel(
     REFINE: int = 0,
     DW: int = 0,
     MFAC: bool = False,
+    WROWS: int = 0,
 ) -> wp.Kernel:
     """Per-world block solve.
 
     ``CMODE`` 2 (``closure_direct_contacts="sweep"``): every non-closure row of the world's regular dense rows gets
     its mechanism response ``Y = K^-1 J^T`` through the factor, read from and written to the world buffers ``Jg`` /
-    ``Yg`` (``[world, row, DW]``, the mechanism's DOFs at offset ``cbase[world]``), and ``cdiag += J Y``; the
-    factored rows' diagonal is set to zero so the regular sweep skips them. ``MFAC``: the mimic rows are factored.
+    ``Yg`` (``[world, row, DW]``, the mechanism's DOFs at offset ``cbase[world]``, ``WROWS`` rows stored per world,
+    default ``M_D``), and ``cdiag += J Y``; the factored rows' diagonal is set to zero so the regular sweep skips them.
+    ``MFAC``: the mimic rows are factored.
     """
     TPT = max(1, (TILES + NT - 1) // NT)
     SLOT = NT // BC
@@ -1801,7 +1807,7 @@ def get_ds_solve_kernel(
         factored = f"t == {CONNECT}" + (f" || t == {MIMIC}" if MFAC else "")
         common2 = f"""
     const int ccnt = min(constraint_count.data[world], {M_D});
-    const size_t jbase = (size_t)world * {M_D * DW} + (size_t)cbase.data[world];
+    const size_t jbase = (size_t)world * {(WROWS or M_D) * DW} + (size_t)cbase.data[world];
 """
         if YW > 0:
             body2 = f"""
@@ -2785,7 +2791,7 @@ def get_ds_solve_kernel(
         f"closure_ds_solve_{D}_{NNZ}_{KL}_{KJ}_{MAXR}_{'s' if USE_SMEM else 'g'}_{NT}_{BC}_c{CMODE}w{YW}"
         + (f"_cc{C}_{KS}_{SIDES}_r{YR}" if CMODE == 1 else "")
         + (f"_ref{REFINE}" if REFINE else "")
-        + (f"_dw{DW}{'_mf' if MFAC else ''}" if CMODE == 2 else "")
+        + (f"_dw{DW}{'_mf' if MFAC else ''}{f'_wr{WROWS}' if WROWS else ''}" if CMODE == 2 else "")
         + ("_t" if TIMING else "")
     )
     ds_solve.__name__ = name
@@ -2846,6 +2852,7 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
             buf.refine,
             buf.DW if buf.cmode == 2 else 0,
             bool(buf.cmode == 2 and buf.mimic_factor),
+            (buf.M_D - buf.row_offset) if buf.row_offset else 0,
         ),
         buf.smem_bytes,
     )
