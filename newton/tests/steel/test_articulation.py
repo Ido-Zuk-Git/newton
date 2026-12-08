@@ -6839,6 +6839,158 @@ def test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep(t
     np.testing.assert_allclose(direct_momentum, serial_momentum, rtol=0.0, atol=5.0e-3)
 
 
+def _four_bar_sweep_feature_run(device, case, overrides, iterations, nesterov_momentum=None, steps=120):
+    """The closed four-bar (cranks sheared 0.4 rad, coupler at -0.4: the BALL closure starts closed), two worlds.
+
+    ``"distance"``: its root is a DISTANCE joint capped at 0.15 m (``enable_joint_limits``), thrown at 1 m/s away from
+    the anchor 0.13 m off; the tether catches it and it swings down onto the ground and lands on its feet.
+    ``"mesh_recovery"``: fixed base, zero gravity, a textured probe mesh (4 mm sphere) on the coupler starts 2 mm deep
+    in a textured 1 mm wall (the thin wall of test_sdf_contact's recovery tests) and a 20 N push holds it there: the
+    contacts are mesh recovery contacts. Returns the solver, the body origins [m] per step, the DISTANCE roots'
+    anchor distances [m] per step and the number of recovery contacts per step.
+    """
+    distance = case == "distance"
+    gravity = -9.81 if distance else 0.0
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
+    base = template.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.002, 0.014, 0.014])))
+    anchor = wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_identity())
+    if distance:
+        joints = [template.add_joint_distance(-1, base, parent_xform=anchor, max_distance=0.15)]
+    else:
+        joints = [template.add_joint_fixed(-1, base, parent_xform=anchor)]
+    cranks = []
+    for x in (-0.15, 0.15):
+        crank = template.add_link(mass=0.2, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+        joints.append(
+            template.add_joint_revolute(
+                base,
+                crank,
+                axis=wp.vec3(0.0, 1.0, 0.0),
+                parent_xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()),
+                target_ke=20.0,
+                target_kd=2.0,
+            )
+        )
+        cranks.append(crank)
+    coupler = template.add_link(mass=0.3, inertia=wp.mat33(np.eye(3) * 2.0e-3))
+    joints.append(
+        template.add_joint_revolute(
+            cranks[0],
+            coupler,
+            axis=wp.vec3(0.0, 1.0, 0.0),
+            parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(-0.15, 0.0, 0.0), wp.quat_identity()),
+        )
+    )
+    template.add_articulation(joints)
+    template.add_joint_ball(
+        coupler,
+        cranks[1],
+        parent_xform=wp.transform(wp.vec3(0.15, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+    )
+    if distance:
+        cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.5, gap=0.01)
+        for x in (-0.15, 0.15):
+            for y in (-0.05, 0.05):
+                template.add_shape_sphere(
+                    coupler, xform=wp.transform(wp.vec3(x, y, -0.02), wp.quat_identity()), radius=0.03, cfg=cfg
+                )
+    else:
+        wall = newton.Mesh.create_box(0.0005, 0.015, 0.015, duplicate_vertices=False)
+        probe = newton.Mesh.create_capsule(0.004, 0.0, segments=16)
+        for mesh in (wall, probe):
+            mesh.build_sdf(target_voxel_size=0.000125, narrow_band_range=(-0.002, 0.002), margin=0.002)
+        cfg = newton.ModelBuilder.ShapeConfig(gap=0.0002, margin=0.0, density=0.0, ke=1.0e6, kd=150.0)
+        template.add_shape_mesh(
+            coupler, mesh=probe, xform=wp.transform(wp.vec3(0.0, 0.0, -0.03), wp.quat_identity()), cfg=cfg
+        )
+        # The probe center at the sheared start: base (0, 0, 0.3), coupler 0.2 cos(0.4) below it, 0.2 sin(0.4) aside.
+        center = (-0.2 * np.sin(0.4), 0.0, 0.3 - 0.2 * np.cos(0.4) - 0.03)
+        wall_x = center[0] + 0.004 - 0.002 + 0.0005
+        template.add_shape_mesh(
+            -1, mesh=wall, xform=wp.transform(wp.vec3(wall_x, 0.0, center[2]), wp.quat_identity()), cfg=cfg
+        )
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
+    builder.replicate(template, 2, spacing=(1.0, 0.0, 0.0))
+    if distance:
+        builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.01))
+    model = builder.finalize(device=device)
+    q, qd = model.joint_q.numpy(), model.joint_qd.numpy()
+    q_start, qd_start = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
+    roots = model.articulation_start.numpy()[:-1]
+    for root in roots:
+        q[q_start[root + 1]], q[q_start[root + 2]], q[q_start[root + 3]] = 0.4, 0.4, -0.4
+        if distance:
+            q[q_start[root] : q_start[root] + 3] = (-0.13, 0.0, 0.0)
+            qd[qd_start[root]] = -1.0
+    model.joint_q.assign(q)
+    model.joint_qd.assign(qd)
+    with kernel_overrides(overrides):
+        solver = SolverSteel(
+            model,
+            iterations=iterations,
+            update_mass_matrix_interval=1,
+            articulation_constraint_max=64,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            nesterov_momentum=nesterov_momentum,
+            enable_joint_limits=distance,
+        )
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    pipe = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    contacts = pipe.contacts()
+    push = np.zeros((model.body_count, 6), dtype=np.float32)
+    push[coupler :: model.body_count // 2, 0] = 0.0 if distance else 20.0
+    trajectory, reach, recovery = [], [], []
+    for _ in range(steps):
+        state_0.body_f.assign(push)
+        pipe.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+        state_0, state_1 = state_1, state_0
+        trajectory.append(state_0.body_q.numpy()[:, :3].copy())
+        joint_q = state_0.joint_q.numpy()
+        reach.append([np.linalg.norm(joint_q[q_start[root] : q_start[root] + 3]) for root in roots])
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        recovery.append(int(np.count_nonzero(solver._contact_recovery_phi.numpy()[:count] <= 0.0)) if count else 0)
+    return solver, np.asarray(trajectory), np.asarray(reach), np.asarray(recovery)
+
+
+def test_sparse_direct_contact_sweep_with_distance_limits_and_mesh_recovery_matches_the_serial_sweep(test, device):
+    """sweep with the features elim refuses that need no port: DISTANCE root limits and mesh recovery contacts.
+
+    Both enter Steel's regular rows unchanged: the DISTANCE limit is a joint-limit row on the mechanism (its response
+    through the closure factor) plus the end-of-step projection of the root, and a mesh recovery contact is a contact
+    row whose depth stage 4 bounds from the certified wall exit (geometry only, no response). Against 256 serial
+    iterations: the tethered four-bar thrown out to its cap, swung onto the ground, within 0.1 mm (RTX PRO 6000:
+    0.011 mm over 240 steps), every step on or inside the cap; the probe held 2 mm deep in the thin wall by a 20 N push,
+    a recovery contact in every world and step, with 256 Nesterov sweeps within 0.2 mm (0.07 mm, the serial sweep's
+    own distance from 4,096 serial iterations; the sweep is within 0.0003 mm of those). The push loads the closure,
+    so the refined responses converge more slowly here than unrefined ones: 64 Nesterov sweeps are 0.42 mm off
+    (unrefined: 0.10 mm, at their own fixed point 0.03 mm off the converged serial sweep), and plain sweeps creep, as
+    plain serial sweeps do.
+    """
+    for case, sweeps, nesterov, tolerance in (("distance", 64, False, 1.0e-4), ("mesh_recovery", 256, True, 2.0e-4)):
+        with test.subTest(case=case):
+            _, serial, _, serial_recovery = _four_bar_sweep_feature_run(device, case, {}, 256)
+            overrides = {**_SPARSE_SWEEP, "closure_direct_contact_sweeps": sweeps}
+            solver, direct, reach, recovery = _four_bar_sweep_feature_run(
+                device, case, overrides, 2, nesterov_momentum=nesterov
+            )
+            np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+            test.assertLess(np.linalg.norm(direct - serial, axis=2).max(), tolerance)
+            if case == "distance":
+                test.assertTrue(np.any(reach > 0.15 - 1.0e-5))
+                test.assertLess(reach.max(), 0.15 + 1.0e-6)
+            else:
+                np.testing.assert_array_equal(recovery, 2)
+                np.testing.assert_array_equal(serial_recovery, 2)
+            with test.assertRaises(NotImplementedError):
+                _four_bar_sweep_feature_run(device, case, _SPARSE_ELIM, 2, steps=0)
+
+
 def _joint_rows_scene(device, case):
     """A driven four-bar (BALL closure) with joint-limit or mimic rows; ``case`` picks them.
 
@@ -8438,6 +8590,7 @@ for _name in (
     "test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop",
     "test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
+    "test_sparse_direct_contact_sweep_with_distance_limits_and_mesh_recovery_matches_the_serial_sweep",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_sweep_row_offset_matches_the_full_layout",
     "test_dense_direct_closure_solve_matches_the_block_solve",
