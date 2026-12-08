@@ -23719,21 +23719,29 @@ _MFGS_WORLDS_PER_WARP_CHOICES = (1, 2, 4, 8, 16)
 # its lanes 0-3 again (:func:`_split_free_body_lanes`).
 _MFGS_FREE_BODY_ROW_LANES = 12
 _MFGS_FREE_BODY_MIN_LANES = 8
-# The automatic G (:func:`_auto_mfgs_worlds_per_warp`); the residency model is sm_120's, like the compact sweep's.
-_MFGS_AUTO_WARPS_PER_SM = 20
+# The automatic G (:func:`_auto_mfgs_worlds_per_warp`). The residency model is sm_120's: at most 24 blocks, 100 KiB of
+# shared memory per SM, 1 KiB reserved per block, 128-byte granularity. The sweep takes about 100-130 registers per
+# thread (108 measured on the Robotiq gripper at every G), which holds one-warp blocks to 16 per SM.
 _MFGS_AUTO_MIN_LANES = 4
 _MFGS_AUTO_DOFS_PER_LANE = 4
-_MFGS_AUTO_MIN_RESIDENT_WARPS = 18
+_MFGS_AUTO_REGISTER_BLOCKS = 16
+_MFGS_AUTO_MIN_GAIN = 1.5
 _MFGS_SM_MAX_BLOCKS = 24
 _MFGS_SM_SHARED_MEMORY = 100 * 1024
 _MFGS_SM_SMEM_PER_BLOCK_RESERVED = 1024
 _MFGS_SM_SMEM_GRANULARITY = 128
 
 
-def _mfgs_resident_warps(block_bytes: int) -> int:
-    """One-warp sweep blocks of ``block_bytes`` shared memory that one SM holds at once (at most 24)."""
-    smem = -(-block_bytes // _MFGS_SM_SMEM_GRANULARITY) * _MFGS_SM_SMEM_GRANULARITY
-    return min(_MFGS_SM_MAX_BLOCKS, _MFGS_SM_SHARED_MEMORY // (smem + _MFGS_SM_SMEM_PER_BLOCK_RESERVED))
+def _mfgs_resident_worlds(G: int, world_bytes: int) -> int:
+    """Worlds one SM holds at once with ``G`` worlds per one-warp block of ``world_bytes`` shared memory per world."""
+    block = _MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes
+    smem = -(-block // _MFGS_SM_SMEM_GRANULARITY) * _MFGS_SM_SMEM_GRANULARITY
+    blocks = min(
+        _MFGS_SM_MAX_BLOCKS,
+        _MFGS_AUTO_REGISTER_BLOCKS,
+        _MFGS_SM_SHARED_MEMORY // (smem + _MFGS_SM_SMEM_PER_BLOCK_RESERVED),
+    )
+    return G * blocks
 
 
 def _auto_mfgs_worlds_per_warp(
@@ -23741,11 +23749,11 @@ def _auto_mfgs_worlds_per_warp(
 ) -> int:
     """Worlds per warp of the general sweep when ``general_sweep_worlds_per_warp`` is ``"auto"``.
 
-    One world per warp gives each world the shortest sweep, so G stays 1 while the warps fit on the device at once
-    (``_MFGS_AUTO_WARPS_PER_SM`` per SM) and then doubles until they fit, within the caps: ``max_worlds``, at least
-    ``max(_MFGS_AUTO_MIN_LANES, dofs / _MFGS_AUTO_DOFS_PER_LANE)`` lanes per world, the block's shared memory
-    (``world_bytes`` per world) within ``max_block_bytes``, and at least ``_MFGS_AUTO_MIN_RESIDENT_WARPS`` packed blocks
-    resident per SM.
+    One world per warp gives each world the shortest sweep, so packing pays only while the worlds do not all fit on the
+    device at once. G doubles while they do not (:func:`_mfgs_resident_worlds` per SM, times ``sm_count``) and each
+    doubling still raises the resident worlds by ``_MFGS_AUTO_MIN_GAIN``, within the caps: ``max_worlds``, at least
+    ``max(_MFGS_AUTO_MIN_LANES, dofs / _MFGS_AUTO_DOFS_PER_LANE)`` lanes per world, and the block's shared memory
+    (``world_bytes`` per world) within ``max_block_bytes``.
 
     Args:
         dofs: Response DOFs per world.
@@ -23759,11 +23767,11 @@ def _auto_mfgs_worlds_per_warp(
         return 1
     G = 1
     while (
-        -(-worlds // G) > _MFGS_AUTO_WARPS_PER_SM * sm_count
+        worlds > _mfgs_resident_worlds(G, world_bytes) * sm_count
         and 2 * G <= max_worlds
         and 32 // (2 * G) >= max(_MFGS_AUTO_MIN_LANES, dofs / _MFGS_AUTO_DOFS_PER_LANE)
         and _MFGS_TILE_SHARED_STORAGE_BYTES + 2 * G * world_bytes <= max_block_bytes
-        and _mfgs_resident_warps(_MFGS_TILE_SHARED_STORAGE_BYTES + 2 * G * world_bytes) >= _MFGS_AUTO_MIN_RESIDENT_WARPS
+        and _mfgs_resident_worlds(2 * G, world_bytes) >= _MFGS_AUTO_MIN_GAIN * _mfgs_resident_worlds(G, world_bytes)
     ):
         G *= 2
     return G

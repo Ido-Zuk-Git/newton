@@ -8071,14 +8071,15 @@ def test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants(
         with test.assertRaisesRegex(ValueError, reason):
             build(2, **kw)
 
-    # 9 DOFs, 1 KiB per world: one world per warp while 20 warps per SM hold them all, then packed while at least 18
-    # packed blocks stay resident per SM (5 KiB blocks: 20; 9 KiB: 11).
+    # 9 DOFs, 1 KiB per world, 16 blocks per SM (registers): one world per warp while every world is resident
+    # (16 x 188), then doubled while the resident worlds grow by half (32, 64, but 8 worlds of 9 KiB: 11 x 8 = 88 < 96).
     def auto(worlds, sm_count=188, max_worlds=16):
         return solver_steel._auto_mfgs_worlds_per_warp(
             9, 1024, worlds, sm_count, max_worlds=max_worlds, max_block_bytes=48 * 1024
         )
 
-    test.assertEqual(auto(20 * 188), 1)
+    test.assertEqual(auto(16 * 188), 1)
+    test.assertEqual(auto(16 * 188 + 1), 2)
     test.assertEqual(auto(65536), 4)
     test.assertEqual(auto(65536, max_worlds=2), 2)
     test.assertEqual(auto(65536, sm_count=0), 1)
