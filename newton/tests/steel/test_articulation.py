@@ -6137,13 +6137,16 @@ _SPARSE_ELIM = {
 }
 
 
-def _build_landing_four_bar(device, worlds=2, heights=None):
+def _build_landing_four_bar(device, worlds=2, heights=None, adhesion=0.0):
     """A free-floating four-bar (base, two cranks, coupler, one BALL closure) that lands on four feet.
 
     The cranks carry stiff, damped drives, so the mechanism comes to rest; it starts tilted with its parallelogram
-    sheared, so the feet touch down one after another. ``heights`` [m] raises each world's start (default 0).
+    sheared, so the feet touch down one after another. ``heights`` [m] raises each world's start (default 0). A
+    positive ``adhesion`` [N] is the ground's ``steel:adhesion``.
     """
     template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    if adhesion:
+        SolverSteel.register_custom_attributes(template)
     base = template.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.002, 0.014, 0.014])))
     joints = [template.add_joint_free(base, parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_identity()))]
     cranks = []
@@ -6185,9 +6188,15 @@ def _build_landing_four_bar(device, worlds=2, heights=None):
                 coupler, xform=wp.transform(wp.vec3(x, y, -0.02), wp.quat_identity()), radius=0.03, cfg=cfg
             )
     builder = newton.ModelBuilder()
+    if adhesion:
+        SolverSteel.register_custom_attributes(builder)
     builder.replicate(template, worlds, spacing=(1.0, 0.0, 0.0))
-    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.01))
+    ground = builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.01))
     model = builder.finalize(device=device)
+    if adhesion:
+        values = model.steel.adhesion.numpy()
+        values[ground] = adhesion
+        model.steel.adhesion.assign(values)
     # Tilt each base and shear its parallelogram (joint coordinates are relative to the free joint's parent frame).
     q, q_start = model.joint_q.numpy(), model.joint_q_start.numpy()
     tilt = np.array(wp.quat_from_axis_angle(wp.normalize(wp.vec3(0.4, 1.0, 0.0)), 0.35))
@@ -6211,6 +6220,8 @@ def _four_bar_drop(
     nesterov_momentum=None,
     contact_warmstart=False,
     model_setup=None,
+    compliance=None,
+    adhesion=0.0,
     **solver_kwargs,
 ):
     """Drop the floating four-bar; return the solver, the body origins [m] per step and the resting impulses.
@@ -6218,11 +6229,15 @@ def _four_bar_drop(
     Per world: ``"contact"`` the last step's normal rows; ``"closure"`` the loop-closure rows and ``"parent_f"`` the
     ``body_parent_f`` [N, N m], each the median over the last ``rest`` steps. The loop is planar, so its out-of-plane
     closure row is nearly redundant with the hinges and a single step can carry an indeterminate self-stress.
-    ``model_setup`` edits the model before the solver is built; ``solver_kwargs`` go to :class:`SolverSteel`.
+    ``model_setup`` edits the model before the solver is built. ``compliance`` (stiffness [N/m], damping [N s/m])
+    makes every contact compliant (``contact_compliance``); ``adhesion`` [N] is the ground's ``steel:adhesion``;
+    ``solver_kwargs`` go to the solver.
     """
-    model = _build_landing_four_bar(device, worlds, heights)
+    model = _build_landing_four_bar(device, worlds, heights, adhesion)
     if model_setup is not None:
         model_setup(model)
+    if compliance is not None:
+        solver_kwargs.update(contact_compliance=True, friction_anchor_beta=0.0)
     with kernel_overrides(overrides):
         solver = SolverSteel(
             model,
@@ -6239,11 +6254,18 @@ def _four_bar_drop(
     control = model.control()
     pipe = newton.CollisionPipeline(model, contact_matching="latest" if contact_warmstart else "disabled")
     contacts = pipe.contacts()
+    if compliance is not None:
+        for name in ("rigid_contact_stiffness", "rigid_contact_damping", "rigid_contact_friction"):
+            setattr(contacts, name, wp.zeros(contacts.rigid_contact_max, dtype=float, device=model.device))
     observables = solver.observables({SolverSteel.ObservableKind.BODY_PARENT_F}, contacts=contacts)
     trajectory, closure, parent_f = [], [], []
     for step in range(steps):
         state_0.clear_forces()
         pipe.collide(state_0, contacts)
+        if compliance is not None:
+            contacts.rigid_contact_stiffness.fill_(compliance[0])
+            contacts.rigid_contact_damping.fill_(compliance[1])
+            contacts.rigid_contact_friction.fill_(1.0)
         solver.step(state_0, state_1, control, contacts, 1.0 / 120.0, observables=observables)
         state_0, state_1 = state_1, state_0
         trajectory.append(state_0.body_q.numpy()[:, :3].copy())
@@ -6699,16 +6721,130 @@ def test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop(test, devic
 
 
 def test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction(test, device):
-    """sweep: options that replace the regular response path or split its sweep are rejected by the constructor."""
+    """sweep: options that replace the regular response path or split its sweep are rejected by the constructor,
+    each with its reason and the setting to use."""
     model = _build_landing_four_bar(device)
     for options, message in (
-        ({"velocity_iterations": 2}, "velocity_iterations"),
-        ({"row_schedule": "phased"}, "row_schedule"),
-        # Point friction, which compliance needs, without its construction warning.
-        ({"contact_compliance": True, "friction_anchor_beta": 0.0}, "contact_compliance"),
+        ({"row_schedule": "phased"}, "row_schedule='phased' .*use 'interleaved'"),
+        ({"row_schedule": "contact_then_internal"}, "row_schedule='contact_then_internal' .*use 'interleaved'"),
+        (
+            {"articulated_contact_response": "propagation"},
+            "articulated_contact_response='propagation' .*use 'immediate'",
+        ),
+        ({"enable_bilateral_preelimination": True}, "pre-elimination .*closure_direct_mimic='factor'"),
     ):
         with kernel_overrides(_SPARSE_SWEEP), test.assertRaisesRegex(NotImplementedError, message):
             SolverSteel(model, iterations=2, articulation_constraint_max=256, **options)
+
+
+def test_sparse_direct_contact_sweep_velocity_iterations_match_the_serial_sweep(test, device):
+    """sweep with ``velocity_iterations``: the velocity-only pass re-solves the closures and sweeps the other rows.
+
+    The pass solves the closures once more from the position solve's velocity with the unbiased right-hand side,
+    reusing that solve's row scaling (so the same ``K``), and adds the impulses; then the regular sweep with the
+    position solve's responses, and the closure reaction. Against a converged serial sweep (256 position and 256
+    velocity iterations) the four-bar with 64 velocity sweeps lands within 0.5 mm and rests within 0.1 mm (RTX PRO
+    6000: 0.07 / 0.03 mm), closure impulses to 1% and ``body_parent_f`` to 5%. Without the velocity pass it would be
+    over 5 mm off (32 mm on that device): the published velocity drops the closures' and contacts' position bias.
+    """
+    _, serial, serial_last = _four_bar_drop(device, {}, iterations=256, velocity_iterations=256)
+    solver, bodies, last = _four_bar_drop(device, _SPARSE_SWEEP, iterations=2, velocity_iterations=64)
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    _assert_landing_matches(test, bodies, last, serial, serial_last, 5.0e-4, 1.0e-4)
+    _, without, _ = _four_bar_drop(device, _SPARSE_SWEEP, iterations=2)
+    test.assertGreater(np.linalg.norm(without - serial, axis=2).max(), 5.0e-3)
+
+
+def test_sparse_direct_contact_sweep_with_compliance_matches_the_serial_sweep(test, device):
+    """sweep with ``contact_compliance``: compliant contact rows on the regular rows, the mechanism side through the
+    factor.
+
+    Compliance replaces each compliant row's bias and adds ``gamma - cfm`` to its diagonal before the direct solve
+    adds ``J K^-1 J^T``; both add, so the order does not matter. Every contact is compliant (2e4 N/m, 100 N s/m);
+    against 256 serial iterations with the same law the four-bar lands within 2 mm and rests within 0.5 mm (RTX PRO
+    6000: 0.95 / 0.16 mm dense, 0.27 / 0.23 mm block; the serial sweep at 16 iterations is 2.5 mm off, and one step
+    from the same state differs by 0.005 mm, as without compliance), every foot loaded.
+    """
+    material = (2.0e4, 100.0)
+    _, serial, serial_last = _four_bar_drop(device, {}, iterations=256, compliance=material)
+    solver, bodies, last = _four_bar_drop(device, _SPARSE_SWEEP, iterations=2, compliance=material)
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    test.assertGreater(solver.compliance_contact_count, 0)
+    _assert_landing_matches(test, bodies, last, serial, serial_last, 2.0e-3, 5.0e-4, impulses=False)
+
+
+def test_sparse_direct_contact_sweep_with_adhesion_matches_the_serial_sweep(test, device):
+    """sweep with ``steel:adhesion`` and contact warm start: the mechanism side of the warm start is net of the pull.
+
+    The ground pulls each touching foot with 5 N (more than its share of the weight). Adhesive rows carry
+    ``lambda + A dt``; the warm start installs the velocity of the net impulses, on the mechanism side too. Against
+    256 serial iterations with warm start the four-bar lands within 2 mm and rests within 0.1 mm (RTX PRO 6000:
+    0.10 / 0.02 mm; with the raw impulses on the mechanism side it drifted 36 mm).
+    """
+    _, serial, serial_last = _four_bar_drop(device, {}, iterations=256, contact_warmstart=True, adhesion=5.0)
+    solver, bodies, last = _four_bar_drop(device, _SPARSE_SWEEP, iterations=2, contact_warmstart=True, adhesion=5.0)
+    test.assertTrue(solver._adhesion_enabled)
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    _assert_landing_matches(test, bodies, last, serial, serial_last, 2.0e-3, 1.0e-4)
+
+
+def test_sparse_direct_contact_sweep_builds_beside_a_paired_free_body(test, device):
+    """sweep: a 20-DOF looped mechanism and one free body per world, which select Steel's paired response on the
+    serial path, build in sweep mode without it; a free box that never touches the mechanism leaves the mechanism's
+    trajectory bit for bit as without the box."""
+
+    def ladder(box):
+        template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        _add_closure_ladder(template, 4, ground=True)
+        if box:
+            body = template.add_body(xform=wp.transform(wp.vec3(0.8, 0.0, 1.05), wp.quat_identity()))
+            cfg = newton.ModelBuilder.ShapeConfig(density=300.0, mu=0.5, gap=0.01)
+            template.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+        builder = newton.ModelBuilder()
+        builder.replicate(
+            template, 2, xforms=[wp.transform(wp.vec3(2.0 * w, 0.0, 0.0), wp.quat_identity()) for w in range(2)]
+        )
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.01)
+        cfg.collision_group = 1
+        builder.add_ground_plane(height=0.96, cfg=cfg)
+        return builder.finalize(device=device)
+
+    def run(model, overrides, iterations):
+        with kernel_overrides(overrides):
+            solver = SolverSteel(
+                model,
+                iterations=iterations,
+                update_mass_matrix_interval=1,
+                articulation_constraint_max=128,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            )
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        control = model.control()
+        pipe = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        contacts = pipe.contacts()
+        trajectory = []
+        for _ in range(60):
+            state_0.clear_forces()
+            pipe.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+            state_0, state_1 = state_1, state_0
+            trajectory.append(state_0.body_q.numpy().copy())
+        return solver, np.asarray(trajectory)
+
+    with_box, bare = ladder(True), ladder(False)
+    with kernel_overrides({}):
+        test.assertEqual(
+            SolverSteel(with_box, iterations=2, articulation_constraint_max=128)._paired_response_primary_size, 20
+        )
+    sweep = {**_SPARSE_DIRECT, "closure_direct_contacts": "sweep", "closure_direct_contact_sweeps": 16}
+    solver, boxed = run(with_box, sweep, 2)
+    test.assertIsNone(solver._paired_response_primary_size)
+    _, alone = run(bare, sweep, 2)
+    per_world = with_box.body_count // 2
+    mechanism = [w * per_world + b for w in range(2) for b in range(per_world - 1)]
+    test.assertTrue(np.all(np.isfinite(boxed)))
+    np.testing.assert_array_equal(boxed[:, mechanism], alone)
 
 
 def _four_bar_free_bodies_run(device, overrides, iterations, case, steps=240, worlds=2):
@@ -8591,6 +8727,10 @@ for _name in (
     "test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_contact_sweep_with_distance_limits_and_mesh_recovery_matches_the_serial_sweep",
+    "test_sparse_direct_contact_sweep_velocity_iterations_match_the_serial_sweep",
+    "test_sparse_direct_contact_sweep_with_compliance_matches_the_serial_sweep",
+    "test_sparse_direct_contact_sweep_with_adhesion_matches_the_serial_sweep",
+    "test_sparse_direct_contact_sweep_builds_beside_a_paired_free_body",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_sweep_row_offset_matches_the_full_layout",
     "test_dense_direct_closure_solve_matches_the_block_solve",
@@ -8621,6 +8761,9 @@ for _name in (
     "test_sparse_direct_sweep_drive_rows_match_the_serial_sweep",
     "test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
+    "test_sparse_direct_contact_sweep_velocity_iterations_match_the_serial_sweep",
+    "test_sparse_direct_contact_sweep_with_compliance_matches_the_serial_sweep",
+    "test_sparse_direct_contact_sweep_with_adhesion_matches_the_serial_sweep",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_sweep_row_offset_matches_the_full_layout",
 ):
