@@ -9877,6 +9877,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         reasons = [name for name, on in blocked.items() if on]
         # Free-body rows need at least 8 lanes per world.
         max_G = 32 // _MFGS_FREE_BODY_MIN_LANES if self._mf_rows_possible else max(_MFGS_WORLDS_PER_WARP_CHOICES)
+        if self._contact_torsion_enabled:
+            max_G = min(max_G, 32 // _MFGS_TORSION_MIN_LANES)
         world_bytes = _mfgs_block_shared_bytes(
             *mfgs_dims, **mfgs_metadata, pair_cache=self._mfgs_pair_cache, torsion_links=self._mfgs_torsion_links
         )
@@ -9890,8 +9892,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             if G > 1 and reasons:
                 raise ValueError(f"general_sweep_worlds_per_warp={G} is not supported with {', '.join(reasons)}")
             if G > max_G:
+                needs, lanes = (
+                    ("free-body rows", _MFGS_FREE_BODY_MIN_LANES)
+                    if self._mf_rows_possible
+                    else ("contact torsion", _MFGS_TORSION_MIN_LANES)
+                )
                 raise ValueError(
-                    f"general_sweep_worlds_per_warp={G}: free-body rows need {_MFGS_FREE_BODY_MIN_LANES} lanes per world "
+                    f"general_sweep_worlds_per_warp={G}: {needs} need {lanes} lanes per world "
                     f"(at most {max_G} worlds per warp)"
                 )
             if G > 1 and _MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes > smem:
@@ -22248,9 +22255,9 @@ def _get_pgs_solve_mf_gs_kernel(
         worlds_per_warp: Worlds ``G`` each warp solves, each on ``32 / G`` lanes with its own lane mask and shared
             memory slice (:func:`_pack_mf_gs_worlds`). Every reduction keeps the one-world warp's 32 partial sums
             and their butterfly order, so the results are bitwise those of ``G = 1``. Free-body rows need at least 8
-            lanes (``G <= 4``; the solver packs no further when free-body rows are possible). Packed: the interleaved
-            sweep with the ``"fixed_normal"`` or ``"coulomb_newton"`` friction update, contact torsion and the
-            free-rigid angular rows; the row phases, factor coordinates, the articulation-local skip, the split
+            lanes (``G <= 4``; the solver packs no further when free-body rows are possible), and so does contact
+            torsion. Packed: the interleaved sweep with the ``"fixed_normal"`` or ``"coulomb_newton"`` friction
+            update, contact torsion and the free-rigid angular rows; the row phases, factor coordinates, the articulation-local skip, the split
             phases and the bisection friction modes keep one world per warp.
     """
     G = int(worlds_per_warp)
@@ -22265,6 +22272,8 @@ def _get_pgs_solve_mf_gs_kernel(
             # The dense block solve (lane 0) rounds differently once the compiler contracts its products into FMAs
             # differently in the packed kernel (bitwise with fuse_fp off), so it keeps one world per warp.
             f"friction_mode={friction_mode!r}": friction_mode in ("bisection", "bisection_desaxce"),
+            f"contact_torsion on fewer than {_MFGS_TORSION_MIN_LANES} lanes": contact_torsion
+            and 32 // G < _MFGS_TORSION_MIN_LANES,
         }
         blocked = [name for name, on in unpacked.items() if on]
         if blocked:
@@ -23721,6 +23730,10 @@ _MFGS_WORLDS_PER_WARP_CHOICES = (1, 2, 4, 8, 16)
 # its lanes 0-3 again (:func:`_split_free_body_lanes`).
 _MFGS_FREE_BODY_ROW_LANES = 12
 _MFGS_FREE_BODY_MIN_LANES = 8
+# Lanes the contact torsion pass needs per world. At 4 lanes (G = 8) the Robotiq gripper's torsion rows rounded
+# differently from one world per warp (the compiler contracted the pass's products into FMAs differently; bitwise with
+# fuse_fp off), so torsion packs at most 4 worlds per warp, where every checked scene is bitwise.
+_MFGS_TORSION_MIN_LANES = 8
 # The automatic G (:func:`_auto_mfgs_worlds_per_warp`). The residency model is sm_120's: at most 24 blocks, 100 KiB of
 # shared memory per SM, 1 KiB reserved per block, 128-byte granularity. The sweep takes about 100-130 registers per
 # thread (108 measured on the Robotiq gripper at every G), which holds one-warp blocks to 16 per SM.

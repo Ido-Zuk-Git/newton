@@ -8041,9 +8041,9 @@ def test_packed_general_sweep_matches_one_world_per_warp(test, device):
     for 9 DOFs): with the direct solve's "sweep" mode (plain; Nesterov with contact warm start and the row offset)
     and on Steel's default serial path (plain; Nesterov with joint limits and joint friction); with contact torsion on
     the feet, whose spin rows' ``J v`` a packed lane sums the same way (serial with the host-prepared rows; "sweep" with
-    Nesterov and the device-prepared rows); and with mimic stars, whose symmetric Nesterov sweeps reverse the
-    non-contact rows on odd sweeps (serial path, a star in every other world; "sweep" mode, a star in every world).
-    Every general-sweep launch covers ``ceil(6 / G)`` warps.
+    Nesterov and the device-prepared rows) at 2 and 4 worlds per warp, torsion refusing 8 (4 lanes); and with mimic
+    stars, whose symmetric Nesterov sweeps reverse the non-contact rows on odd sweeps (serial path, a star in every
+    other world; "sweep" mode, a star in every world). Every general-sweep launch covers ``ceil(6 / G)`` warps.
     """
     heights = [0.0, 0.15, 0.03, 0.3, 0.08, 0.2]
     sweep = {**_SPARSE_SWEEP, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
@@ -8089,7 +8089,8 @@ def test_packed_general_sweep_matches_one_world_per_warp(test, device):
             test.assertTrue(launches)
             test.assertTrue(all(dim == [6] for _, dim in launches))
             test.assertTrue(np.isfinite(reference).all())
-            for G in (2, 4, 8):
+            # Contact torsion packs at most 4 worlds per warp (8 lanes).
+            for G in (2, 4) if "torsion" in name else (2, 4, 8):
                 solver, traj, impulses, launches = _general_sweep_run(
                     device, build(device, 6, heights), overrides, G, **kw
                 )
@@ -8099,6 +8100,12 @@ def test_packed_general_sweep_matches_one_world_per_warp(test, device):
                 np.testing.assert_array_equal(traj, reference, err_msg=f"{name} G={G}")
                 for a, b in zip(impulses, reference_impulses, strict=True):
                     np.testing.assert_array_equal(a, b, err_msg=f"{name} G={G}")
+            if "torsion" in name:
+                with (
+                    test.assertRaisesRegex(ValueError, "contact torsion need 8 lanes"),
+                    kernel_overrides({**overrides, "general_sweep_worlds_per_warp": 8}),
+                ):
+                    SolverSteel(build(device, 6, heights), articulation_constraint_max=64, **kw)
 
 
 def test_packed_general_sweep_matches_with_free_bodies(test, device):
