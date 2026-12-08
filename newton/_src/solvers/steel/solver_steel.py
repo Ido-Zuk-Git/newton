@@ -10363,7 +10363,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             wp.copy(self._ds_impulses_before, self._impulses)
             impulses_before = self._ds_impulses_before
         if self._contact_warmstart and not velocity_pass:
-            closure_direct_sweep.launch_warmstart(self)
+            closure_direct_sweep.launch_warmstart(
+                self, net_row_impulses(self, 0, self._impulses) if self._adhesion_enabled else None
+            )
         if self._ds_sweep_kernel is None:
             self._ds_sweep_kernel = self._pgs_solve_mf_gs_kernel_for_phase(
                 skip_factored_rows=True,
@@ -18063,7 +18065,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ("the sparse-diagonal contact solve", self._sparse_diagonal_contact_solve),
                 ("articulated_contact_response='propagation'", self._propagation_active),
                 (f"row_schedule={self._row_schedule!r}", self._row_schedule != "interleaved"),
-                ("steel:adhesion", self._adhesion_enabled),
                 ("rod joints", self._rod_material is not None),
                 # The immediate colors replace the sweep.
                 ("solve_mode='colored'", self._color_immediate),

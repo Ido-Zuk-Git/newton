@@ -281,8 +281,9 @@ def launch_stage_rows(solver) -> None:
     )
 
 
-def launch_warmstart(solver) -> None:
-    """Step 4: the mechanism side of the warm-start impulses."""
+def launch_warmstart(solver, impulses: wp.array | None = None) -> None:
+    """Step 4: the mechanism side of the warm-start impulses (``impulses``, default the solver's; with adhesion the net
+    impulses, less each adhesive row's pull, as the regular warm start installs them)."""
     buf = solver._closure_direct_sparse
     wp.launch(
         ds_sweep_warmstart,
@@ -294,7 +295,7 @@ def launch_warmstart(solver) -> None:
             buf.art_off,
             buf.dofi,
             solver._Y_world,
-            solver._impulses,
+            solver._impulses if impulses is None else impulses,
             solver._row_type,
             int(buf.mimic_factor),
         ],
@@ -310,6 +311,13 @@ def launch_closure_reaction(solver, v_closure: wp.array, impulses_before: wp.arr
     buf = solver._closure_direct_sparse
     dv = solver._v_out
     if buf.refine:
+        impulses = solver._impulses
+        if solver._adhesion_enabled and impulses_before is None:
+            # An adhesive row's impulse carries its pull A dt, which moved no velocity (seeded, or taken off the
+            # warm start); the pull cancels in the velocity pass's changes.
+            from .contact_adhesion import net_row_impulses  # noqa: PLC0415
+
+            impulses = net_row_impulses(solver, 0, impulses)
         # sum_r Z_r lambda_r into v_closure, which the reaction no longer needs.
         wp.launch(
             ds_sweep_response_sums,
@@ -321,8 +329,8 @@ def launch_closure_reaction(solver, v_closure: wp.array, impulses_before: wp.arr
                 buf.row_offset,
                 buf.dofi,
                 buf.cZ,
-                solver._impulses,
-                solver._impulses if impulses_before is None else impulses_before,
+                impulses,
+                impulses if impulses_before is None else impulses_before,
                 int(impulses_before is not None),
                 solver._row_type,
                 int(buf.mimic_factor),
