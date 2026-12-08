@@ -159,11 +159,16 @@ def ds_sweep_response_sums(
     dofi: wp.array2d[int],
     Z: wp.array3d[float],
     impulses: wp.array2d[float],
+    impulses_before: wp.array2d[float],
+    since: int,
     row_type: wp.array2d[int],
     mimic_factored: int,
     z_sum: wp.array[float],
 ):
-    """``sum_r Z_r lambda_r`` over the swept rows (refined responses), per mechanism DOF; ``Z`` starts at row ``row0``."""
+    """``sum_r Z_r lambda_r`` over the swept rows (refined responses), per mechanism DOF; ``Z`` starts at row ``row0``.
+
+    ``since``: over the impulse changes since ``impulses_before`` (the velocity pass, whose closure solve and sweep
+    add to the position solve's impulses)."""
     tid = wp.tid()
     world = tid // size
     d = tid - world * size
@@ -174,6 +179,8 @@ def ds_sweep_response_sums(
     acc = float(0.0)
     for r in range(row0, count):
         lam = impulses[world, r]
+        if since != 0:
+            lam = lam - impulses_before[world, r]
         t = row_type[world, r]
         if t == PGS_CONSTRAINT_TYPE_CONNECT or (mimic_factored != 0 and t == PGS_CONSTRAINT_TYPE_MIMIC):
             continue
@@ -296,8 +303,8 @@ def launch_warmstart(solver) -> None:
     )
 
 
-def launch_closure_reaction(solver, v_closure: wp.array) -> None:
-    """Step 6: the closures' share of the swept impulses."""
+def launch_closure_reaction(solver, v_closure: wp.array, impulses_before: wp.array | None = None) -> None:
+    """Step 6: the closures' share of the swept impulses (since ``impulses_before``, with refined responses)."""
     from .closure_direct_sparse import CLOSURE_FLOATS  # noqa: PLC0415
 
     buf = solver._closure_direct_sparse
@@ -315,6 +322,8 @@ def launch_closure_reaction(solver, v_closure: wp.array) -> None:
                 buf.dofi,
                 buf.cZ,
                 solver._impulses,
+                solver._impulses if impulses_before is None else impulses_before,
+                int(impulses_before is not None),
                 solver._row_type,
                 int(buf.mimic_factor),
             ],

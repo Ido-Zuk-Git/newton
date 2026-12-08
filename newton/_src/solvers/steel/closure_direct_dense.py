@@ -191,6 +191,7 @@ def get_dd_solve_kernel(
     DW: int = 0,
     MFAC: bool = False,
     WROWS: int = 0,
+    VPASS: bool = False,
 ) -> wp.Kernel:
     """Dense solve kernel for the group described by ``key`` (see :func:`plan_key`), ``G`` threads per world.
 
@@ -206,6 +207,11 @@ def get_dd_solve_kernel(
     and ``cdiag += J Y``; the factored rows (closures, and mimic rows with ``MFAC``) get a zero diagonal. ``refine``
     refines these responses too and writes their iterate sums to ``Zg`` by world row (``[world, row - R0, D]``, ``R0``
     the row offset's unstored leading rows when ``WROWS`` is set), for the closure reaction after the sweep.
+
+    ``VPASS`` (with ``CMODE`` 0 in ``key``): the closure solve of the velocity-only iterations, as
+    :func:`~newton._src.solvers.steel.closure_direct_sparse.velocity_pass_snippet` describes: the rows keep the
+    position solve's ``sqrt(w)`` scaling (so ``K`` and its factor are that solve's), ``b`` comes from ``rhs``, and the
+    impulses are added to the position solve's.
     """
     D, NA, KL, KJ, MAXR, M_D, rows_local, supports, paths, perm, CMODE, C, KS, KZ, SIDES = key
     iperm = [0] * D
@@ -293,21 +299,27 @@ def get_dd_solve_kernel(
             emit("        float sw = 0.0f, q = 0.0f;")
             if r < rows_local[kl]:
                 emit(f"        if (valid{kl}) {{")
-                emit(f"            float b = rhs.data[wrow + slot{kl} + {r}];")
-                emit("            float e = eps;")
-                emit("            if (bias_mode == 1) {")
-                emit("                const float f = 1.0f + h_dt * spring_b + h_dt * h_dt * spring_k;")
-                emit(
-                    f"                b = -target_velocity.data[wrow + slot{kl} + {r}] + (h_dt * spring_k * phi.data[wrow + slot{kl} + {r}] - jz) / f;"
-                )
-                emit("                e = eps / f;")
-                emit("            }")
-                emit("            const float w = js > 0.0f ? 1.0f / (e * js) : 0.0f;")
-                emit("            sw = sqrtf(w);")
-                emit("            q = sw * (jv + b);")
-                emit("        }")
+                if VPASS:
+                    # The position solve's sqrt(w); the rows j are already scaled by it.
+                    emit(f"            sw = SWp[{kl * MAXR + r}];")
+                    emit(f"            q = jv + sw * rhs.data[wrow + slot{kl} + {r}];")
+                    emit("        }")
+                else:
+                    emit(f"            float b = rhs.data[wrow + slot{kl} + {r}];")
+                    emit("            float e = eps;")
+                    emit("            if (bias_mode == 1) {")
+                    emit("                const float f = 1.0f + h_dt * spring_b + h_dt * h_dt * spring_k;")
+                    emit(
+                        f"                b = -target_velocity.data[wrow + slot{kl} + {r}] + (h_dt * spring_k * phi.data[wrow + slot{kl} + {r}] - jz) / f;"
+                    )
+                    emit("                e = eps / f;")
+                    emit("            }")
+                    emit("            const float w = js > 0.0f ? 1.0f / (e * js) : 0.0f;")
+                    emit("            sw = sqrtf(w);")
+                    emit("            q = sw * (jv + b);")
+                    emit("        }")
             for a, d in enumerate(sup):
-                emit(f"        J{kl}_{r}_{a} = j{a} * sw;")
+                emit(f"        J{kl}_{r}_{a} = j{a}{'' if VPASS else ' * sw'};")
                 emit(f"        g[{iperm[d]}] -= J{kl}_{r}_{a} * q;")
             emit(f"        Q{kl}_{r} = q; S{kl}_{r} = sw;")
             emit("    }")
@@ -412,7 +424,8 @@ def get_dd_solve_kernel(
         emit(f"    if (writer && valid{kl}) {{")
         for r in range(rows_local[kl]):
             dot = " + ".join(f"J{kl}_{r}_{a} * sm[{iperm[d]}]" for a, d in enumerate(sup)) or "0.0f"
-            emit(f"        impulses.data[wrow + slot{kl} + {r}] = -S{kl}_{r} * ((float)nsolve * Q{kl}_{r} + ({dot}));")
+            lam = f"impulses.data[wrow + slot{kl} + {r}]"
+            emit(f"        {lam} = {lam + ' ' if VPASS else ''}-S{kl}_{r} * ((float)nsolve * Q{kl}_{r} + ({dot}));")
         emit("    }")
 
     def emit_refine() -> None:
@@ -649,20 +662,38 @@ def get_dd_solve_kernel(
     name = f"closure_dd_solve_{D}_{KL}_{MAXR}_c{CMODE}_g{G}{tag}_{digest:x}"
     if CMODE == 2:
         name += f"_dw{DW}{'_mf' if MFAC else ''}{f'_wr{WROWS}' if WROWS else ''}"
+    if VPASS:
+        name += "_vp"
     dd_solve.__name__ = name
     dd_solve.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(dd_solve)
 
 
-def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, spring_k: float, spring_b: float, qd0) -> None:
-    """Rows, assembly, factor, solves, velocity, impulses and contact responses: ``buf.dense_lanes`` threads per world."""
+def launch_solve(
+    solver,
+    rhs: wp.array,
+    iterations: int,
+    dt: float,
+    spring_k: float,
+    spring_b: float,
+    qd0,
+    velocity_pass: bool = False,
+) -> None:
+    """Rows, assembly, factor, solves, velocity, impulses and contact responses: ``buf.dense_lanes`` threads per world.
+
+    ``velocity_pass``: the closure solve of the velocity-only iterations (``VPASS`` of :func:`get_dd_solve_kernel`),
+    no responses.
+    """
     from .closure_direct_sparse import CLOSURE_FLOATS  # noqa: PLC0415
 
     buf = solver._closure_direct_sparse
     if buf.dense_key is None:
         buf.dense_key = plan_key(buf)
-    sweep = buf.cmode == 2
-    if sweep:
+    sweep = buf.cmode == 2 and not velocity_pass
+    if velocity_pass:
+        key = (*buf.dense_key[:10], 0, *buf.dense_key[11:])
+        kernel = get_dd_solve_kernel(key, CLOSURE_FLOATS, buf.dense_lanes, buf.dense_pattern, VPASS=True)
+    elif sweep:
         kernel = get_dd_solve_kernel(
             buf.dense_key,
             CLOSURE_FLOATS,

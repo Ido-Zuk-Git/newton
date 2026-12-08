@@ -1428,6 +1428,44 @@ def launch_factor_mimic_rows(solver, state_in) -> None:
 _WARP_SUM = "for (int o = 16; o > 0; o >>= 1) {v} += __shfl_xor_sync(0xFFFFFFFF, {v}, o); {v} = __shfl_sync(0xFFFFFFFF, {v}, 0);"
 
 
+def velocity_pass_snippet(snippet: str, MAXR: int) -> str:
+    """The solve block's closure solve for the velocity-only iterations (``closure_direct_contacts="sweep"``).
+
+    It starts from the position solve's velocity and reuses that solve's rows: ``Jw`` already holds ``sqrt(w) J`` and
+    ``swrow`` ``sqrt(w)``, so they are read, not rescaled, and ``K`` and its factor are the position solve's bit for
+    bit (the factor is recomputed, the solve keeps no factor between launches). ``r0 = sqrt(w) (J v + b)`` takes ``b``
+    from ``rhs`` (the unbiased right-hand side) whatever the bias mode, and the impulses are added to the position
+    solve's instead of replacing them. Use with ``CMODE`` 0: the regular rows keep the position solve's responses
+    ``Y`` and diagonal.
+    """
+    weights = """                const float w = js > 0.0f ? 1.0f / (e * js) : 0.0f;
+                sw = sqrtf(w);
+                q = sw * (jv + b);"""
+    store = f"if (lane == 0) {{ Q[kl * {MAXR} + r] = q; SW[kl * {MAXR} + r] = sw; }}"
+    write = f"impulses.data[wrow + slot + r] = -SW[kl * {MAXR} + r] * ((float)nsolve * Q[kl * {MAXR} + r] + dot);"
+    replacements = (
+        # sw is the position solve's; jv is already a scaled row times v
+        (weights, """                sw = SW[kl * {MAXR} + r];
+                q = jv + sw * rhs.data[wrow + slot + r];""".replace("{MAXR}", str(MAXR))),
+        ("if (bias_mode == 1) {", "if (false) {"),
+        (store, f"if (lane == 0) Q[kl * {MAXR} + r] = q;"),
+        (
+            write,
+            f"impulses.data[wrow + slot + r] = impulses.data[wrow + slot + r] - SW[kl * {MAXR} + r] * "
+            f"((float)nsolve * Q[kl * {MAXR} + r] + dot);",
+        ),
+    )
+    for old, new in replacements:
+        if snippet.count(old) != 1:
+            raise RuntimeError(f"unexpected closure solve shape for the velocity pass: {old.strip()[:60]!r}")
+        snippet = snippet.replace(old, new, 1)
+    # The rows stay as the position solve scaled them.
+    lines = [line for line in snippet.split("\n") if "Jk[r * " in line and "= jr[sl] * sw;" in line]
+    if len(lines) != 1:
+        raise RuntimeError("unexpected closure solve shape for the velocity pass: the row scaling")
+    return snippet.replace(lines[0], "", 1)
+
+
 @cache
 def get_ds_solve_kernel(
     D: int,
@@ -1457,6 +1495,7 @@ def get_ds_solve_kernel(
     DW: int = 0,
     MFAC: bool = False,
     WROWS: int = 0,
+    VPASS: bool = False,
 ) -> wp.Kernel:
     """Per-world block solve.
 
@@ -1465,6 +1504,8 @@ def get_ds_solve_kernel(
     ``Yg`` (``[world, row, DW]``, the mechanism's DOFs at offset ``cbase[world]``, ``WROWS`` rows stored per world,
     default ``M_D``), and ``cdiag += J Y``; the factored rows' diagonal is set to zero so the regular sweep skips them.
     ``MFAC``: the mimic rows are factored.
+
+    ``VPASS``: the closure solve of the velocity-only iterations (:func:`velocity_pass_snippet`); use with ``CMODE`` 0.
     """
     TPT = max(1, (TILES + NT - 1) // NT)
     SLOT = NT // BC
@@ -2594,6 +2635,8 @@ def get_ds_solve_kernel(
 #endif
 #endif
 """
+    if VPASS:
+        snippet = velocity_pass_snippet(snippet, MAXR)
 
     @wp.func_native(snippet)
     def ds_solve_native(
@@ -2813,6 +2856,7 @@ def get_ds_solve_kernel(
         + (f"_cc{C}_{KS}_{SIDES}_r{YR}" if CMODE == 1 else "")
         + (f"_ref{REFINE}" if REFINE else "")
         + (f"_dw{DW}{'_mf' if MFAC else ''}{f'_wr{WROWS}' if WROWS else ''}" if CMODE == 2 else "")
+        + ("_vp" if VPASS else "")
         + ("_t" if TIMING else "")
     )
     ds_solve.__name__ = name
@@ -2831,8 +2875,12 @@ def solve_smem_bytes(buf) -> int:
     return buf.smem_bytes
 
 
-def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
-    """Rows, assembly, factor, solves, velocity and impulses: one block per world."""
+def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, velocity_pass: bool = False) -> None:
+    """Rows, assembly, factor, solves, velocity and impulses: one block per world.
+
+    ``velocity_pass`` (``closure_direct_contacts="sweep"`` with ``velocity_iterations``): the closure solve of the
+    velocity-only iterations (:func:`velocity_pass_snippet`), no responses.
+    """
     buf = solver._closure_direct_sparse
     device = solver.model.device
     tau = solver._closure_direct_timeconst
@@ -2843,8 +2891,9 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
     if buf.dense:
         from . import closure_direct_dense  # noqa: PLC0415
 
-        closure_direct_dense.launch_solve(solver, rhs, iterations, dt, spring_k, spring_b, qd0)
+        closure_direct_dense.launch_solve(solver, rhs, iterations, dt, spring_k, spring_b, qd0, velocity_pass)
         return
+    cmode = 0 if velocity_pass else buf.cmode
     kernel = _set_dynamic_smem(
         get_ds_solve_kernel(
             buf.D,
@@ -2862,7 +2911,7 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
             buf.BC,
             buf.wb_in_vec,
             buf.timing_enabled,
-            buf.cmode,
+            cmode,
             buf.yw,
             buf.yoff,
             buf.C,
@@ -2870,10 +2919,11 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
             buf.KZ,
             buf.sides,
             buf.yr,
-            buf.refine,
-            buf.DW if buf.cmode == 2 else 0,
-            bool(buf.cmode == 2 and buf.mimic_factor),
-            (buf.M_D - buf.row_offset) if buf.row_offset else 0,
+            buf.refine if cmode else 0,
+            buf.DW if cmode == 2 else 0,
+            bool(cmode == 2 and buf.mimic_factor),
+            (buf.M_D - buf.row_offset) if buf.row_offset and cmode == 2 else 0,
+            velocity_pass,
         ),
         buf.smem_bytes,
     )

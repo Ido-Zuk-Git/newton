@@ -3957,6 +3957,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # and its regular sweep kernel.
         self._ds_sweep_size = None
         self._ds_v_closure = None
+        self._ds_impulses_before = None
         self._ds_sweep_kernel = None
         self._ds_contacts_present = False
         self._ds_joint_rows = False
@@ -4356,6 +4357,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (self._enable_joint_limits and self._joint_limit_sizes) or (buf.n_mimic and not buf.mimic_factor)
             )
             self._ds_v_closure = wp.zeros_like(self._v_out)
+            if buf.refine and self._velocity_iterations > 0:
+                # The impulses before the velocity pass's sweep (_launch_ds_regular_sweep).
+                self._ds_impulses_before = wp.zeros_like(self._impulses)
             if self._ds_row_offset:
                 # Before the H^-1 J^T kernels are built: they start at the first stored row.
                 closure_direct_sweep.allocate_row_offset_rows(self)
@@ -10153,6 +10157,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         freeze_drive_rows: bool = False,
         friction_start_iteration: int = 0,
         iteration_offset: int = 0,
+        velocity_pass: bool = False,
     ) -> None:
         """Run the immediate response's sweep (:meth:`_launch_pgs_sweep`); with pinch blocks in a world, one sweep at a
         time with the blocks solved after each, branching on the device so a step without a block keeps the fused
@@ -10163,6 +10168,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             regularize=regularize,
             freeze_drive_rows=freeze_drive_rows,
             friction_start_iteration=friction_start_iteration,
+            velocity_pass=velocity_pass,
         )
         block = self._immediate_block
         if block is None or iterations <= 0:
@@ -10200,6 +10206,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         friction_start_iteration: int = 0,
         iteration_offset: int = 0,
         local: bool = True,
+        velocity_pass: bool = False,
     ) -> None:
         """Run the fused matrix-free Gauss-Seidel sweep over the dense and free-body rows.
 
@@ -10212,6 +10219,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             friction_start_iteration: First iteration that solves friction rows.
             iteration_offset: Iteration index of the first sweep.
             local: Also run the articulation-local solves (the general sweep alone otherwise).
+            velocity_pass: The velocity-only iterations (the sparse direct solve's sweep mode reuses the position
+                solve's responses).
         """
         if self._immediate_colors is not None:
             internal, limits = self._internal_row_phases()
@@ -10252,7 +10261,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._launch_sparse_diagonal_solve(rhs, iterations, **gate)
             return
         if self._closure_ds_active and self._closure_ds_sweep:
-            self._launch_ds_regular_sweep(rhs, iterations, regularize, friction_start_iteration)
+            self._launch_ds_regular_sweep(
+                rhs,
+                iterations,
+                regularize,
+                friction_start_iteration,
+                velocity_pass=velocity_pass,
+                freeze_drive_rows=freeze_drive_rows,
+            )
             return
         if self._closure_ds_active:
             closure_direct_sparse.launch_solve(self, rhs, iterations, self._closure_direct_dt)
@@ -10305,27 +10321,48 @@ class SolverSteel(SolverBase, CouplingInterface):
             launch(0, iterations, iteration_offset=iteration_offset)
 
     def _launch_ds_regular_sweep(
-        self, rhs: wp.array, iterations: int, regularize: bool, friction_start_iteration: int
+        self,
+        rhs: wp.array,
+        iterations: int,
+        regularize: bool,
+        friction_start_iteration: int,
+        *,
+        velocity_pass: bool = False,
+        freeze_drive_rows: bool = False,
     ) -> None:
         """``closure_direct_contacts="sweep"``: the direct closure solve, then Steel's regular sweep over the other rows.
 
         The solve kernel also writes the mechanism block of every other row's response through the closure factor
-        (``Y = K^-1 J^T``) and the diagonal; see ``closure_direct_sweep.py`` for the step order.
+        (``Y = K^-1 J^T``) and the diagonal; see ``closure_direct_sweep.py`` for the step order. ``velocity_pass``
+        (the velocity-only iterations, ``iterations`` sweeps): the closure solve once more from the position solve's
+        velocity with the unbiased right-hand side, its impulses added to the position solve's, then the regular
+        sweep and the closure reaction with the position solve's responses and diagonal (``K`` is unchanged).
         """
         buf = self._closure_direct_sparse
-        if buf.row_offset:
-            closure_direct_sweep.launch_check_row_offset(self)
-        closure_direct_sparse.launch_solve(self, rhs, iterations, self._closure_direct_dt)
-        if self._has_drive_rows:
-            # The diagonal now holds the mechanism's J K^-1 J^T: the drive rows' unit responses.
-            self._launch_drive_desc(self._closure_direct_dt)
-        sweeps = self._closure_ds_contact_sweeps
+        if velocity_pass:
+            closure_direct_sparse.launch_solve(
+                self, rhs, self._iterations, self._closure_direct_dt, velocity_pass=True
+            )
+            sweeps = iterations
+        else:
+            if buf.row_offset:
+                closure_direct_sweep.launch_check_row_offset(self)
+            closure_direct_sparse.launch_solve(self, rhs, iterations, self._closure_direct_dt)
+            if self._has_drive_rows:
+                # The diagonal now holds the mechanism's J K^-1 J^T: the drive rows' unit responses.
+                self._launch_drive_desc(self._closure_direct_dt)
+            sweeps = self._closure_ds_contact_sweeps
         if not self._ds_contacts_present or sweeps <= 0:
             return
+        impulses_before = None
         if not buf.refine:
             # Refined responses take the closures' share from the impulses instead (launch_closure_reaction).
             wp.copy(self._ds_v_closure, self._v_out)
-        if self._contact_warmstart:
+        elif velocity_pass:
+            # ... from the velocity pass's impulse changes only: the position pass took its share already.
+            wp.copy(self._ds_impulses_before, self._impulses)
+            impulses_before = self._ds_impulses_before
+        if self._contact_warmstart and not velocity_pass:
             closure_direct_sweep.launch_warmstart(self)
         if self._ds_sweep_kernel is None:
             self._ds_sweep_kernel = self._pgs_solve_mf_gs_kernel_for_phase(
@@ -10342,7 +10379,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(sweeps),
                 self._relaxation,
                 int(regularize),
-                0,
+                int(freeze_drive_rows),
                 0,
                 int(min(friction_start_iteration, sweeps)),
                 0,
@@ -10353,7 +10390,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if self._enable_joint_velocity_limits:
             closure_direct_sweep.launch_count_velocity_limit_violations(self)
-        closure_direct_sweep.launch_closure_reaction(self, self._ds_v_closure)
+        closure_direct_sweep.launch_closure_reaction(self, self._ds_v_closure, impulses_before)
 
     def _launch_paired_factor_solve(
         self, rhs: wp.array, iterations: int, *, friction_start_iteration: int = 0, iteration_offset: int = 0
@@ -11098,6 +11135,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._velocity_iterations,
                     regularize=False,
                     freeze_drive_rows=freeze_drive_rows,
+                    velocity_pass=True,
                 )
             wp.copy(self._qd_work, self._v_out_snap)
             # Integration can overwrite the input velocity. Reuse the consumed position-solve
@@ -18019,7 +18057,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         unsupported = [
             name
             for name, enabled in (
-                ("velocity_iterations > 0", self._velocity_iterations > 0),
                 ("the sparse mass matrix", self._sparse_mass_matrix_active),
                 ("bilateral pre-elimination", self._preelim_active),
                 ("the paired response", self._paired_response_primary_size is not None),
