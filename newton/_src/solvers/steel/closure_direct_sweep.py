@@ -30,8 +30,9 @@ Row offset (kernel override ``closure_sweep_row_offset=True``): the factored row
 rows, and the regular J / Y buffers do not store them (:func:`allocate_row_offset_rows`): world ``w``'s row ``r``
 lives at row ``w (M - R0) + r`` of a buffer of ``W (M - R0) + R0`` rows, so its unused leading rows alias the
 previous world's last rows. With several articulations per world the world J / Y and every size group's J / Y get
-the same layout (a world's leading slots are factored rows in every group). Nothing writes a row below ``R0``: the
-row builders write only their slots, the native ones through the array strides, the groups' H^-1 J^T kernels and the
+the same layout (a world's leading slots are factored rows in every group), and the mechanism's group J is the world
+J's block when the mechanism has the same DOF offset in every world. Nothing writes a row below ``R0``: the row
+builders write only their slots, the native ones through the array strides, the groups' H^-1 J^T kernels and the
 diagonal and warm-start readers start at ``SolverSteel._jy_row0``, host contact torsion goes through
 :func:`rows_numpy` / :func:`rows_assign`. :func:`launch_check_row_offset` counts the worlds whose factored rows are
 not exactly the leading ``R0`` (status[3]). Results are bit for bit those without the offset.
@@ -39,6 +40,7 @@ not exactly the leading ``R0`` (status[3]). Results are bit for bit those withou
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from .friction_patches import WARP_DETERMINISM_OFF
@@ -84,13 +86,15 @@ def ds_sweep_stage_rows(
     size: int,
     art_off: wp.array[int],
     row0: int,
+    copy_j: int,
     J_group: wp.array3d[float],
     J_world: wp.array3d[float],
     Y_world: wp.array3d[float],
 ):
     """Copy the mechanism's rows into the world rows and zero their mechanism response block (several articulations).
 
-    Rows below ``row0`` (the row offset's unstored leading rows, all factored) are never touched."""
+    Rows below ``row0`` (the row offset's unstored leading rows, all factored) are never touched; ``copy_j`` 0: the
+    group J is the world J's block (the row offset's layout), only the response block is zeroed."""
     tid = wp.tid()
     world = tid // max_constraints
     r = tid - world * max_constraints
@@ -100,7 +104,8 @@ def ds_sweep_stage_rows(
         return
     off = art_off[world]
     for d in range(size):
-        J_world[world, r, off + d] = J_group[world, r, d]
+        if copy_j != 0:
+            J_world[world, r, off + d] = J_group[world, r, d]
         Y_world[world, r, off + d] = 0.0
 
 
@@ -215,6 +220,7 @@ def launch_stage_rows(solver) -> None:
             buf.size,
             buf.art_off,
             solver._jy_row0,
+            int(not solver._ds_mech_j_in_world),
             solver._J_by_size[buf.size],
         ],
         outputs=[solver._J_world, solver._Y_world],
@@ -297,7 +303,8 @@ def _offset_rows(solver, blocks: int, cols: int) -> wp.array:
     Block ``b``'s row ``r`` lives at row ``b (M - R0) + r`` of a ``(blocks (M - R0) + R0, cols)`` buffer, so rows
     ``[R0, M)`` of the blocks tile the buffer past its first ``R0`` rows and a block's rows ``[0, R0)`` alias the
     previous block's last rows: nothing may write them. The buffer is 2-D, so no dimension passes the int32 limit
-    (16,384 flower worlds hold 2.3e9 floats); the view keeps it and ``R0`` (``_row_offset_storage``).
+    (16,384 flower worlds hold 2.3e9 floats); the view keeps it (``_row_offset_storage``) and ``R0``
+    (``_row_offset_r0``).
     """
     buf = solver._closure_direct_sparse
     M, R0 = buf.M_D, buf.R0
@@ -310,45 +317,45 @@ def _offset_rows(solver, blocks: int, cols: int) -> wp.array:
         strides=((M - R0) * cols * 4, cols * 4, 4),
         device=device,
     )
-    view._row_offset_storage = (storage, R0)
+    view._row_offset_storage = storage
+    view._row_offset_r0 = R0
     solver._ds_row_offset_storage.append(storage)
     return view
 
 
-def stored_rows(view: wp.array) -> tuple[wp.array, int] | None:
-    """``(storage, R0)`` of a row-offset view, else None."""
-    return getattr(view, "_row_offset_storage", None)
-
-
 def zero_rows(array: wp.array) -> None:
     """Zero a row buffer; a row-offset view through its storage (one memset, no aliased element twice)."""
-    stored = stored_rows(array)
-    (array if stored is None else stored[0]).zero_()
+    getattr(array, "_row_offset_storage", array).zero_()
 
 
 def rows_numpy(array: wp.array):
     """Host copy of a ``(blocks, M, cols)`` row buffer; a row-offset view's unstored rows read as zero."""
-    stored = stored_rows(array)
-    if stored is None:
+    R0 = getattr(array, "_row_offset_r0", 0)
+    if not R0:
         return array.numpy()
-    import numpy as np  # noqa: PLC0415
-
-    storage, R0 = stored
+    storage = getattr(array, "_row_offset_storage", None)
     blocks, M, cols = array.shape
-    out = np.zeros((blocks, M, cols), dtype=np.float32)
-    out[:, R0:, :] = storage.numpy()[R0:].reshape(blocks, M - R0, cols)
+    if storage is None:
+        out = array.numpy()  # a block view of another buffer (the world J): a contiguous copy
+    else:
+        out = np.empty((blocks, M, cols), dtype=np.float32)
+        out[:, R0:, :] = storage.numpy()[R0:].reshape(blocks, M - R0, cols)
+    out[:, :R0, :] = 0.0
     return out
 
 
 def rows_assign(array: wp.array, values) -> None:
     """Write a host ``(blocks, M, cols)`` row buffer back; a row-offset view takes only its stored rows."""
-    stored = stored_rows(array)
-    if stored is None:
+    R0 = getattr(array, "_row_offset_r0", 0)
+    if not R0:
         array.assign(values)
         return
-    storage, R0 = stored
+    storage = getattr(array, "_row_offset_storage", None)
     blocks, M, cols = array.shape
-    storage[R0:].assign(values[:, R0:, :].reshape(blocks * (M - R0), cols))
+    if storage is None:
+        array[:, R0:, :].assign(values[:, R0:, :])
+    else:
+        storage[R0:].assign(values[:, R0:, :].reshape(blocks * (M - R0), cols))
 
 
 def allocate_row_offset_rows(solver) -> None:
@@ -376,10 +383,28 @@ def allocate_row_offset_rows(solver) -> None:
     solver._Y_world = _offset_rows(solver, buf.W, buf.DW)
     for group_size in solver._size_groups:
         n_arts = solver._n_arts_by_size[group_size]
-        solver._J_by_size[group_size] = _offset_rows(solver, n_arts, group_size)
         if group_size != size:
+            solver._J_by_size[group_size] = _offset_rows(solver, n_arts, group_size)
             # The mechanism's responses live in the world Y only.
             solver._Y_by_size[group_size] = _offset_rows(solver, n_arts, group_size)
+    off = buf.art_off.numpy()
+    if np.all(off == off[0]):
+        # The mechanism sits at the same DOF offset in every world: its group J is that block of the world J, so
+        # the builders write the world rows directly and ds_sweep_stage_rows copies nothing.
+        J_world = solver._J_world
+        view = wp.array(
+            ptr=J_world.ptr + int(off[0]) * 4,
+            dtype=wp.float32,
+            shape=(buf.W, buf.M_D, size),
+            strides=J_world.strides,
+            device=solver.model.device,
+        )
+        view._row_offset_r0 = R0
+        view._row_offset_base = J_world  # keeps the world buffer alive with the view
+        solver._J_by_size[size] = view
+        solver._ds_mech_j_in_world = True
+    else:
+        solver._J_by_size[size] = _offset_rows(solver, buf.W, size)
 
 
 def launch_check_row_offset(solver) -> None:

@@ -3961,8 +3961,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._ds_joint_rows = False
         # closure_sweep_row_offset: the regular J / Y buffers do not store each world's leading factored rows (see
         # closure_direct_sweep.allocate_row_offset_rows); _jy_row0 is that row count once known (0: every row stored).
-        self._ds_row_offset = bool(self._closure_ds_sweep and self._kernel_overrides.get("closure_sweep_row_offset", False))
+        self._ds_row_offset = bool(
+            self._closure_ds_sweep and self._kernel_overrides.get("closure_sweep_row_offset", False)
+        )
         self._jy_row0 = 0
+        # Set by the row offset when the mechanism's group J is a block view of the world J (several articulations).
+        self._ds_mech_j_in_world = False
         if not model.device.is_cuda:
             # The tiled and native kernels are CUDA-only; CPU runs the scalar Warp kernels.
             self._cholesky_kernel = "loop"
