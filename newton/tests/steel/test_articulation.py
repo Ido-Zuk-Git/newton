@@ -6609,6 +6609,95 @@ def test_sparse_direct_sweep_drive_rows_match_the_serial_sweep(test, device):
         SolverSteel(model, iterations=2, articulation_constraint_max=256, drive_mode="rows")
 
 
+def _four_bar_velocity_limit_run(device, overrides, iterations, limit, closed=True, steps=240):
+    """The landing four-bar with joint velocity limits [rad/s] on its hinges; ``closed`` starts the loop closed.
+
+    Returns the solver, the body origins [m] per step, the largest hinge rate [rad/s] per step and the loop-closing
+    ball joint's anchor gap [m] per step (largest over worlds).
+    """
+    model = _build_landing_four_bar(device)
+    q, q_start = model.joint_q.numpy(), model.joint_q_start.numpy()
+    jt = model.joint_type.numpy()
+    if closed:
+        # The default start shears the parallelogram (both cranks at 0.4 rad, coupler at 0); close it.
+        for j in np.flatnonzero(jt == newton.JointType.FREE):
+            q[q_start[j] + 9] = -q[q_start[j] + 7]
+        model.joint_q.assign(q)
+    qd_start = model.joint_qd_start.numpy()
+    hinges = np.asarray([qd_start[j] for j in np.flatnonzero(jt == newton.JointType.REVOLUTE)])
+    limits = model.joint_velocity_limit.numpy()
+    limits[hinges] = limit
+    model.joint_velocity_limit.assign(limits)
+    ball = np.flatnonzero(jt == newton.JointType.BALL)
+    parent, child = model.joint_parent.numpy()[ball], model.joint_child.numpy()[ball]
+    X_p, X_c = model.joint_X_p.numpy()[ball, :3], model.joint_X_c.numpy()[ball, :3]
+    with kernel_overrides(overrides):
+        solver = SolverSteel(
+            model,
+            iterations=iterations,
+            update_mass_matrix_interval=1,
+            articulation_constraint_max=256,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            enable_joint_velocity_limits=True,
+        )
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    pipe = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    contacts = pipe.contacts()
+
+    def anchor(pose, point):
+        return np.array(wp.transform_point(wp.transform(wp.vec3(*pose[:3]), wp.quat(*pose[3:])), wp.vec3(*point)))
+
+    trajectory, rates, gaps = [], [], []
+    for _ in range(steps):
+        state_0.clear_forces()
+        pipe.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+        state_0, state_1 = state_1, state_0
+        body_q = state_0.body_q.numpy()
+        trajectory.append(body_q[:, :3].copy())
+        rates.append(np.abs(state_0.joint_qd.numpy()[hinges]).max())
+        gaps.append(
+            max(
+                np.linalg.norm(anchor(body_q[p], a) - anchor(body_q[c], b))
+                for p, c, a, b in zip(parent, child, X_p, X_c, strict=True)
+            )
+        )
+    return solver, np.asarray(trajectory), np.asarray(rates), np.asarray(gaps)
+
+
+def test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop(test, device):
+    """sweep: joint velocity limits on the loop's hinges hold with the closures solved, and a conflict is counted.
+
+    The limits are stateless projections in the regular sweep; their mechanism responses ``K^-1 J^T`` move only the
+    loop's free motion, so the loop stays closed. Landing with the loop closed and the hinges limited to 1 rad/s
+    (unlimited they reach 3.4 rad/s): every step ends within the limit, the anchors within 0.02 mm, and 64 sweeps
+    match 256 to 0.5 mm (RTX PRO 6000: 0.27 mm dense, 0.05 mm block). Serial 256 iterations differ by up to 12 mm on
+    this landing: its limit pass also fires on the unconverged loop's transient rates, and those stateless impulses
+    are never released (from one state, where the limit does not bind at the end of the step the sweep returns the
+    unlimited velocity and serial does not). A limit that never binds (10 rad/s, sheared start) follows the serial sweep to 0.2 mm. With the
+    parallelogram sheared at start (a 0.1 m closure gap) the closures' own correction needs hinge rates beyond
+    2 rad/s along the loop's one free motion; the projections then undo each other, and ``status[7]`` counts those
+    worlds.
+    """
+    sweep = {**_SPARSE_SWEEP, "closure_direct_contact_sweeps": 64}
+    solver, bodies, rates, gaps = _four_bar_velocity_limit_run(device, sweep, 2, 1.0)
+    status = solver._closure_direct_sparse.status.numpy()
+    np.testing.assert_array_equal(status, 0)
+    test.assertLess(rates.max(), 1.0 + 1.0e-3)
+    test.assertGreater(rates.max(), 1.0 - 1.0e-3)
+    test.assertLess(gaps.max(), 2.0e-5)
+    _, bodies_256, _, _ = _four_bar_velocity_limit_run(device, {**sweep, "closure_direct_contact_sweeps": 256}, 2, 1.0)
+    test.assertLess(np.abs(bodies - bodies_256).max(), 5.0e-4)
+    _, serial, _, _ = _four_bar_velocity_limit_run(device, {}, 256, 10.0, closed=False)
+    solver, bodies, rates, _ = _four_bar_velocity_limit_run(device, sweep, 2, 10.0, closed=False)
+    test.assertLess(np.linalg.norm(bodies - serial, axis=2).max(), 2.0e-4)
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    solver, _, _, _ = _four_bar_velocity_limit_run(device, sweep, 2, 2.0, closed=False)
+    test.assertGreater(int(solver._closure_direct_sparse.status.numpy()[7]), 0)
+
+
 def test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction(test, device):
     """sweep: options that replace the regular response path or split its sweep are rejected by the constructor."""
     model = _build_landing_four_bar(device)
@@ -8346,6 +8435,7 @@ for _name in (
     "test_sparse_direct_contact_sweep_matches_the_serial_sweep",
     "test_sparse_direct_contact_sweep_follows_the_serial_sweep_per_step",
     "test_sparse_direct_sweep_drive_rows_match_the_serial_sweep",
+    "test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop",
     "test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
@@ -8376,6 +8466,7 @@ for _name in (
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_sweep_matches_the_serial_sweep",
     "test_sparse_direct_sweep_drive_rows_match_the_serial_sweep",
+    "test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_sweep_row_offset_matches_the_full_layout",

@@ -447,9 +447,11 @@ class DirectSparseBuffers:
         self.kdiag = wp.zeros((W, D), dtype=wp.float32, device=device)  # diagonal of P K P^T (pivot floor and shift)
         self.geom_row = wp.zeros((nk * CONNECT_MAX_ROWS, GEOM_FLOATS), dtype=wp.float32, device=device)
         self.geom_closure = wp.zeros((nk, CLOSURE_FLOATS), dtype=wp.float32, device=device)
-        # [factors repeated with the pivot shift, anchor-mode mismatches, pivots still at the floor after the shift, -,
-        #  contact rows past the capacity, self-contact sides dropped, contact-range rows of other types]
-        self.status = wp.zeros(7, dtype=wp.int32, device=device)
+        # [factors repeated with the pivot shift, anchor-mode mismatches, pivots still at the floor after the shift,
+        #  worlds whose factored rows are not the leading rows (sweep row offset), contact rows past the capacity,
+        #  self-contact sides dropped, contact-range rows of other types, worlds whose joint velocity limits still fail
+        #  after the sweep (sweep)]
+        self.status = wp.zeros(8, dtype=wp.int32, device=device)
         # Contact rows (closure_direct_contacts="elim"): their responses K^-1 J^T come from the closure factor.
         self.cmode = {"elim": 1, "sweep": 2}.get(solver._closure_ds_contacts, 0)
         # The mechanism's DOFs in the world's response layout: world DOF table and offset (stride DW). With one

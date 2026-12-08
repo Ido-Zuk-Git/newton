@@ -47,7 +47,12 @@ import numpy as np
 import warp as wp
 
 from .friction_patches import WARP_DETERMINISM_OFF
-from .kernels import PGS_CONSTRAINT_TYPE_CONNECT, PGS_CONSTRAINT_TYPE_MIMIC
+from .kernels import (
+    PGS_CONSTRAINT_TYPE_CONNECT,
+    PGS_CONSTRAINT_TYPE_JOINT_TARGET,
+    PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
+    PGS_CONSTRAINT_TYPE_MIMIC,
+)
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -338,6 +343,76 @@ def launch_closure_reaction(solver, v_closure: wp.array) -> None:
             buf.M_D,
         ],
         outputs=[solver._impulses],
+        device=solver.model.device,
+    )
+
+
+@wp.kernel
+def ds_sweep_count_velocity_limit_violations(
+    constraint_count: wp.array[int],
+    row_type: wp.array2d[int],
+    max_constraints: int,
+    row0: int,
+    dofi: wp.array2d[int],
+    J_world: wp.array3d[float],
+    rhs: wp.array2d[float],
+    fused: int,
+    drive_vel_limit: wp.array2d[float],
+    v_out: wp.array[float],
+    tol: float,
+    status: wp.array[int],
+):
+    """Count the worlds whose joint velocity limits still fail after the sweep (``status[7]``).
+
+    A velocity-limit row fails when ``J v + rhs < -tol rhs`` (``rhs`` is its bound), a fused drive clamp when
+    ``|J v| > (1 + tol) qdot_max``. The limits are stateless projections; with the closures already solved they act
+    only along the mechanism's free motion, so they cannot hold where the closures' own correction needs a faster
+    joint rate (a large closure gap): the projections then undo each other.
+    """
+    world = wp.tid()
+    count = wp.min(constraint_count[world], max_constraints)
+    dofs = J_world.shape[2]
+    for r in range(row0, count):
+        t = row_type[world, r]
+        if t != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT and (fused == 0 or t != PGS_CONSTRAINT_TYPE_JOINT_TARGET):
+            continue
+        jv = float(0.0)
+        for d in range(dofs):
+            gd = dofi[world, d]
+            if gd >= 0:
+                jv += J_world[world, r, d] * v_out[gd]
+        failed = False
+        if t == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+            bound = rhs[world, r]
+            failed = jv + bound < -tol * wp.abs(bound)
+        else:
+            limit = drive_vel_limit[world, r]
+            failed = wp.abs(jv) > (1.0 + tol) * limit
+        if failed:
+            wp.atomic_add(status, 7, 1)
+            return
+
+
+def launch_count_velocity_limit_violations(solver, tol: float = 1.0e-3) -> None:
+    """Count the worlds whose velocity limits still fail after the sweep (``status[7]``)."""
+    fused = solver._velocity_limits_fused and solver._has_drive_rows
+    wp.launch(
+        ds_sweep_count_velocity_limit_violations,
+        dim=solver._world_count,
+        inputs=[
+            solver._constraint_count,
+            solver._row_type,
+            solver._articulation_constraint_max,
+            solver._jy_row0,
+            solver._world_dof_indices,
+            solver._J_world,
+            solver._rhs,
+            int(fused),
+            solver._drive_vel_limit if fused else solver._rhs,
+            solver._v_out,
+            float(tol),
+        ],
+        outputs=[solver._closure_direct_sparse.status],
         device=solver.model.device,
     )
 

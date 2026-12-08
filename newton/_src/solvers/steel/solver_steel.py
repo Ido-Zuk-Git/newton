@@ -10351,6 +10351,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             block_dim=32,
             device=self.model.device,
         )
+        if self._enable_joint_velocity_limits:
+            closure_direct_sweep.launch_count_velocity_limit_violations(self)
         closure_direct_sweep.launch_closure_reaction(self, self._ds_v_closure)
 
     def _launch_paired_factor_solve(
@@ -18029,7 +18031,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ("rod joints", self._rod_material is not None),
                 # The immediate colors replace the sweep.
                 ("solve_mode='colored'", self._color_immediate),
-                ("joint velocity limits", self._enable_joint_velocity_limits),
             )
             if enabled
         ]
