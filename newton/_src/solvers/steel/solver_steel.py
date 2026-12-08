@@ -7849,7 +7849,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         pre-elimination, when every world holds exactly one articulation of one size of 17 to 26
         DOFs whose H^-1 J^T is tiled in more than one row chunk, plus exactly one free rigid body,
         one warp per row builds the world's rows from the explicit inverse mass matrices of the
-        two. Without joint velocity limits, joint friction, drive rows, warm start, regularization, velocity-only
+        two (not for the mechanism of ``closure_direct_contacts="sweep"``, whose responses come from the closure
+        factor). Without joint velocity limits, joint friction, drive rows, warm start, regularization, velocity-only
         iterations and torsion, with ``iterations > 0``, the interleaved
         schedule and the current friction projection, the rows and sweep work in factor
         coordinates ``L^-1 J^T`` instead, for worlds without free-body rows.
@@ -7868,6 +7869,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
             and size >= _PAIRED_RESPONSE_MIN_DOF
+            # closure_direct_contacts="sweep": the closure factor forms the mechanism's responses.
+            and size != self._ds_sweep_size
             and size + 6 <= 32
             and self._execution_plan.use_tiled_hinv_jt(size)
             and self._execution_plan.hinv_jt_chunk_size(size) < self._articulation_constraint_max
