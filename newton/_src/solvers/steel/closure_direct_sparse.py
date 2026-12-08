@@ -1445,8 +1445,11 @@ def velocity_pass_snippet(snippet: str, MAXR: int) -> str:
     write = f"impulses.data[wrow + slot + r] = -SW[kl * {MAXR} + r] * ((float)nsolve * Q[kl * {MAXR} + r] + dot);"
     replacements = (
         # sw is the position solve's; jv is already a scaled row times v
-        (weights, """                sw = SW[kl * {MAXR} + r];
-                q = jv + sw * rhs.data[wrow + slot + r];""".replace("{MAXR}", str(MAXR))),
+        (
+            weights,
+            """                sw = SW[kl * {MAXR} + r];
+                q = jv + sw * rhs.data[wrow + slot + r];""".replace("{MAXR}", str(MAXR)),
+        ),
         ("if (bias_mode == 1) {", "if (false) {"),
         (store, f"if (lane == 0) Q[kl * {MAXR} + r] = q;"),
         (

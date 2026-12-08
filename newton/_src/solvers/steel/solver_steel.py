@@ -10343,9 +10343,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         buf = self._closure_direct_sparse
         if velocity_pass:
-            closure_direct_sparse.launch_solve(
-                self, rhs, self._iterations, self._closure_direct_dt, velocity_pass=True
-            )
+            closure_direct_sparse.launch_solve(self, rhs, self._iterations, self._closure_direct_dt, velocity_pass=True)
             sweeps = iterations
         else:
             if buf.row_offset:
