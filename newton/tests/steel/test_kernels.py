@@ -2798,7 +2798,7 @@ def test_block_hinv_jt_matches_par_row(test, device):
             wp.launch(
                 steel_kernels.hinv_jt_par_row,
                 dim=arts * rows,
-                inputs=inputs,
+                inputs=[*inputs, 0],
                 outputs=[Y, J_world, Y_world],
                 device=device,
             )

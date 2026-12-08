@@ -23,6 +23,7 @@ import warp as wp
 from ...exceptions import NewtonWarning
 from ...geometry import GeoType
 from ...sim.enums import FRICTION_TORSIONAL_BIT
+from .closure_direct_sweep import rows_assign, rows_numpy
 from .kernels import (
     _CONTACT_END_GAP_SLOP,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -397,7 +398,8 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
         key: getattr(solver, f"_{key}").numpy()
         for key in ("row_type", "row_parent", "row_mu", "phi", "target_velocity", "row_rebound_velocity")
     }
-    jacobians = {size: array.numpy() for size, array in solver._J_by_size.items()}
+    # Through the row helpers: the direct solve's row offset stores J as views that skip aliased leading rows.
+    jacobians = {size: rows_numpy(array) for size, array in solver._J_by_size.items()}
     body_joint = solver._body_to_joint.numpy()
     body_art = solver._body_to_articulation.numpy()
     ancestor = solver.model.joint_ancestor.numpy()
@@ -475,7 +477,7 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
         getattr(solver, f"_{name}").assign(values)
     solver._torsion_row_radius.assign(row_radius)
     for size, values in jacobians.items():
-        solver._J_by_size[size].assign(values)
+        rows_assign(solver._J_by_size[size], values)
     solver._constraint_count.assign(count)
     solver._contact_torsion_group.assign(membership)
 

@@ -26,12 +26,15 @@ Order within a step (see ``SolverSteel._launch_pgs_solve``):
 6. :func:`launch_closure_reaction`: each closure row's impulse gains ``-W J_c (v - v_closure)``, so the impulses
    satisfy ``H (v - v_hat) = J^T lambda`` over all rows, as after the compact sweep.
 
-Row offset (kernel override ``closure_sweep_row_offset=True``, one articulation per world): the factored rows are
-each world's leading ``R0`` rows, and the regular J / Y buffers do not store them (:func:`allocate_row_offset_rows`):
-world ``w``'s row ``r`` lives at row ``w (M - R0) + r`` of a buffer of ``W (M - R0) + R0`` rows, so its unused
-leading rows alias the previous world's last rows. Nothing writes the factored rows and nothing reads them with an
-effect (zero diagonal; zero impulse at the regular warm start); :func:`launch_check_row_offset` counts the worlds
-whose factored rows are not exactly the leading ``R0`` (status[3]).
+Row offset (kernel override ``closure_sweep_row_offset=True``): the factored rows are each world's leading ``R0``
+rows, and the regular J / Y buffers do not store them (:func:`allocate_row_offset_rows`): world ``w``'s row ``r``
+lives at row ``w (M - R0) + r`` of a buffer of ``W (M - R0) + R0`` rows, so its unused leading rows alias the
+previous world's last rows. With several articulations per world the world J / Y and every size group's J / Y get
+the same layout (a world's leading slots are factored rows in every group). Nothing writes a row below ``R0``: the
+row builders write only their slots, the native ones through the array strides, the groups' H^-1 J^T kernels and the
+diagonal and warm-start readers start at ``SolverSteel._jy_row0``, host contact torsion goes through
+:func:`rows_numpy` / :func:`rows_assign`. :func:`launch_check_row_offset` counts the worlds whose factored rows are
+not exactly the leading ``R0`` (status[3]). Results are bit for bit those without the offset.
 """
 
 from __future__ import annotations
@@ -52,14 +55,17 @@ def ds_sweep_clear_rows(
     size: int,
     clear_y: int,
     mimic_factored: int,
+    row0: int,
     J: wp.array3d[float],
     Y: wp.array3d[float],
 ):
-    """Zero the mechanism rows (group index = world) the previous step wrote, factored rows excepted."""
+    """Zero the mechanism rows (group index = world) the previous step wrote, factored rows excepted.
+
+    Rows below ``row0`` (the row offset's unstored leading rows) are never touched."""
     tid = wp.tid()
     world = tid // max_constraints
     r = tid - world * max_constraints
-    if r >= wp.min(constraint_count[world], max_constraints):
+    if r < row0 or r >= wp.min(constraint_count[world], max_constraints):
         return
     t = row_type[world, r]
     if t == PGS_CONSTRAINT_TYPE_CONNECT or (mimic_factored != 0 and t == PGS_CONSTRAINT_TYPE_MIMIC):
@@ -77,15 +83,18 @@ def ds_sweep_stage_rows(
     max_constraints: int,
     size: int,
     art_off: wp.array[int],
+    row0: int,
     J_group: wp.array3d[float],
     J_world: wp.array3d[float],
     Y_world: wp.array3d[float],
 ):
-    """Copy the mechanism's rows into the world rows and zero their mechanism response block (several articulations)."""
+    """Copy the mechanism's rows into the world rows and zero their mechanism response block (several articulations).
+
+    Rows below ``row0`` (the row offset's unstored leading rows, all factored) are never touched."""
     tid = wp.tid()
     world = tid // max_constraints
     r = tid - world * max_constraints
-    if r >= wp.min(constraint_count[world], max_constraints):
+    if r < row0 or r >= wp.min(constraint_count[world], max_constraints):
         return
     if row_type[world, r] == PGS_CONSTRAINT_TYPE_CONNECT:
         return
@@ -179,7 +188,15 @@ def launch_clear_rows(solver) -> None:
     wp.launch(
         ds_sweep_clear_rows,
         dim=buf.W * buf.M_D,
-        inputs=[solver._constraint_count, solver._row_type, buf.M_D, size, int(aliased), int(buf.mimic_factor)],
+        inputs=[
+            solver._constraint_count,
+            solver._row_type,
+            buf.M_D,
+            size,
+            int(aliased),
+            int(buf.mimic_factor),
+            solver._jy_row0,
+        ],
         outputs=[solver._J_by_size[size], solver._Y_by_size[size] if aliased else solver._J_by_size[size]],
         device=solver.model.device,
     )
@@ -197,6 +214,7 @@ def launch_stage_rows(solver) -> None:
             buf.M_D,
             buf.size,
             buf.art_off,
+            solver._jy_row0,
             solver._J_by_size[buf.size],
         ],
         outputs=[solver._J_world, solver._Y_world],
@@ -273,27 +291,95 @@ def ds_sweep_check_row_offset(
             return
 
 
-def allocate_row_offset_rows(solver) -> None:
-    """Re-allocate the mechanism's J / Y without the factored leading rows (one articulation per world)."""
+def _offset_rows(solver, blocks: int, cols: int) -> wp.array:
+    """A ``(blocks, M, cols)`` view that stores no block's leading ``R0`` rows.
+
+    Block ``b``'s row ``r`` lives at row ``b (M - R0) + r`` of a ``(blocks (M - R0) + R0, cols)`` buffer, so rows
+    ``[R0, M)`` of the blocks tile the buffer past its first ``R0`` rows and a block's rows ``[0, R0)`` alias the
+    previous block's last rows: nothing may write them. The buffer is 2-D, so no dimension passes the int32 limit
+    (16,384 flower worlds hold 2.3e9 floats); the view keeps it and ``R0`` (``_row_offset_storage``).
+    """
     buf = solver._closure_direct_sparse
-    size, W, M, R0 = buf.size, buf.W, buf.M_D, buf.R0
+    M, R0 = buf.M_D, buf.R0
+    device = solver.model.device
+    storage = wp.zeros((blocks * (M - R0) + R0, cols), dtype=wp.float32, device=device)
+    view = wp.array(
+        ptr=storage.ptr,
+        dtype=wp.float32,
+        shape=(blocks, M, cols),
+        strides=((M - R0) * cols * 4, cols * 4, 4),
+        device=device,
+    )
+    view._row_offset_storage = (storage, R0)
+    solver._ds_row_offset_storage.append(storage)
+    return view
+
+
+def stored_rows(view: wp.array) -> tuple[wp.array, int] | None:
+    """``(storage, R0)`` of a row-offset view, else None."""
+    return getattr(view, "_row_offset_storage", None)
+
+
+def zero_rows(array: wp.array) -> None:
+    """Zero a row buffer; a row-offset view through its storage (one memset, no aliased element twice)."""
+    stored = stored_rows(array)
+    (array if stored is None else stored[0]).zero_()
+
+
+def rows_numpy(array: wp.array):
+    """Host copy of a ``(blocks, M, cols)`` row buffer; a row-offset view's unstored rows read as zero."""
+    stored = stored_rows(array)
+    if stored is None:
+        return array.numpy()
+    import numpy as np  # noqa: PLC0415
+
+    storage, R0 = stored
+    blocks, M, cols = array.shape
+    out = np.zeros((blocks, M, cols), dtype=np.float32)
+    out[:, R0:, :] = storage.numpy()[R0:].reshape(blocks, M - R0, cols)
+    return out
+
+
+def rows_assign(array: wp.array, values) -> None:
+    """Write a host ``(blocks, M, cols)`` row buffer back; a row-offset view takes only its stored rows."""
+    stored = stored_rows(array)
+    if stored is None:
+        array.assign(values)
+        return
+    storage, R0 = stored
+    blocks, M, cols = array.shape
+    storage[R0:].assign(values[:, R0:, :].reshape(blocks * (M - R0), cols))
+
+
+def allocate_row_offset_rows(solver) -> None:
+    """Allocate the regular J / Y buffers without each world's leading factored rows.
+
+    The world buffers (aliased with the mechanism group's with one articulation per world) and every size group's
+    buffers: a world's leading ``R0`` row slots belong to its factored rows in every group, so no group writes them.
+    The groups' H^-1 J^T kernels start at row ``R0`` (``solver._jy_row0``).
+    """
+    buf = solver._closure_direct_sparse
+    size, M, R0 = buf.size, buf.M_D, buf.R0
     if R0 >= M:
         raise ValueError(
             f"closure_sweep_row_offset: {R0} factored rows leave no row of articulation_constraint_max={M}"
         )
-    device = solver.model.device
-    rows = W * (M - R0) + R0
-    strides = ((M - R0) * size * 4, size * 4, 4)
-    views = []
     solver._ds_row_offset_storage = []
-    for _ in range(2):
-        # 2-D, so no dimension passes the int32 limit (16,384 flower worlds hold 2.3e9 floats)
-        base = wp.zeros((rows, size), dtype=wp.float32, device=device)
-        solver._ds_row_offset_storage.append(base)
-        views.append(wp.array(ptr=base.ptr, dtype=wp.float32, shape=(W, M, size), strides=strides, device=device))
-    solver._J_by_size[size], solver._Y_by_size[size] = views
-    solver._J_world, solver._Y_world = views
+    solver._jy_row0 = R0
     buf.row_offset = R0
+    if solver._jy_world_aliased:
+        J, Y = _offset_rows(solver, buf.W, size), _offset_rows(solver, buf.W, size)
+        solver._J_by_size[size], solver._Y_by_size[size] = J, Y
+        solver._J_world, solver._Y_world = J, Y
+        return
+    solver._J_world = _offset_rows(solver, buf.W, buf.DW)
+    solver._Y_world = _offset_rows(solver, buf.W, buf.DW)
+    for group_size in solver._size_groups:
+        n_arts = solver._n_arts_by_size[group_size]
+        solver._J_by_size[group_size] = _offset_rows(solver, n_arts, group_size)
+        if group_size != size:
+            # The mechanism's responses live in the world Y only.
+            solver._Y_by_size[group_size] = _offset_rows(solver, n_arts, group_size)
 
 
 def launch_check_row_offset(solver) -> None:

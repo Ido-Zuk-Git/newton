@@ -3622,6 +3622,7 @@ def hinv_jt_articulated_body(
     max_constraints: int,
     rows_launch: int,
     write_world: int,
+    row0: int,
     # outputs
     scratch: wp.array3d[wp.spatial_vector],
     Y_group: wp.array3d[float],
@@ -3630,8 +3631,9 @@ def hinv_jt_articulated_body(
 ):
     """Compute the row responses ``Y = H^-1 J^T``.
 
-    ``rows_launch`` threads per articulation each solve the rows ``lane, lane + rows_launch, ...``
-    below the world's row count, so the launch is sized by the GPU rather than by the row capacity.
+    ``rows_launch`` threads per articulation each solve the rows ``row0 + lane, row0 + lane + rows_launch, ...``
+    below the world's row count, so the launch is sized by the GPU rather than by the row capacity. ``row0``: first
+    stored row (the direct solve's row offset; 0 otherwise).
     """
     tid = wp.tid()
     idx = tid // rows_launch
@@ -3643,7 +3645,7 @@ def hinv_jt_articulated_body(
     end = articulation_joint_end[art]
     dof0 = articulation_dof_start[art]
     offset = articulation_world_dof_offset[art]
-    for row in range(lane, count, rows_launch):
+    for row in range(row0 + lane, count, rows_launch):
         _articulated_body_solve(
             idx,
             row,
@@ -9757,10 +9759,14 @@ def apply_world_impulses_to_velocity(
     max_world_dofs: int,
     Y_world: wp.array3d[float],
     world_impulses: wp.array2d[float],
+    row0: int,
     # in/out
     velocity: wp.array[float],
 ):
-    """Add the velocity ``Y lambda`` of the seeded dense impulses to the world velocity."""
+    """Add the velocity ``Y lambda`` of the seeded dense impulses to the world velocity.
+
+    Rows below ``row0`` (the direct solve's unstored factored rows, which carry no seeded impulse) are skipped.
+    """
     tid = wp.tid()
     world = tid // max_world_dofs
     d = tid - world * max_world_dofs
@@ -9768,7 +9774,7 @@ def apply_world_impulses_to_velocity(
     if global_dof < 0:
         return
     delta_v = float(0.0)
-    for i in range(world_constraint_count[world]):
+    for i in range(row0, world_constraint_count[world]):
         delta_v += Y_world[world, i, d] * world_impulses[world, i]
     velocity[global_dof] += delta_v
 
@@ -9869,12 +9875,14 @@ def diag_from_JY_par_art(
     n_dofs: int,
     max_constraints: int,
     n_arts: int,
+    row0: int,
     # output
     world_diag: wp.array2d[float],
 ):
     """Compute diagonal of Delassus from J and Y without assembling the full matrix.
 
-    diag[w,c] += sum_k J[idx,c,k] * Y[idx,c,k]. Thread dim: n_arts * max_constraints.
+    diag[w,c] += sum_k J[idx,c,k] * Y[idx,c,k]. Thread dim: n_arts * max_constraints. Rows below ``row0`` (the
+    direct solve's unstored factored rows) are skipped.
     """
     tid = wp.tid()
     c = tid % max_constraints
@@ -9883,7 +9891,7 @@ def diag_from_JY_par_art(
         return
     art = group_to_art[idx]
     world = art_to_world[art]
-    if c >= world_constraint_count[world]:
+    if c >= world_constraint_count[world] or c < row0:
         return
     val = float(0.0)
     for k in range(n_dofs):
@@ -9961,10 +9969,14 @@ def diag_from_JY_world(
     J_world: wp.array3d[float],
     Y_world: wp.array3d[float],
     max_constraints: int,
+    row0: int,
     # output
     world_diag: wp.array2d[float],
 ):
-    """Compute the matrix-free Delassus diagonal from world-indexed J/Y buffers."""
+    """Compute the matrix-free Delassus diagonal from world-indexed J/Y buffers.
+
+    Rows below ``row0`` (the direct solve's unstored factored rows, whose J and Y are zero) get a zero diagonal.
+    """
     tid = wp.tid()
     row = tid % max_constraints
     world = tid // max_constraints
@@ -9972,6 +9984,9 @@ def diag_from_JY_world(
         return
     # Local owners compute their response diagonals in their fused solve.
     if local_solve_owner[world] != PGS_LOCAL_SOLVE_OWNER_GENERAL:
+        return
+    if row < row0:
+        world_diag[world, row] = 0.0
         return
 
     value = float(0.0)
@@ -11388,6 +11403,7 @@ def hinv_jt_par_row(
     max_constraints: int,
     n_arts: int,
     write_world: int,
+    row0: int,
     # Output: Y = H^-1 * J^T [n_arts_of_size, max_constraints, n_dofs]
     Y_group: wp.array3d[float],
     J_world: wp.array3d[float],
@@ -11423,8 +11439,8 @@ def hinv_jt_par_row(
     world = art_to_world[art]
     n_constraints = world_constraint_count[world]
 
-    # Early exit if this constraint is beyond the actual count
-    if c >= n_constraints:
+    # Early exit if this constraint is beyond the actual count (or below the first stored row)
+    if c >= n_constraints or c < row0:
         return
 
     # ----------------------------------------------------------------
@@ -11688,6 +11704,7 @@ def hinv_jt_diagonal(
     max_constraints: int,
     n_arts: int,
     write_world: int,
+    row0: int,
     # outputs
     Y_group: wp.array3d[float],
     J_world: wp.array3d[float],
@@ -11695,7 +11712,7 @@ def hinv_jt_diagonal(
 ):
     """Compute ``Y = H^-1 J^T`` for a diagonal factor, one thread per row.
 
-    The same outputs and division order as :func:`hinv_jt_par_row`, without its
+    The same outputs and division order as :func:`hinv_jt_par_row` (and its ``row0``), without its
     triangular substitutions.
     """
     tid = wp.tid()
@@ -11705,7 +11722,7 @@ def hinv_jt_diagonal(
         return
     art = group_to_art[idx]
     world = art_to_world[art]
-    if c >= world_constraint_count[world]:
+    if c >= world_constraint_count[world] or c < row0:
         return
     dof_offset = int(0)
     if write_world != 0:

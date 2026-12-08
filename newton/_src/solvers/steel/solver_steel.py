@@ -3959,6 +3959,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._ds_sweep_kernel = None
         self._ds_contacts_present = False
         self._ds_joint_rows = False
+        # closure_sweep_row_offset: the regular J / Y buffers do not store each world's leading factored rows (see
+        # closure_direct_sweep.allocate_row_offset_rows); _jy_row0 is that row count once known (0: every row stored).
+        self._ds_row_offset = bool(self._closure_ds_sweep and self._kernel_overrides.get("closure_sweep_row_offset", False))
+        self._jy_row0 = 0
         if not model.device.is_cuda:
             # The tiled and native kernels are CUDA-only; CPU runs the scalar Warp kernels.
             self._cholesky_kernel = "loop"
@@ -4347,19 +4351,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (self._enable_joint_limits and self._joint_limit_sizes) or (buf.n_mimic and not buf.mimic_factor)
             )
             self._ds_v_closure = wp.zeros_like(self._v_out)
-            if self._kernel_overrides.get("closure_sweep_row_offset", False):
-                blockers = [
-                    name
-                    for name, on in (
-                        ("several articulations per world", not self._jy_world_aliased),
-                        ("joint limits", bool(self._enable_joint_limits and self._joint_limit_sizes)),
-                        ("joint friction", bool(self._joint_friction_warp_kernels)),
-                        ("contact torsion", self._contact_torsion_enabled),
-                    )
-                    if on
-                ]
-                if blockers:
-                    raise NotImplementedError(f"closure_sweep_row_offset does not support {', '.join(blockers)}")
+            if self._ds_row_offset:
+                # Before the H^-1 J^T kernels are built: they start at the first stored row.
                 closure_direct_sweep.allocate_row_offset_rows(self)
         elif self._closure_ds_active:
             if not model.device.is_cuda:
@@ -9218,13 +9211,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._closure_ds_active and self._closure_ds_sweep:
                 # "sweep": regular rows everywhere. The mechanism group forms no H^-1 J^T; its Y is the world Y
                 # when the two alias, else the world Y holds its block and the group keeps no Y.
-                if (
-                    size == self._ds_sweep_size
-                    and self._jy_world_aliased
-                    and self._kernel_overrides.get("closure_sweep_row_offset", False)
-                ):
+                if self._ds_row_offset:
                     # Stand-ins: closure_direct_sweep.allocate_row_offset_rows allocates them once the factored row
-                    # count is known.
+                    # count is known; it gives a group Y to every group but a mechanism without the world aliasing.
                     self._J_by_size[size] = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
                     self._Y_by_size[size] = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
                 else:
@@ -9362,6 +9351,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             size = self._size_groups[0]
             self._J_world = self._J_by_size[size]
             self._Y_world = self._Y_by_size[size]
+        elif self._ds_row_offset:
+            # Stand-ins until closure_direct_sweep.allocate_row_offset_rows knows the factored row count.
+            self._J_world = self._Y_world = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
         else:
             self._J_world = wp.zeros((*shape, self._max_world_dofs), dtype=wp.float32, device=device)
             self._Y_world = wp.zeros((*shape, self._max_world_dofs), dtype=wp.float32, device=device)
@@ -9559,8 +9551,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._hinv_jt_kernels_by_size[size] = None
                 self._hinv_jt_chunk_count_by_size[size] = 0
                 continue
+            # The direct solve's row offset stores no row below _jy_row0: the chunks start there.
             self._hinv_jt_chunk_count_by_size[size] = (
-                self._articulation_constraint_max + hinv_jt_chunk_size - 1
+                self._articulation_constraint_max - self._jy_row0 + hinv_jt_chunk_size - 1
             ) // hinv_jt_chunk_size
             if size in self._hinv_jt_diag_sizes:
                 self._hinv_jt_kernels_by_size[size] = _get_hinv_jt_kernel(
@@ -9572,6 +9565,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     write_world=self._hinv_jt_writes_world,
                     write_group=self._hinv_jt_tiled_writes_group,
                     compute_diag=True,
+                    row0=self._jy_row0,
                 )
             else:
                 self._hinv_jt_kernels_by_size[size] = _get_hinv_jt_plain_kernel(
@@ -9582,6 +9576,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     constraint_chunk_size=hinv_jt_chunk_size,
                     write_world=self._hinv_jt_writes_world,
                     write_group=self._hinv_jt_tiled_writes_group,
+                    row0=self._jy_row0,
                 )
 
         # Skip packing on CPU (portable sweep reads unpacked rows) or when no MF rows can exist.
@@ -11943,6 +11938,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._max_world_dofs,
                         self._Y_world,
                         net_row_impulses(self, 0, self._impulses) if adhesive else self._impulses,
+                        self._jy_row0,
                     ],
                     outputs=[self._v_out],
                     device=model.device,
@@ -13169,6 +13165,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 max_constraints,
                 rows_launch,
                 int(self._hinv_jt_writes_world),
+                self._jy_row0,
             ],
             outputs=[self._ab_scratch_by_size[size], self._Y_by_size[size], self._J_world, self._Y_world],
             device=model.device,
@@ -14430,7 +14427,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             closure_direct_sweep.launch_clear_rows(self)
             for size in self._dense_row_sizes:
                 if size != self._ds_sweep_size:
-                    self._J_by_size[size].zero_()
+                    closure_direct_sweep.zero_rows(self._J_by_size[size])
             self._ds_contacts_present = True
         elif self._closure_ds_active:
             has_contact_rows = contacts is not None and contacts.rigid_contact_max > 0
@@ -15420,6 +15417,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._articulation_constraint_max,
                 n_arts,
                 int(self._hinv_jt_writes_world),
+                self._jy_row0,
             ],
             outputs=[self._Y_by_size[size], self._J_world, self._Y_world],
             device=self.model.device,
@@ -15452,8 +15450,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=self.model.device,
             )
             return
-        if self.model.device.is_cuda and 128 < size <= _dense_trisolve.MAX_DOFS:
-            # A large articulation: each row's two substitutions in a block of its own.
+        if self.model.device.is_cuda and 128 < size <= _dense_trisolve.MAX_DOFS and not self._jy_row0:
+            # A large articulation: each row's two substitutions in a block of its own (its native source assumes the
+            # full row layout, so the direct solve's row offset takes the per-row kernel below).
             wp.launch_tiled(
                 _dense_trisolve.hinv_jt_block_kernel(),
                 dim=[n_arts * self._articulation_constraint_max],
@@ -15488,6 +15487,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._articulation_constraint_max,
                 n_arts,
                 int(self._hinv_jt_writes_world),
+                self._jy_row0,
             ],
             outputs=[self._Y_by_size[size], self._J_world, self._Y_world],
             device=self.model.device,
@@ -15570,6 +15570,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._J_world,
                     self._Y_world,
                     self._articulation_constraint_max,
+                    self._jy_row0,
                 ],
                 outputs=[self._diag],
                 device=self.model.device,
@@ -15603,6 +15604,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 size,
                 self._articulation_constraint_max,
                 n_arts,
+                self._jy_row0,
             ],
             outputs=[self._diag],
             device=self.model.device,
@@ -19461,6 +19463,7 @@ def _get_hinv_jt_plain_kernel(
     constraint_chunk_size: int | None = None,
     write_world: bool = False,
     write_group: bool = True,
+    row0: int = 0,
 ) -> "wp.Kernel":
     """Build a specialized H^-1*J^T kernel without a diagonal output.
 
@@ -19472,8 +19475,11 @@ def _get_hinv_jt_plain_kernel(
     chunk_size = max_constraints if constraint_chunk_size is None else int(constraint_chunk_size)
     if chunk_size <= 0 or chunk_size > max_constraints:
         raise ValueError("constraint_chunk_size must be in [1, max_constraints]")
+    if row0 < 0 or row0 >= max_constraints:
+        raise ValueError("row0 must be in [0, max_constraints)")
     TILE_CONSTRAINTS_LOCAL = wp.constant(chunk_size)
-    BOUNDS_CHECK = max_constraints % chunk_size != 0
+    BOUNDS_CHECK = (max_constraints - row0) % chunk_size != 0
+    ROW0 = wp.constant(int(row0))
     WRITE_WORLD = wp.constant(1 if write_world else 0)
     WRITE_GROUP = wp.constant(1 if write_group else 0)
 
@@ -19492,7 +19498,7 @@ def _get_hinv_jt_plain_kernel(
         art = group_to_art[idx]
         world = art_to_world[art]
         n_constraints = world_constraint_count[world]
-        row_start = chunk * TILE_CONSTRAINTS_LOCAL
+        row_start = ROW0 + chunk * TILE_CONSTRAINTS_LOCAL
 
         if row_start >= n_constraints:
             return
@@ -19520,6 +19526,7 @@ def _get_hinv_jt_plain_kernel(
 
     suffix = "_world" if write_world else ""
     suffix += "_nogroup" if not write_group else ""
+    suffix += f"_r{row0}" if row0 else ""
     hinv_jt_tiled_template.__name__ = f"hinv_jt_tiled_{n_dofs}_{max_constraints}_c{chunk_size}_bd{tile_threads}{suffix}"
     hinv_jt_tiled_template.__qualname__ = hinv_jt_tiled_template.__name__
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
@@ -19537,6 +19544,7 @@ def _get_hinv_jt_kernel(
     write_world: bool = False,
     write_group: bool = True,
     compute_diag: bool = False,
+    row0: int = 0,
 ) -> "wp.Kernel":
     """Build specialized H^-1*J^T kernel for given dimensions.
 
@@ -19544,6 +19552,8 @@ def _get_hinv_jt_kernel(
       L * L^T * Y = J^T
       => L * Z = J^T (forward solve)
       => L^T * Y = Z (backward solve)
+
+    The chunks cover rows ``[row0, max_constraints)``: the direct solve's row offset stores no row below ``row0``.
     """
     # Create compile-time constants via closure
     # Convert to Python int to ensure wp.constant() accepts them
@@ -19551,8 +19561,11 @@ def _get_hinv_jt_kernel(
     chunk_size = max_constraints if constraint_chunk_size is None else int(constraint_chunk_size)
     if chunk_size <= 0 or chunk_size > max_constraints:
         raise ValueError("constraint_chunk_size must be in [1, max_constraints]")
+    if row0 < 0 or row0 >= max_constraints:
+        raise ValueError("row0 must be in [0, max_constraints)")
     TILE_CONSTRAINTS_LOCAL = wp.constant(chunk_size)
-    BOUNDS_CHECK = max_constraints % chunk_size != 0
+    BOUNDS_CHECK = (max_constraints - row0) % chunk_size != 0
+    ROW0 = wp.constant(int(row0))
     WRITE_WORLD = wp.constant(1 if write_world else 0)
     WRITE_GROUP = wp.constant(1 if write_group else 0)
     COMPUTE_DIAG = wp.constant(1 if compute_diag else 0)
@@ -19574,7 +19587,7 @@ def _get_hinv_jt_kernel(
         art = group_to_art[idx]
         world = art_to_world[art]
         n_constraints = world_constraint_count[world]
-        row_start = chunk * TILE_CONSTRAINTS_LOCAL
+        row_start = ROW0 + chunk * TILE_CONSTRAINTS_LOCAL
 
         if row_start >= n_constraints:
             return
@@ -19614,6 +19627,7 @@ def _get_hinv_jt_kernel(
     suffix = "_world" if write_world else ""
     suffix += "_nogroup" if not write_group else ""
     suffix += "_diag" if compute_diag else ""
+    suffix += f"_r{row0}" if row0 else ""
     hinv_jt_tiled_template.__name__ = f"hinv_jt_tiled_{n_dofs}_{max_constraints}_c{chunk_size}_bd{tile_threads}{suffix}"
     hinv_jt_tiled_template.__qualname__ = hinv_jt_tiled_template.__name__
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
