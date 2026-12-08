@@ -7997,11 +7997,11 @@ def test_packed_general_sweep_matches_one_world_per_warp(test, device):
 
 
 def test_packed_general_sweep_matches_with_free_bodies(test, device):
-    """Free-body rows span 12 lanes of their world, so the general sweep packs at most 2 worlds per warp beside them.
+    """Free-body rows span 12 one-world lanes; a packed world needs at least 8 lanes for them (G <= 4).
 
-    The four-bar with a second articulation and a free box in the direct solve's "sweep" mode (3 worlds: the second
-    warp holds one), and a stack of free boxes on Steel's default serial path (5 worlds), are identical at 2 worlds per
-    warp; 4 raises at construction, and so does any packing beside the articulation-local solve fast path (the box
+    At 8 lanes body B's last four components run on lanes 0-3 a second time. The four-bar with a second articulation
+    and a free box in the direct solve's "sweep" mode (3 worlds: partial last warps), and a stack of free boxes on
+    Steel's default serial path (5 worlds), are identical at 2 and 4 worlds per warp; 8 raises at construction, and so does any packing beside the articulation-local solve fast path (the box
     stack with a contact-free pendulum per world), whose general sweep keeps one world per warp.
     """
     sweep = {**_SPARSE_SWEEP, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
@@ -8012,16 +8012,17 @@ def test_packed_general_sweep_matches_with_free_bodies(test, device):
     for name, build, overrides, worlds, rows in cases:
         with test.subTest(case=name):
             _, reference, reference_impulses, _ = _general_sweep_run(device, build(), overrides, 1, rows=rows)
-            solver, traj, impulses, launches = _general_sweep_run(device, build(), overrides, 2, rows=rows)
-            test.assertTrue(solver._mf_rows_possible)
-            test.assertEqual({(g, d[0]) for g, d in launches}, {(2, -(-worlds // 2))})
             test.assertGreater(np.abs(reference_impulses[1]).max(), 0.0)
-            np.testing.assert_array_equal(traj, reference, err_msg=name)
-            for a, b in zip(impulses, reference_impulses, strict=True):
-                np.testing.assert_array_equal(a, b, err_msg=name)
+            for G in (2, 4):
+                solver, traj, impulses, launches = _general_sweep_run(device, build(), overrides, G, rows=rows)
+                test.assertTrue(solver._mf_rows_possible)
+                test.assertEqual({(g, d[0]) for g, d in launches}, {(G, -(-worlds // G))})
+                np.testing.assert_array_equal(traj, reference, err_msg=f"{name} G={G}")
+                for a, b in zip(impulses, reference_impulses, strict=True):
+                    np.testing.assert_array_equal(a, b, err_msg=f"{name} G={G}")
             with (
-                test.assertRaisesRegex(ValueError, "free-body rows need 12 lanes"),
-                kernel_overrides({**overrides, "general_sweep_worlds_per_warp": 4}),
+                test.assertRaisesRegex(ValueError, "free-body rows need 8 lanes"),
+                kernel_overrides({**overrides, "general_sweep_worlds_per_warp": 8}),
             ):
                 SolverSteel(build(), articulation_constraint_max=rows)
     with kernel_overrides({"general_sweep_worlds_per_warp": "auto"}):
@@ -8039,8 +8040,9 @@ def test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants(
     """An explicit ``general_sweep_worlds_per_warp`` must fit the block's shared memory and a packed variant.
 
     G worlds take G slices of the sweep's shared arrays: at 256 rows, with resident row metadata and the friction-pair
-    cache, a world needs about 7 KiB, so 8 worlds do not fit the 48 KiB static limit. Contact torsion, the other friction modes and the row-phase schedules keep one world
-    per warp ("auto" picks 1 there) and raise on an explicit G, as does a G that is not a power of two dividing 16.
+    cache, a world needs about 7 KiB, so 8 worlds do not fit the 48 KiB static limit. Contact torsion, the other
+    friction modes and the row-phase schedules keep one world per warp ("auto" picks 1 there) and raise on an explicit
+    G, as does a G that is not a power of two dividing 16.
     "auto" keeps one world per warp at small world counts and packs only once the warps no longer fit on the device.
     """
     from newton._src.solvers.steel import solver_steel  # noqa: PLC0415

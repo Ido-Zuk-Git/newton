@@ -9877,8 +9877,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             f"friction_mode={self._friction_mode!r}": self._friction_mode != "fixed_normal",
         }
         reasons = [name for name, on in blocked.items() if on]
-        # Free-body rows span lanes 0-11 of their world.
-        max_G = 32 // _MFGS_FREE_BODY_ROW_LANES if self._mf_rows_possible else max(_MFGS_WORLDS_PER_WARP_CHOICES)
+        # Free-body rows need at least 8 lanes per world.
+        max_G = 32 // _MFGS_FREE_BODY_MIN_LANES if self._mf_rows_possible else max(_MFGS_WORLDS_PER_WARP_CHOICES)
         world_bytes = _mfgs_block_shared_bytes(*mfgs_dims, **mfgs_metadata, pair_cache=self._mfgs_pair_cache)
         world_bytes -= _MFGS_TILE_SHARED_STORAGE_BYTES
         smem = min(
@@ -9891,7 +9891,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 raise ValueError(f"general_sweep_worlds_per_warp={G} is not supported with {', '.join(reasons)}")
             if G > max_G:
                 raise ValueError(
-                    f"general_sweep_worlds_per_warp={G}: free-body rows need {_MFGS_FREE_BODY_ROW_LANES} lanes per world "
+                    f"general_sweep_worlds_per_warp={G}: free-body rows need {_MFGS_FREE_BODY_MIN_LANES} lanes per world "
                     f"(at most {max_G} worlds per warp)"
                 )
             if G > 1 and _MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes > smem:
@@ -22247,8 +22247,9 @@ def _get_pgs_solve_mf_gs_kernel(
             direct solve's row offset, whose factored leading rows are not stored.
         worlds_per_warp: Worlds ``G`` each warp solves, each on ``32 / G`` lanes with its own lane mask and shared
             memory slice (:func:`_pack_mf_gs_worlds`). Every reduction keeps the one-world warp's 32 partial sums
-            and their butterfly order, so the results are bitwise those of ``G = 1``. Free-body rows need 12 lanes
-            (``G <= 2``); the interleaved fixed-normal sweep without contact torsion is the only packed variant.
+            and their butterfly order, so the results are bitwise those of ``G = 1``. Free-body rows need at least 8
+            lanes (``G <= 4``; the solver packs no further when free-body rows are possible); the interleaved
+            fixed-normal sweep without contact torsion is the only packed variant.
     """
     G = int(worlds_per_warp)
     if G not in _MFGS_WORLDS_PER_WARP_CHOICES:
@@ -23713,8 +23714,11 @@ def _skip_leading_factored_rows(snippet: str, D: int, *, symmetric_momentum: boo
 
 # Worlds per warp of the general matrix-free sweep (``general_sweep_worlds_per_warp``): 32 / G lanes per world.
 _MFGS_WORLDS_PER_WARP_CHOICES = (1, 2, 4, 8, 16)
-# Lanes a free-body row spans: body A on lanes 0-5, body B on lanes 6-11.
+# Lanes a free-body row spans in a one-world warp: body A on lanes 0-5, body B on lanes 6-11. A packed world needs at
+# least 8 lanes beside free-body rows: body A on its lanes 0-5, body B on lanes 6-7 and, as one-world lanes 8-11, on
+# its lanes 0-3 again (:func:`_split_free_body_lanes`).
 _MFGS_FREE_BODY_ROW_LANES = 12
+_MFGS_FREE_BODY_MIN_LANES = 8
 # The automatic G (:func:`_auto_mfgs_worlds_per_warp`); the residency model is sm_120's, like the compact sweep's.
 _MFGS_AUTO_WARPS_PER_SM = 20
 _MFGS_AUTO_MIN_LANES = 4
@@ -23877,12 +23881,77 @@ def _pack_mf_gs_worlds(snippet: str, G: int) -> str:
     body = body.replace("if (vlim_first == 32) {", f"if (vlim_first == {L}) {{")
     body = re.sub(r"\+= 32\b", f"+= {L}", body)
     body = re.sub(r"\bd / 32\b", f"d / {L}", body)
+    if _MFGS_FREE_BODY_MIN_LANES <= L < _MFGS_FREE_BODY_ROW_LANES:
+        body = _split_free_body_lanes(body, L)
+    # Below 8 lanes the free-body passes are left incomplete: the solver packs that far only without free-body rows.
     for leftover in ("0xFFFFFFFF", "__syncwarp()", "+= 32", "/ 32]", "threadIdx", "__ballot_sync", "== 32", ": 32;"):
         if leftover in body:
             raise RuntimeError(f"world packing left {leftover!r} in the MF-GS sweep")
     if re.search(r"__shfl_sync\(MASK, [^,()]+, [^,()]+\)", body) or re.search(r"= 16; \w+( > 0)?; \w+ >>= 1", body):
         raise RuntimeError("world packing left a full-warp shuffle in the MF-GS sweep")
     return body.replace("@@PROLOGUE@@\n", packed_prologue, 1)
+
+
+def _split_free_body_lanes(body: str, L: int) -> str:
+    """Spread a free-body row's 12 one-world lanes over a packed world's ``L`` (8 <= L < 12) lanes.
+
+    Body A's components stay on lanes 0-5. Body B's components 6-11 are one-world lanes ``lane + j * L``: every
+    statement guarded by ``lane >= 6 && lane < 12`` gets a copy per ``j`` with that lane, its own prefetched
+    registers and, as partial sum ``j`` of its reduction (``my_sum``, ``sibling_residual``, ``cross``), the one-world
+    lane's value, so the reductions stay bitwise.
+    """
+    if L < _MFGS_FREE_BODY_MIN_LANES:
+        raise ValueError(f"free-body rows need at least {_MFGS_FREE_BODY_MIN_LANES} lanes per world, got {L}")
+    copies = -(-_MFGS_FREE_BODY_ROW_LANES // L)
+    registers = ("pre_Jb", "pre_MiJtb", "cur_Jb", "cur_MiJtb")
+    guard = "if (lane >= 6 && lane < 12"
+    out, pos = [], 0
+    while (start := body.find(guard, pos)) >= 0:
+        # The condition's closing parenthesis, then a braced block or one statement.
+        depth, k = 0, start + 3
+        while True:
+            depth += {"(": 1, ")": -1}.get(body[k], 0)
+            if depth == 0:
+                break
+            k += 1
+        k += 1
+        while body[k] in " \n":
+            k += 1
+        if body[k] == "{":
+            depth = 0
+            while True:
+                depth += {"{": 1, "}": -1}.get(body[k], 0)
+                if depth == 0:
+                    break
+                k += 1
+            end = k + 1
+        else:
+            end = body.index(";", k) + 1
+        block = body[start:end]
+        extra = []
+        for j in range(1, copies):
+            b = re.sub(r"\blane\b", f"(lane + {j * L})", block)
+            for name in registers:
+                b = re.sub(rf"\b{name}\b", f"{name}_{j}", b)
+            for name in _MFGS_PARTIAL_SUMS:
+                b = re.sub(rf"\b{name} =", f"{name}_{j} =", b)
+            extra.append(b)
+        out.append(body[pos:end] + "".join(f"\n{b}" for b in extra))
+        pos = end
+    body = "".join(out) + body[pos:]
+    extra_regs = " ".join(f"float pre_Jb_{j} = 0.0f, pre_MiJtb_{j} = 0.0f;" for j in range(1, copies))
+    for old, new in (
+        ("float pre_MiJta = 0.0f, pre_MiJtb = 0.0f;", f"float pre_MiJta = 0.0f, pre_MiJtb = 0.0f; {extra_regs}"),
+        (
+            "float cur_MiJtb = pre_MiJtb;",
+            "float cur_MiJtb = pre_MiJtb;"
+            + "".join(f" float cur_Jb_{j} = pre_Jb_{j}, cur_MiJtb_{j} = pre_MiJtb_{j};" for j in range(1, copies)),
+        ),
+    ):
+        if body.count(old) != 1:
+            raise RuntimeError(f"unexpected free-body row registers for world packing: {old!r}")
+        body = body.replace(old, new)
+    return body
 
 
 def _prefetch_streamed_dense_metadata(snippet: str, *, symmetric_momentum: bool = False) -> str:
