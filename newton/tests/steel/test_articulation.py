@@ -36,6 +36,7 @@ from newton.tests.steel._fixtures import (
     _build_two_revolute_chain,
     _loop_anchor_gap,
     _tree,
+    set_torsion_radius,
     steel_mode_options,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
@@ -6891,6 +6892,160 @@ def test_sparse_direct_sweep_joint_rows_match_the_serial_sweep(test, device):
                     np.testing.assert_allclose(d_mom, mom, rtol=1.0e-3, atol=1.0e-5)
 
 
+def _build_landing_four_bar_with_paddle(device, worlds=2):
+    """The landing four-bar with a plate on its base, a second articulation per world (a world-hinged paddle with
+    joint limits under its right feet, a different size group) and a free box dropped on the plate."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    base = template.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.002, 0.014, 0.014])))
+    joints = [template.add_joint_free(base, parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_identity()))]
+    cranks = []
+    for x in (-0.15, 0.15):
+        crank = template.add_link(mass=0.2, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+        joints.append(
+            template.add_joint_revolute(
+                base,
+                crank,
+                axis=wp.vec3(0.0, 1.0, 0.0),
+                parent_xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()),
+                target_ke=20.0,
+                target_kd=2.0,
+            )
+        )
+        cranks.append(crank)
+    coupler = template.add_link(mass=0.3, inertia=wp.mat33(np.eye(3) * 2.0e-3))
+    joints.append(
+        template.add_joint_revolute(
+            cranks[0],
+            coupler,
+            axis=wp.vec3(0.0, 1.0, 0.0),
+            parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(-0.15, 0.0, 0.0), wp.quat_identity()),
+        )
+    )
+    template.add_articulation(joints)
+    template.add_joint_ball(
+        coupler,
+        cranks[1],
+        parent_xform=wp.transform(wp.vec3(0.15, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+    )
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.5, gap=0.01)
+    for x in (-0.15, 0.15):
+        for y in (-0.05, 0.05):
+            template.add_shape_sphere(
+                coupler, xform=wp.transform(wp.vec3(x, y, -0.02), wp.quat_identity()), radius=0.03, cfg=cfg
+            )
+    template.add_shape_box(
+        base, xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()), hx=0.2, hy=0.1, hz=0.02, cfg=cfg
+    )
+    paddle = template.add_link(mass=0.5, inertia=wp.mat33(np.diag([1.0e-3, 4.0e-3, 4.0e-3])))
+    hinge = template.add_joint_revolute(
+        -1,
+        paddle,
+        axis=wp.vec3(1.0, 0.0, 0.0),
+        parent_xform=wp.transform(wp.vec3(0.15, 0.0, 0.0), wp.quat_identity()),
+        target_ke=200.0,
+        target_kd=5.0,
+        limit_lower=-0.05,
+        limit_upper=0.05,
+    )
+    template.add_articulation([hinge])
+    template.add_shape_box(paddle, hx=0.1, hy=0.15, hz=0.01, cfg=cfg)
+    box = template.add_body(xform=wp.transform(wp.vec3(0.02, 0.0, 0.45), wp.quat_identity()))
+    template.add_shape_box(box, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=500.0, mu=0.5))
+    builder = newton.ModelBuilder()
+    builder.replicate(template, worlds, spacing=(1.0, 0.0, 0.0))
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.01))
+    return builder.finalize(device=device)
+
+
+def _row_offset_scene(model):
+    """Joint friction on every tree joint, limits on the cranks that the landing reaches, and contact torsion."""
+    in_tree = (model.joint_articulation.numpy() >= 0) & (model.joint_type.numpy() != newton.JointType.FREE)
+    model.joint_friction.assign(np.where(np.repeat(in_tree, np.diff(model.joint_qd_start.numpy())), 0.05, 0.0))
+    q, q_start, qd_start = model.joint_q.numpy(), model.joint_q_start.numpy(), model.joint_qd_start.numpy()
+    lower, upper = model.joint_limit_lower.numpy(), model.joint_limit_upper.numpy()
+    for j in np.flatnonzero(in_tree & (model.joint_type.numpy() == newton.JointType.REVOLUTE)):
+        if abs(upper[qd_start[j]]) < MAXVAL:
+            continue
+        lower[qd_start[j]], upper[qd_start[j]] = q[q_start[j]] - 0.25, q[q_start[j]] + 0.12
+    model.joint_limit_lower.assign(lower)
+    model.joint_limit_upper.assign(upper)
+    set_torsion_radius(model, 0.01)
+
+
+def _row_offset_run(device, model, overrides, rows, steps=120, **kw):
+    with kernel_overrides(overrides):
+        solver = SolverSteel(
+            model,
+            iterations=2,
+            update_mass_matrix_interval=1,
+            articulation_constraint_max=rows,
+            enable_joint_limits=True,
+            enable_joint_friction=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            **kw,
+        )
+    # The budgets are tight on purpose: rows past them are dropped the same way in both layouts.
+    solver.warn_constraint_overflow = False
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    control = model.control()
+    # Run-to-run contacts: the box's contact order otherwise varies between runs of either layout.
+    pipe = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    contacts = pipe.contacts()
+    trajectory = []
+    for _ in range(steps):
+        state_0.clear_forces()
+        pipe.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+        state_0, state_1 = state_1, state_0
+        trajectory.append(np.concatenate([state_0.body_q.numpy().ravel(), state_0.joint_qd.numpy()]))
+    return solver, np.asarray(trajectory), solver._impulses.numpy()
+
+
+def test_sparse_direct_sweep_row_offset_matches_the_full_layout(test, device):
+    """sweep: closure_sweep_row_offset stores no J / Y row of a world's leading factored rows, bit for bit.
+
+    The four-bar's one BALL closure takes each world's first 3 row slots. With a row budget the worlds fill, their
+    last live rows share memory with the next world's unstored closure rows, so any write below them would show.
+    One articulation per world with joint limits, joint friction and contact torsion (host rows, whose J is read and
+    written back on the host); and the four-bar with a second articulation (a paddle with limits, its own size group)
+    and a free box (also its own group), torsion on the device: every group's J / Y and the world J / Y take the
+    layout, the mechanism's group J is the world J's block, and the trajectories, joint velocities and impulses are
+    identical to the full layout's.
+    """
+    cases = (
+        ("one_articulation", lambda: _build_landing_four_bar(device), 16, {}),
+        ("paddle_and_box", lambda: _build_landing_four_bar_with_paddle(device), 24, {"contact_torsion_device": True}),
+    )
+    for name, build, rows, kw in cases:
+        with test.subTest(case=name):
+            runs = []
+            for offset in (False, True):
+                model = build()
+                _row_offset_scene(model)
+                overrides = {**_SPARSE_SWEEP, "closure_sweep_row_offset": offset}
+                runs.append(_row_offset_run(device, model, overrides, rows, **kw))
+            (full, traj, impulses), (solver, traj_ro, impulses_ro) = runs
+            buf = solver._closure_direct_sparse
+            test.assertEqual(buf.row_offset, 3)
+            np.testing.assert_array_equal(buf.status.numpy(), 0)
+            # The live rows reach the slots aliased with the next world's closure rows.
+            test.assertGreater(int(solver._constraint_count.numpy().max()), rows - buf.row_offset)
+            test.assertTrue(np.isfinite(traj).all())
+            np.testing.assert_array_equal(traj_ro, traj)
+            np.testing.assert_array_equal(impulses_ro, impulses)
+            full_buffers = {a.ptr: a.capacity for a in (full._J_world, full._Y_world, *full._J_by_size.values())}
+            full_buffers.update({a.ptr: a.capacity for a in full._Y_by_size.values()})
+            test.assertLess(sum(a.capacity for a in solver._ds_row_offset_storage), sum(full_buffers.values()))
+            if name == "paddle_and_box":
+                test.assertFalse(solver._jy_world_aliased)
+                test.assertTrue(solver._ds_mech_j_in_world)
+                test.assertGreater(len(solver._size_groups), 2)
+
+
 def _contact_ladder(device, offsets, constraint_max=128, overrides=None):
     """The closure ladder on the ground (its lowest tips start 1 cm into it) with the elim contact solve."""
     model = _build_closure_ladder(device, offsets=offsets, ground=True)
@@ -7672,6 +7827,7 @@ for _name in (
     "test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
+    "test_sparse_direct_sweep_row_offset_matches_the_full_layout",
     "test_dense_direct_closure_solve_matches_the_block_solve",
     "test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve",
     "test_dense_direct_closure_solve_stores_only_the_fill_pattern",
@@ -7696,6 +7852,7 @@ for _name in (
     "test_sparse_direct_contact_sweep_matches_the_serial_sweep",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
+    "test_sparse_direct_sweep_row_offset_matches_the_full_layout",
 ):
     add_function_test(
         TestSteelSparseDirectClosureSolve,
