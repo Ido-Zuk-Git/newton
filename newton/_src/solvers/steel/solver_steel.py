@@ -380,6 +380,12 @@ _CONTACT_JACOBIAN_MAX_DOF = 10
 # Coupling endpoints whose point Jacobian is below this fraction of the link Jacobian's scale are immobile.
 _IMMOBILE_POINT_JACOBIAN_RATIO = 1.0e-5
 _JOINT_LIMIT_WARPS_PER_BLOCK = 4
+# Address of element [index, row, dof] of a 3-D float row buffer through its byte strides, in 64-bit arithmetic:
+# native row builders write J this way so they also write the strided views of the direct solve's row offset.
+_JY_ROW_MACRO = """#ifndef JY_ROW_PTR
+#define JY_ROW_PTR(a, index, row, dof) (reinterpret_cast<float*>(reinterpret_cast<char*>((a).data) \\
+    + (long long)(index) * (a).strides[0] + (long long)(row) * (a).strides[1]) + (dof))
+#endif"""
 # Joint types whose DOFs can carry dry joint friction rows.
 _JOINT_FRICTION_TYPES = (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.BALL), int(JointType.D6))
 # Warps (articulations) per block of the sparse mass-factor kernel, bounded by shared memory.
@@ -19163,6 +19169,7 @@ def _get_joint_limit_warp_kernel(size: int, device_arch: str, warps_per_block: i
     _ = device_arch
     snippet = f"""
 #if defined(__CUDA_ARCH__)
+{_JY_ROW_MACRO}
     constexpr unsigned MASK = 0xffffffffu;
     const int lane = threadIdx.x & 31;
     const int group_idx = block * {warps_per_block} + (threadIdx.x >> 5);
@@ -19206,7 +19213,8 @@ def _get_joint_limit_warp_kernel(size: int, device_arch: str, warps_per_block: i
             const unsigned lower_lanes = lane == 0 ? 0u : ((1u << lane) - 1u);
             const int slot = first_slot + __popc(active_mask & lower_lanes);
             if (slot < max_constraints) {{
-                J_group.data[{offset64("group_idx * max_constraints + slot", size)} + local_dof] = side == 0 ? 1.0f : -1.0f;
+                // Through the strides: the direct solve's row offset stores J as a strided view.
+                *JY_ROW_PTR(J_group, group_idx, slot, local_dof) = side == 0 ? 1.0f : -1.0f;
                 const int row = world * max_constraints + slot;
                 world_row_type.data[row] = {PGS_CONSTRAINT_TYPE_JOINT_LIMIT};
                 world_row_parent.data[row] = -1;
@@ -19311,6 +19319,7 @@ def _get_joint_friction_warp_kernel(size: int, device_arch: str, warps_per_block
     _ = device_arch
     snippet = f"""
 #if defined(__CUDA_ARCH__)
+{_JY_ROW_MACRO}
     constexpr unsigned MASK = 0xffffffffu;
     const int lane = threadIdx.x & 31;
     const int group_idx = block * {warps_per_block} + (threadIdx.x >> 5);
@@ -19352,7 +19361,8 @@ def _get_joint_friction_warp_kernel(size: int, device_arch: str, warps_per_block
             const unsigned lower_lanes = lane == 0 ? 0u : ((1u << lane) - 1u);
             const int slot = first_slot + __popc(active_mask & lower_lanes);
             if (slot < max_constraints) {{
-                J_group.data[{offset64("group_idx * max_constraints + slot", size)} + local_dof] = 1.0f;
+                // Through the strides: the direct solve's row offset stores J as a strided view.
+                *JY_ROW_PTR(J_group, group_idx, slot, local_dof) = 1.0f;
                 const int row = world * max_constraints + slot;
                 world_row_type.data[row] = {PGS_CONSTRAINT_TYPE_JOINT_FRICTION};
                 world_row_parent.data[row] = -1;
