@@ -287,7 +287,8 @@ def allocate_row_offset_rows(solver) -> None:
     views = []
     solver._ds_row_offset_storage = []
     for _ in range(2):
-        base = wp.zeros(rows * size, dtype=wp.float32, device=device)
+        # 2-D, so no dimension passes the int32 limit (16,384 flower worlds hold 2.3e9 floats)
+        base = wp.zeros((rows, size), dtype=wp.float32, device=device)
         solver._ds_row_offset_storage.append(base)
         views.append(wp.array(ptr=base.ptr, dtype=wp.float32, shape=(W, M, size), strides=strides, device=device))
     solver._J_by_size[size], solver._Y_by_size[size] = views

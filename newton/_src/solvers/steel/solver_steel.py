@@ -9212,12 +9212,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._closure_ds_active and self._closure_ds_sweep:
                 # "sweep": regular rows everywhere. The mechanism group forms no H^-1 J^T; its Y is the world Y
                 # when the two alias, else the world Y holds its block and the group keeps no Y.
-                self._J_by_size[size] = wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
-                self._Y_by_size[size] = (
-                    wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
-                    if size != self._ds_sweep_size or self._jy_world_aliased
-                    else wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
-                )
+                if (
+                    size == self._ds_sweep_size
+                    and self._jy_world_aliased
+                    and self._kernel_overrides.get("closure_sweep_row_offset", False)
+                ):
+                    # Stand-ins: closure_direct_sweep.allocate_row_offset_rows allocates them once the factored row
+                    # count is known.
+                    self._J_by_size[size] = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+                    self._Y_by_size[size] = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+                else:
+                    self._J_by_size[size] = wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
+                    self._Y_by_size[size] = (
+                        wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
+                        if size != self._ds_sweep_size or self._jy_world_aliased
+                        else wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+                    )
             elif self._closure_ds_active:
                 # The sparse direct solve builds its rows on their supports and forms no response: a zero-stride
                 # view reads as an all-zero J of the full shape for the launches that take it as an argument.
