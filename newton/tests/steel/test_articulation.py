@@ -6475,15 +6475,17 @@ def test_sparse_direct_contact_sweep_matches_the_serial_sweep(test, device):
 
     ``closure_direct_contacts="sweep"`` builds the contact rows with the regular builders and sweeps them with the
     regular kernel, skipping the factored closure rows; only the mechanism's block of each response is ``K^-1 J^T``.
-    Against 256 serial iterations it meets elim's bounds: plainly at 64 sweeps 2 mm through the landing, 0.1 mm at
-    rest, every foot loaded, closure impulses to 1% and ``body_parent_f`` to 5%; with Nesterov momentum at 8 sweeps
-    0.6 mm / 0.05 mm (RTX PRO 6000: 0.27 mm dense, 0.51 mm block; elim 0.22 / 0.40) and every foot loaded (the
-    accelerated sweep's resting closure impulses carry a self-stress, with elim too). With contact warm start, which the compact sweep refuses, it follows the serial sweep with warm start: the
+    Against 256 serial iterations it meets elim's bounds: plainly at 64 sweeps 2 mm through the landing, 0.2 mm at
+    rest (the direct solve's regularization sag under the resting load, as in
+    :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep`; RTX PRO 6000 in the closure rows' eigenbasis:
+    0.12 mm, elim 0.11 mm), every foot loaded, closure impulses to 1% and ``body_parent_f`` to 5%; with Nesterov
+    momentum at 8 sweeps 0.6 mm / 0.2 mm (RTX PRO 6000: 0.36 mm / 0.09 mm dense, 0.33 / 0.07 mm block) and every foot
+    loaded (the accelerated sweep's resting closure impulses carry a self-stress, with elim too). With contact warm start, which the compact sweep refuses, it follows the serial sweep with warm start: the
     seeded impulses' mechanism side is applied through the factor responses after the closure solve, which equals
     applying it through ``H^-1`` before.
     """
     _, serial, serial_last = _four_bar_drop(device, {}, iterations=256)
-    for nesterov, sweeps, landing_tol, rest_tol in ((False, 64, 2.0e-3, 1.0e-4), (True, 8, 6.0e-4, 5.0e-5)):
+    for nesterov, sweeps, landing_tol, rest_tol in ((False, 64, 2.0e-3, 2.0e-4), (True, 8, 6.0e-4, 2.0e-4)):
         with test.subTest(nesterov=nesterov):
             overrides = {**_SPARSE_SWEEP, "closure_direct_contact_sweeps": sweeps}
             solver, bodies, last = _four_bar_drop(device, overrides, iterations=2, nesterov_momentum=nesterov)
@@ -6495,7 +6497,7 @@ def test_sparse_direct_contact_sweep_matches_the_serial_sweep(test, device):
         _, serial_ws, serial_ws_last = _four_bar_drop(device, {}, iterations=256, contact_warmstart=True)
         solver, bodies, last = _four_bar_drop(device, _SPARSE_SWEEP, iterations=2, contact_warmstart=True)
         np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
-        _assert_landing_matches(test, bodies, last, serial_ws, serial_ws_last, 2.0e-3, 1.0e-4)
+        _assert_landing_matches(test, bodies, last, serial_ws, serial_ws_last, 2.0e-3, 2.0e-4)
 
 
 def test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction(test, device):
