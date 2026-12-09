@@ -6245,40 +6245,55 @@ def test_sparse_direct_contact_elim_refined_responses_follow_the_serial_sweep_pe
         test.assertLess(parent_f, 5.0e-4, msg=msg)
 
 
-def test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep(test, device):
-    """elim with ``nesterov_momentum=True``: the accelerated compact sweep converges faster on the four-bar landing.
+def test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step(test, device):
+    """elim with ``nesterov_momentum=True``: the accelerated compact sweep converges faster, step by step.
 
-    The landing of :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep` with 8 contact sweeps, measured
-    against the same direct solve converged with 256 sweeps, so the comparison isolates the sweep's convergence from
-    how the direct solve and the serial sweep differ (that test bounds the latter). With momentum the body origins stay
-    within 0.15 mm through the landing and 0.05 mm at rest (on an RTX PRO 6000: 0.083 / 0.025 mm on the dense solve,
-    0.028 / 0.028 mm on the block solve), below 0.6x and 0.5x of the plain sweep's deviations at the same count
-    (0.17 / 0.094 and 0.23 / 0.089 mm). Two worlds per warp keep their own momentum history and land where one world per
-    warp does, and every foot carries load. The bounds were measured on the unrefined contact responses
-    (``closure_direct_contact_refinements=0``), which the test keeps: a trajectory's largest deviation depends on when
-    each foot touches down, which a tiny early difference shifts, so these bounds do not carry over to other responses.
+    The four-bar landing of :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep` is recorded with 256
+    contact sweeps. From every recorded state one step is taken with 8 and with 16 sweeps, and its ``joint_qd`` is
+    compared with the 256-sweep step from the same state, so each step measures the sweep's convergence alone (whole
+    trajectories also measure when the feet touch down, which a tiny early difference shifts). Per step the error is
+    the largest over the DOFs; its mean over the landing with momentum must stay below 0.6x the plain sweep's at 8
+    sweeps and 0.25x at 16, and at 256 sweeps momentum must reach the plain sweep's fixed point within 1e-3. On an RTX
+    PRO 6000 with Warp 1.19.0, 1.20.0 and a 1.20 dev build, on both the dense and the block solve, the ratios are
+    0.39-0.40 and 0.10-0.11 and the fixed points agree within 1.7e-4. A momentum step lost from the kernel gives ratios
+    of exactly 1; extrapolating the velocity image but not the impulses gives 1.5-1.6 at 16 sweeps and stays 0.14 off
+    at 256. Two worlds per warp keep their own momentum history and land where one world per warp does, and every
+    foot carries load.
     """
-    unrefined = {**_SPARSE_ELIM, "closure_direct_contact_refinements": 0}
-    converged = {**unrefined, "closure_direct_contact_sweeps": 256}
-    _, reference, _ = _four_bar_drop(device, converged, iterations=2)
+    converged = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 256}
+    _, starts, recorded = _four_bar_landing_steps(device, converged)
 
-    def landing(g, nesterov):
-        overrides = {**unrefined, "closure_direct_contact_sweeps": 8, "closure_compact_worlds_per_warp": g}
-        solver, bodies, last = _four_bar_drop(device, overrides, iterations=2, nesterov_momentum=nesterov)
+    def one_step_each(sweeps, nesterov):
+        overrides = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": sweeps}
+        solver, _, joint_qd = _four_bar_landing_steps(device, overrides, starts, nesterov_momentum=nesterov)
         test.assertEqual(solver._nesterov_momentum, nesterov)
-        np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
-        return bodies, last, np.linalg.norm(bodies - reference, axis=2).max(axis=1)
+        return joint_qd
 
-    _, _, plain = landing(1, False)
-    bodies, last, accelerated = landing(1, True)
-    test.assertLess(accelerated.max(), 1.5e-4)
-    test.assertLess(accelerated[-1], 5.0e-5)
-    test.assertLess(accelerated.max(), 0.6 * plain.max())
-    test.assertLess(accelerated[-1], 0.5 * plain[-1])
+    # Stepped from the restored states in reverse order, the converged steps repeat the recorded ones exactly: nothing
+    # but the restored state carries over between steps.
+    _, _, reference = _four_bar_landing_steps(device, converged, starts[::-1], nesterov_momentum=False)
+    reference = reference[::-1]
+    np.testing.assert_array_equal(reference, recorded)
+
+    def mean_error(joint_qd):  # the largest DOF error of each step, averaged over the steps
+        return np.abs(joint_qd - reference).max(axis=1).mean()
+
+    for sweeps, ratio in ((8, 0.6), (16, 0.25)):
+        plain, accelerated = mean_error(one_step_each(sweeps, False)), mean_error(one_step_each(sweeps, True))
+        test.assertLess(accelerated, ratio * plain, msg=f"{sweeps} sweeps: {accelerated:.3g} vs plain {plain:.3g}")
+    np.testing.assert_allclose(one_step_each(256, True), reference, rtol=0.0, atol=1.0e-3)
+
+    def landing(g):
+        overrides = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 8, "closure_compact_worlds_per_warp": g}
+        solver, bodies, last = _four_bar_drop(device, overrides, iterations=2, nesterov_momentum=True)
+        np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+        return bodies, last
+
+    bodies, last = landing(1)
     for w, a in enumerate(last["contact"]):
         test.assertEqual(len(a), 4, msg=f"world {w}")
         test.assertTrue(np.all(a > 0.0), msg=f"world {w}: {a}")
-    packed, _, _ = landing(2, True)
+    packed, _ = landing(2)
     np.testing.assert_allclose(packed, bodies, rtol=0.0, atol=1.0e-6)
 
 
@@ -6379,6 +6394,22 @@ def _joint_rows_scene(device, case):
     return model, mimic
 
 
+_JOINT_ROWS_SERIAL_REFERENCES = {}
+
+
+def _joint_rows_serial_reference(device, case):
+    """The 256-iteration serial run of a :func:`_joint_rows_scene` case, computed once per device and case.
+
+    The dense and block variants of the joint-row test compare against the same reference, which does not depend on
+    the direct solve's kernel choice. Returns joint q per step, limit penetration, mimic error, closure gap and
+    linear momentum, as :func:`_joint_rows_run` does without the solver.
+    """
+    key = (str(device), case)
+    if key not in _JOINT_ROWS_SERIAL_REFERENCES:
+        _JOINT_ROWS_SERIAL_REFERENCES[key] = _joint_rows_run(device, case, {}, iterations=256)[:5]
+    return _JOINT_ROWS_SERIAL_REFERENCES[key]
+
+
 def _joint_rows_run(device, case, overrides, iterations, steps=360, nesterov_momentum=False):
     """Step a :func:`_joint_rows_scene`; returns joint q per step, limit penetration [rad], mimic error [rad] after
     the first 0.25 s, the closure gap [m] and the linear momentum [kg m/s] per step, and the solver."""
@@ -6442,7 +6473,7 @@ def test_sparse_direct_joint_rows_match_the_serial_sweep(test, device):
     other cases keep it at float32 rounding.
     """
     for case in ("limit", "mimic", "fourbar_limit", "fourbar_mimic"):
-        traj, pen, mim, _gap, mom, _ = _joint_rows_run(device, case, {}, iterations=256)
+        traj, pen, mim, _gap, mom = _joint_rows_serial_reference(device, case)
         modes = ["sweep", "factor", "sweep_nesterov"] if case.endswith("mimic") else ["sweep", "sweep_nesterov"]
         for mode in modes:
             with test.subTest(case=case, mimic=mode):
@@ -7144,7 +7175,7 @@ for _name in (
     "test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device",
     "test_sparse_direct_closure_solve_rejects_mimic_rows",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
-    "test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep",
+    "test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step",
     "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_refined_responses_follow_the_serial_sweep_per_step",
@@ -7168,7 +7199,7 @@ for _name in (
     "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
     "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
-    "test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep",
+    "test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step",
     "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_elim_is_translation_invariant",
 ):
