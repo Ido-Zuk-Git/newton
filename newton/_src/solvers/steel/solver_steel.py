@@ -23260,7 +23260,7 @@ def _get_pgs_solve_mf_gs_kernel(
             raise RuntimeError("streaming the free-body impulses left a reference to the shared array")
 
     if skip_factored_rows:
-        snippet = _skip_leading_factored_rows(snippet, D)
+        snippet = _skip_leading_factored_rows(snippet, D, symmetric_momentum=symmetric_momentum)
 
     helpers = (
         FRICTION_PAIR_CUDA
@@ -23503,7 +23503,7 @@ def _mf_gs_kernel_name(
     )
 
 
-def _skip_leading_factored_rows(snippet: str, D: int) -> str:
+def _skip_leading_factored_rows(snippet: str, D: int, *, symmetric_momentum: bool = False) -> str:
     """Skip the direct closure solve's factored rows in the MF-GS dense pass (``closure_direct_contacts="sweep"``).
 
     The factored rows (loop closures, factored mimic rows) carry a zero diagonal, so the pass already skips every one
@@ -23511,6 +23511,9 @@ def _skip_leading_factored_rows(snippet: str, D: int) -> str:
     the first row it would visit with an effect: a friction row, or a row of positive diagonal that is not a connect
     row. Every row before it would be skipped without a side effect. The start row's J, Y and streamed metadata are
     prefetched from that row, not from row 0.
+
+    With ``symmetric_momentum`` the pass reverses the non-contact row prefix on odd sweeps of mimic-star worlds, so it
+    keeps visiting every row from the first; only the connect filter is added.
     """
     connect = int(PGS_CONSTRAINT_TYPE_CONNECT)
     friction = int(PGS_CONSTRAINT_TYPE_FRICTION)
@@ -23524,6 +23527,13 @@ def _skip_leading_factored_rows(snippet: str, D: int) -> str:
     start = snippet.index(marker)
     end = snippet.index(end_marker, start)
     region = snippet[start:end]
+    # Connect rows are the direct solve's, whatever their diagonal.
+    type_line = "            if (row_type == " + str(int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)) + ") continue;"
+    if region.count(type_line) != 1:
+        raise RuntimeError("unexpected MF-GS dense row filter for skip_factored_rows")
+    region = region.replace(type_line, type_line + f"\n            if (row_type == {connect}) continue;", 1)
+    if symmetric_momentum:
+        return snippet[:start] + region + snippet[end:]
     if region.count(loop) != 1:
         raise RuntimeError(f"unexpected MF-GS dense loop shape for skip_factored_rows: {loop.strip()!r}")
     region = region.replace(loop, "        for (int i = dense_begin; i < dense_main_end; i++) {", 1)
@@ -23536,11 +23546,6 @@ def _skip_leading_factored_rows(snippet: str, D: int) -> str:
     region = region.replace("s_row_parent[0]", "s_row_parent[dense_begin]")
     if any(f in region for f in ("jy_world_base + lane", "[off_dense + 0]", "s_row_type[0]", "s_row_parent[0]")):
         raise RuntimeError("skip_factored_rows left a prefetch of row 0")
-    # Connect rows are the direct solve's, whatever their diagonal.
-    type_line = "            if (row_type == " + str(int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)) + ") continue;"
-    if region.count(type_line) != 1:
-        raise RuntimeError("unexpected MF-GS dense row filter for skip_factored_rows")
-    region = region.replace(type_line, type_line + f"\n            if (row_type == {connect}) continue;", 1)
     scan = f"""    // First dense row the pass would visit with an effect (warp ballot over 32 rows at a time).
     int dense_begin = dense_main_end;
     for (int base = 0; base < dense_main_end; base += 32) {{

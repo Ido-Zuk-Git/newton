@@ -6645,7 +6645,9 @@ def _joint_rows_scene(device, case):
     ``"limit"``: a pendulum branch under gravity driven past its 0.4 rad upper limit (fixed base). ``"mimic"``: one
     branch driven, a sibling branch mimics it with ``q2 = 0.05 - 0.5 q1`` (two-sided compact row). ``"fourbar_limit"``:
     the rocker meets a 0.25 rad limit while the driven crank swings. ``"fourbar_mimic"``: a branch mimics the crank with
-    ``q2 = 0.9 q_crank``. The four-bar cases float without gravity, so the linear momentum is checked too.
+    ``q2 = 0.9 q_crank``. ``"star"``: the ``"mimic"`` scene with two more branches mimicking the same leader, a
+    mimic star (symmetric Nesterov sweeps). The four-bar cases float without gravity, so the linear momentum is checked
+    too.
     Returns the model, the (follower, leader, c0, c1) of the mimic row or None.
     """
     floating = case.startswith("fourbar")
@@ -6696,7 +6698,7 @@ def _joint_rows_scene(device, case):
     )
     joints += [j_crank, j_coupler, j_rocker]
     branches = {}
-    if case in ("limit", "mimic", "fourbar_mimic"):
+    if case in ("limit", "mimic", "fourbar_mimic", "star"):
         lim = 0.4 if case == "limit" else MAXVAL
         branches["p1"] = b.add_joint_revolute(
             parent,
@@ -6713,6 +6715,12 @@ def _joint_rows_scene(device, case):
             parent, rod(0.7, z0 - 0.1), axis=y, parent_xform=pivot(0.7), child_xform=half
         )
         joints += [branches["p1"], branches["p2"]]
+    if case == "star":
+        for name, x in (("p3", -0.6), ("p4", 1.0)):
+            branches[name] = b.add_joint_revolute(
+                parent, rod(x, z0 - 0.1), axis=y, parent_xform=pivot(x), child_xform=half
+            )
+            joints.append(branches[name])
     b.add_articulation(joints)
     b.add_joint_ball(
         coupler,
@@ -6721,12 +6729,15 @@ def _joint_rows_scene(device, case):
         child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
     )
     mimic = None
-    if case == "mimic":
+    if case in ("mimic", "star"):
         mimic = (branches["p2"], branches["p1"], 0.05, -0.5)
     elif case == "fourbar_mimic":
         mimic = (branches["p2"], j_crank, 0.0, 0.9)
     if mimic is not None:
         b.set_joint_mimic(mimic[0], mimic[1], coeffs=mimic[2:])
+    if case == "star":
+        b.set_joint_mimic(branches["p3"], branches["p1"], coeffs=(0.0, 0.5))
+        b.set_joint_mimic(branches["p4"], branches["p1"], coeffs=(-0.05, 0.8))
     model = b.finalize(device=device)
     targets, qs = model.joint_target_q.numpy(), model.joint_q_start.numpy()
     targets[qs[j_crank]] = 0.0 if case == "limit" else 0.6
@@ -6846,11 +6857,17 @@ def test_sparse_direct_sweep_joint_rows_match_the_serial_sweep(test, device):
 
     The cases and bounds of :func:`test_sparse_direct_joint_rows_match_the_serial_sweep` with
     ``closure_direct_contacts="sweep"``: the regular limit and mimic builders, the regular sweep; mimic rows swept or
-    factored with the closure, plain or with Nesterov momentum.
+    factored with the closure, plain or with Nesterov momentum. ``"star"`` (three branches mimic one) runs the regular
+    sweep's symmetric momentum sweeps on the mimic star.
     """
-    for case in ("limit", "mimic", "fourbar_limit", "fourbar_mimic"):
+    for case in ("limit", "mimic", "fourbar_limit", "fourbar_mimic", "star"):
         traj, pen, mim, _gap, mom, _ = _joint_rows_run(device, case, {}, iterations=256)
-        modes = ["sweep", "factor", "sweep_nesterov"] if case.endswith("mimic") else ["sweep", "sweep_nesterov"]
+        if case == "star":
+            modes = ["sweep", "sweep_nesterov"]
+        elif case.endswith("mimic"):
+            modes = ["sweep", "factor", "sweep_nesterov"]
+        else:
+            modes = ["sweep", "sweep_nesterov"]
         for mode in modes:
             with test.subTest(case=case, mimic=mode):
                 overrides = {
@@ -6862,9 +6879,10 @@ def test_sparse_direct_sweep_joint_rows_match_the_serial_sweep(test, device):
                     device, case, overrides, iterations=2, nesterov_momentum=mode == "sweep_nesterov"
                 )
                 np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+                test.assertEqual(solver._symmetric_momentum, case == "star" and mode == "sweep_nesterov")
                 np.testing.assert_allclose(d_traj, traj, rtol=0.0, atol=5.0e-4)
                 test.assertLess(d_pen.max(), pen.max() + 1.0e-5)
-                if case.endswith("mimic"):
+                if case.endswith("mimic") or case == "star":
                     test.assertLess(d_mim.max(), max(mim.max(), 1.0e-6) * 2.0)
                 test.assertLess(d_gap.max(), 5.0e-5 if case == "fourbar_limit" else 1.0e-6)
                 if case.startswith("fourbar"):
