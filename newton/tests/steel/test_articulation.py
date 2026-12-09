@@ -6698,7 +6698,9 @@ def test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop(test, devic
     match 256 to 0.5 mm (RTX PRO 6000: 0.27 mm dense, 0.05 mm block). Serial 256 iterations differ by up to 12 mm on
     this landing: its limit pass also fires on the unconverged loop's transient rates, and those stateless impulses
     are never released (from one state, where the limit does not bind at the end of the step the sweep returns the
-    unlimited velocity and serial does not). A limit that never binds (10 rad/s, sheared start) follows the serial sweep to 0.2 mm. With the
+    unlimited velocity and serial does not). A limit that never binds (10 rad/s, sheared start) follows the serial
+    sweep to 1 mm, the landing's direct-solve deviation without limits (RTX PRO 6000 in the closure rows' eigenbasis:
+    0.48 mm dense, 0.35 mm block; world-axis rows 0.09 / 0.25 mm). With the
     parallelogram sheared at start (a 0.1 m closure gap) the closures' own correction needs hinge rates beyond
     2 rad/s along the loop's one free motion; the projections then undo each other, and ``status[7]`` counts those
     worlds.
@@ -6714,7 +6716,7 @@ def test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop(test, devic
     test.assertLess(np.abs(bodies - bodies_256).max(), 5.0e-4)
     _, serial, _, _ = _four_bar_velocity_limit_run(device, {}, 256, 10.0, closed=False)
     solver, bodies, rates, _ = _four_bar_velocity_limit_run(device, sweep, 2, 10.0, closed=False)
-    test.assertLess(np.linalg.norm(bodies - serial, axis=2).max(), 2.0e-4)
+    test.assertLess(np.linalg.norm(bodies - serial, axis=2).max(), 1.0e-3)
     np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
     solver, _, _, _ = _four_bar_velocity_limit_run(device, sweep, 2, 2.0, closed=False)
     test.assertGreater(int(solver._closure_direct_sparse.status.numpy()[7]), 0)
