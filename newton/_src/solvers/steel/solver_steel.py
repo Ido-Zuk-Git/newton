@@ -3721,6 +3721,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._closure_ds_contacts != "off" and not self._closure_ds_active:
             raise ValueError("closure_direct_contacts requires closure_direct_factor='sparse'")
         self._closure_ds_contact_sweeps = int(self._kernel_overrides.get("closure_direct_contact_sweeps", 16))
+        # Proximal refinements of each contact row's response K^-1 J^T, so the sweep sees the closures held exactly
+        # rather than as springs of compliance ~closure_direct_eps (closure_direct_sparse.py).
+        refinements = self._kernel_overrides.get("closure_direct_contact_refinements", 1)
+        if isinstance(refinements, bool) or int(refinements) != refinements or refinements < 0:
+            raise ValueError(f"closure_direct_contact_refinements must be a non-negative integer, got {refinements!r}")
+        self._closure_ds_contact_refinements = int(refinements)
         self._closure_ds_compact = self._closure_ds_contacts == "elim"
         self._ds_contacts_present = False
         self._ds_joint_rows = False
