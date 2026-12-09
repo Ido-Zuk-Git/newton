@@ -7908,6 +7908,83 @@ def _limited_four_bar(device, worlds, heights):
     return model
 
 
+def _star_four_bar(device, worlds, heights, alternate=True):
+    """The landing four-bar with four flaps hinged on its base; flaps 1-3 mimic flap 0 (a mimic star, symmetric
+    Nesterov sweeps). ``alternate``: odd worlds mimic only flaps 1-2 (no star), so a packed warp holds both kinds (the
+    sparse direct solve needs the same mimic rows in every world)."""
+    builder = newton.ModelBuilder()
+    for w in range(worlds):
+        builder.begin_world()
+        base = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.002, 0.014, 0.014])))
+        joints = [
+            builder.add_joint_free(base, parent_xform=wp.transform(wp.vec3(float(w), 0.0, 0.3), wp.quat_identity()))
+        ]
+        cranks = []
+        for x in (-0.15, 0.15):
+            crank = builder.add_link(mass=0.2, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+            joints.append(
+                builder.add_joint_revolute(
+                    base,
+                    crank,
+                    axis=wp.vec3(0.0, 1.0, 0.0),
+                    parent_xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()),
+                    child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()),
+                    target_ke=20.0,
+                    target_kd=2.0,
+                )
+            )
+            cranks.append(crank)
+        coupler = builder.add_link(mass=0.3, inertia=wp.mat33(np.eye(3) * 2.0e-3))
+        joints.append(
+            builder.add_joint_revolute(
+                cranks[0],
+                coupler,
+                axis=wp.vec3(0.0, 1.0, 0.0),
+                parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(-0.15, 0.0, 0.0), wp.quat_identity()),
+            )
+        )
+        flaps = []
+        for k in range(4):
+            flap = builder.add_link(mass=0.05, inertia=wp.mat33(np.eye(3) * 1.0e-4))
+            flaps.append(
+                builder.add_joint_revolute(
+                    base,
+                    flap,
+                    axis=wp.vec3(1.0, 0.0, 0.0),
+                    parent_xform=wp.transform(wp.vec3(-0.1 + 0.07 * k, 0.03, 0.02), wp.quat_identity()),
+                    child_xform=wp.transform(wp.vec3(0.0, -0.04, 0.0), wp.quat_identity()),
+                )
+            )
+        builder.add_articulation(joints + flaps)
+        builder.add_joint_ball(
+            coupler,
+            cranks[1],
+            parent_xform=wp.transform(wp.vec3(0.15, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+        )
+        for k in (1, 2, 3) if w % 2 == 0 or not alternate else (1, 2):
+            builder.set_joint_mimic(flaps[k], flaps[0], coeffs=(0.0, 1.0 - 0.2 * k))
+        cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.5, gap=0.01)
+        for x in (-0.15, 0.15):
+            for y in (-0.05, 0.05):
+                builder.add_shape_sphere(
+                    coupler, xform=wp.transform(wp.vec3(x, y, -0.02), wp.quat_identity()), radius=0.03, cfg=cfg
+                )
+        builder.end_world()
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.01))
+    model = builder.finalize(device=device)
+    # The landing four-bar's tilt and shear (joint coordinates are relative to the free joint's parent frame).
+    q, q_start = model.joint_q.numpy(), model.joint_q_start.numpy()
+    tilt = np.array(wp.quat_from_axis_angle(wp.normalize(wp.vec3(0.4, 1.0, 0.0)), 0.35))
+    for w, j in enumerate(np.flatnonzero(model.joint_type.numpy() == newton.JointType.FREE)):
+        q[q_start[j] : q_start[j] + 3] = (0.0, 0.0, heights[w])
+        q[q_start[j] + 3 : q_start[j] + 7] = tilt
+        q[q_start[j] + 7 : q_start[j] + 9] = 0.4
+    model.joint_q.assign(q)
+    return model
+
+
 def _box_stack(device, worlds, pendulum=False):
     """Four free boxes stacked on the ground per world, each world's stack offset and dropped from its own height;
     ``pendulum`` adds a world-hinged two-link pendulum beside each stack, clear of it and of the ground."""
@@ -7955,8 +8032,9 @@ def test_packed_general_sweep_matches_one_world_per_warp(test, device):
     of the one-world lanes it stands for and folds them in the one-world butterfly's order, so the sums, and with them
     the trajectories, joint velocities and impulses, are identical at 2, 4 and 8 worlds per warp (16, 8 and 4 lanes
     for 9 DOFs): with the direct solve's "sweep" mode (plain; Nesterov with contact warm start and the row offset)
-    and on Steel's default serial path (plain; Nesterov with joint limits and joint friction). Every general-sweep
-    launch covers ``ceil(6 / G)`` warps.
+    and on Steel's default serial path (plain; Nesterov with joint limits and joint friction), and with mimic stars,
+    whose symmetric Nesterov sweeps reverse the non-contact rows on odd sweeps (serial path, a star in every other
+    world; "sweep" mode, a star in every world). Every general-sweep launch covers ``ceil(6 / G)`` warps.
     """
     heights = [0.0, 0.15, 0.03, 0.3, 0.08, 0.2]
     sweep = {**_SPARSE_SWEEP, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
@@ -7975,12 +8053,23 @@ def test_packed_general_sweep_matches_one_world_per_warp(test, device):
             {},
             {"iterations": 8, "nesterov_momentum": True, "enable_joint_limits": True, "enable_joint_friction": True},
         ),
+        ("serial_nesterov_mimic_star", _star_four_bar, {}, {"iterations": 8, "nesterov_momentum": True}),
+        (
+            "sweep_nesterov_mimic_star",
+            functools.partial(_star_four_bar, alternate=False),
+            {**sweep, "closure_direct_contact_sweeps": 8, "closure_direct_mimic": "sweep"},
+            {"nesterov_momentum": True},
+        ),
     )
     for name, build, overrides, kw in cases:
         with test.subTest(case=name):
-            _, reference, reference_impulses, launches = _general_sweep_run(
+            reference_solver, reference, reference_impulses, launches = _general_sweep_run(
                 device, build(device, 6, heights), overrides, 1, **kw
             )
+            if name.endswith("mimic_star"):
+                test.assertTrue(reference_solver._symmetric_momentum)
+                flags = [1, 1] * 3 if name.startswith("sweep") else [1, 0] * 3
+                test.assertEqual(reference_solver._world_symmetric_momentum.numpy().tolist(), flags)
             test.assertTrue(launches)
             test.assertTrue(all(dim == [6] for _, dim in launches))
             test.assertTrue(np.isfinite(reference).all())
