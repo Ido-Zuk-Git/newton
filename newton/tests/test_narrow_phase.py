@@ -2616,7 +2616,7 @@ class TestBufferOverflowWarnings(unittest.TestCase):
         self.assertEqual(narrow_phase.split_convex_block_dim, 32)
         self.assertEqual(
             narrow_phase.split_convex_total_num_threads,
-            narrow_phase.split_convex_block_dim * narrow_phase.num_tile_blocks,
+            narrow_phase.total_num_threads,
         )
 
     @unittest.skipUnless(_cuda_available, "Split GJK/MPR is enabled only on CUDA")
