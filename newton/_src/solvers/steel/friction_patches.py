@@ -9,6 +9,10 @@ Locations sit at the footprint's axial extremes along its principal axis, with
 the transverse offset and height of the members near each end, avoiding a
 diagonal friction couple on symmetric narrow footprints. Isotropic footprints
 retain a canonical farthest pair because they have no unique axis.
+In a region that touches, only members separated by at most ``_TOUCH_TOLERANCE``
+times the smaller body's radius are friction locations, so a separated member
+never carries the region's pooled load. A region that is only speculatively in
+contact keeps the members within that tolerance of its nearest one.
 Regions require matching friction materials, nearly aligned normals, nearby
 contact planes, and connected shape bounding spheres on each body. The latter
 is a conservative test across convex seams, not an exact surface-connectivity
@@ -29,11 +33,18 @@ Sorting body pairs makes construction local to a pair and preserves CUDA graph
 capture: all buffers and the radix-sort workspace have fixed capacity.
 """
 
-import inspect
-
 import warp as wp
 
+from ...core.reset import reset_world_selected
 from ...math.spatial import velocity_at_point
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
+from ..solver import contact_friction_mode
+from .friction import contact_tangent_basis
+
+# Steel orders its own order-dependent atomics; Warp's deterministic lowering would overflow on its loops.
+# Every Steel kernel module sets this option.
+WARP_DETERMINISM_OFF = {"deterministic": wp.DeterministicMode.NOT_GUARANTEED}
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 
 @wp.struct
@@ -82,7 +93,10 @@ class _PatchFrame:
     second: wp.array[int]
     separation: wp.array[float]
     support_gap_limit: wp.array[float]
+    gap: wp.array[float]
     tangent_impulse: wp.array[wp.vec3]
+    # Per sorted pair start: nonzero when a frozen pair's contacts differ from the previous frame's.
+    carry_failed: wp.array[int]
 
 
 @wp.func
@@ -101,6 +115,47 @@ def _local_point(q: wp.array[wp.transform], body: int, point: wp.vec3):
     return result
 
 
+@wp.func
+def free_rigid_angular_friction_coefficients(
+    shape_a: int,
+    shape_b: int,
+    shape_material_friction_mode: wp.array[wp.int32],
+    free_rigid_mu_torsional: wp.array[float],
+    free_rigid_mu_rolling: wp.array[float],
+):
+    """Return a free-rigid pair's torsional and rolling coefficients [m], as either shape's friction mode enables them.
+
+    Each enabled coefficient is the larger of the two shapes' values; a disabled one is zero.
+    """
+    mode = contact_friction_mode(shape_material_friction_mode, shape_a, shape_b)
+    torsional = float(0.0)
+    rolling = float(0.0)
+    if (mode & (FRICTION_TORSIONAL_BIT | FRICTION_ROLLING_BIT)) != 0:
+        if shape_a >= 0:
+            torsional = wp.max(torsional, free_rigid_mu_torsional[shape_a])
+            rolling = wp.max(rolling, free_rigid_mu_rolling[shape_a])
+        if shape_b >= 0:
+            torsional = wp.max(torsional, free_rigid_mu_torsional[shape_b])
+            rolling = wp.max(rolling, free_rigid_mu_rolling[shape_b])
+    if (mode & FRICTION_TORSIONAL_BIT) == 0:
+        torsional = 0.0
+    if (mode & FRICTION_ROLLING_BIT) == 0:
+        rolling = 0.0
+    return torsional, rolling
+
+
+@wp.func
+def articulated_rolling_coefficient(shape_a: int, shape_b: int, articulated_mu_rolling: wp.array[float]):
+    """Return an articulated pair's rolling coefficient [m]: the larger of its shapes' (zero for a shape whose friction
+    mode has no rolling, and everywhere without ``articulated_rolling_friction``)."""
+    rolling = float(0.0)
+    if shape_a >= 0:
+        rolling = wp.max(rolling, articulated_mu_rolling[shape_a])
+    if shape_b >= 0:
+        rolling = wp.max(rolling, articulated_mu_rolling[shape_b])
+    return rolling
+
+
 @wp.kernel(enable_backward=False)
 def _prepare(
     count: wp.array[int],
@@ -113,6 +168,7 @@ def _prepare(
     margin1: wp.array[float],
     shape_body: wp.array[int],
     shape_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     shape_gap: wp.array[float],
     body_radius: wp.array[float],
     q: wp.array[wp.transform],
@@ -122,10 +178,17 @@ def _prepare(
     shape_mu_torsional: wp.array[float],
     shape_mu_rolling: wp.array[float],
     free_rigid_route_body: wp.array[wp.int32],
+    angular_friction_mode: wp.array[wp.int32],
+    recovery_phi: wp.array[float],
+    key_shift: int,
+    clean_from: wp.array[int],
     frame: _PatchFrame,
     patches: FrictionPatches,
 ):
     c = wp.tid()
+    # Rows from clean_from on still hold the reset values below: only rows under a contact count are written.
+    if c >= count[0] and c >= clean_from[0]:
+        return
     frame.indices[c] = c
     frame.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
     frame.owner[c] = -1
@@ -134,10 +197,13 @@ def _prepare(
     frame.source[c] = -1
     frame.eligible[c] = 0
     frame.tangent_impulse[c] = wp.vec3(0.0)
+    frame.carry_failed[c] = 0
     patches.weight[c] = 0.0
     patches.next_contact[c] = -1
     patches.phi[c] = wp.vec2(0.0)
     if count[0] > shape0.shape[0] or c >= count[0] or c >= shape0.shape[0]:
+        return
+    if recovery_phi and wp.isinf(recovery_phi[c]):
         return
     sa = shape0[c]
     sb = shape1[c]
@@ -168,6 +234,7 @@ def _prepare(
     # filtered regions must still be able to carry their anchor history.
     frame.support_gap_limit[c] = wp.max(support_gap_limit, 0.0)
     frame.eligible[c] = int(eligible)
+    frame.gap[c] = gap
     flip = int(ka > kb)
     if flip != 0:
         t = a
@@ -180,7 +247,7 @@ def _prepare(
         sa = sb
         sb = t
         n = -n
-    frame.keys[c] = (wp.int64(ka) << wp.int64(32)) | wp.int64(kb)
+    frame.keys[c] = (wp.int64(ka) << wp.int64(key_shift)) | wp.int64(kb)
     frame.body_a[c] = a
     frame.body_b[c] = b
     frame.shape_a[c] = sa
@@ -196,6 +263,9 @@ def _prepare(
         mu_a = shape_mu[sa]
     if sb >= 0:
         mu_b = shape_mu[sb]
+    if contact_friction_mode(shape_material_friction_mode, sa, sb) == int(ShapeFrictionMode.NONE):
+        mu_a = 0.0
+        mu_b = 0.0
     frame.mu[c] = wp.vec2(mu_a, mu_b)
     # One patch carries one set of angular rows, so its free-rigid contacts must share the angular coefficients.
     # Contacts that cannot take the free-rigid route keep a zero key and group as without angular rows.
@@ -206,14 +276,10 @@ def _prepare(
     if free_rigid_route and b >= 0:
         free_rigid_route = free_rigid_route_body[b] != 0
     if free_rigid_route:
-        for s in range(2):
-            shape = sa
-            if s == 1:
-                shape = sb
-            if shape >= 0:
-                angular = wp.vec2(
-                    wp.max(angular[0], shape_mu_torsional[shape]), wp.max(angular[1], shape_mu_rolling[shape])
-                )
+        torsional, rolling = free_rigid_angular_friction_coefficients(
+            sa, sb, angular_friction_mode, shape_mu_torsional, shape_mu_rolling
+        )
+        angular = wp.vec2(torsional, rolling)
     frame.angular[c] = angular
     r = float(1.0e10)
     if a >= 0:
@@ -221,6 +287,11 @@ def _prepare(
     if b >= 0:
         r = wp.min(r, body_radius[b])
     frame.radius[c] = wp.max(r, 1.0e-4)
+
+
+@wp.kernel
+def _mark_clean_from(count: wp.array[int], clean_from: wp.array[int]):
+    clean_from[0] = count[0]
 
 
 @wp.func
@@ -235,6 +306,14 @@ def _compatible(frame: _PatchFrame, seed: int, c: int):
         and frame.angular[seed][1] == frame.angular[c][1]
         and wp.abs(wp.dot(d, frame.normal[seed])) <= 0.02 * r
         and wp.length_sq(d) <= 4.0 * r * r
+    )
+
+
+@wp.func
+def _precedes(position: wp.vec3, other: wp.vec3):
+    """Lexicographic order of contact centers, which picks a region's first friction location."""
+    return position[0] < other[0] or (
+        position[0] == other[0] and (position[1] < other[1] or (position[1] == other[1] and position[2] < other[2]))
     )
 
 
@@ -269,7 +348,14 @@ def _pose_motion(q: wp.array[wp.transform], previous_q: wp.array[wp.transform], 
         previous = previous_q[body]
         x0 = wp.transform_get_translation(previous)
         x1 = wp.transform_get_translation(current)
-        rotation = wp.transform_get_rotation(current) * wp.quat_inverse(wp.transform_get_rotation(previous))
+        r0 = wp.transform_get_rotation(previous)
+        r1 = wp.transform_get_rotation(current)
+        # An unchanged pose has no motion. The quaternion product below is not exactly the
+        # identity in float32 (fused multiply-adds), and its residual times the lever arm
+        # would accumulate into the anchor displacement of a resting body every step.
+        if x0 == x1 and r0[0] == r1[0] and r0[1] == r1[1] and r0[2] == r1[2] and r0[3] == r1[3]:
+            return motion
+        rotation = r1 * wp.quat_inverse(r0)
         if rotation[3] < 0.0:
             rotation = -rotation
         vector = wp.vec3(rotation[0], rotation[1], rotation[2])
@@ -309,6 +395,26 @@ def _carried_displacement(q: wp.array[wp.transform], prev: _PatchFrame, p: int, 
 _FLOOD_CUDA = """
 #if defined(__CUDA_ARCH__)
     const int lane = threadIdx.x & 31;
+    const unsigned full = 0xffffffffu;
+    // Raise separation to the warp's largest distance if it is larger; the earliest lane wins ties.
+    const auto farthest = [&](float distance, int c, float& separation, int& second) {
+        float best = distance;
+        int best_lane = lane;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other = __shfl_down_sync(full, best, offset);
+            const int other_lane = __shfl_down_sync(full, best_lane, offset);
+            if (other > best || (other == best && other_lane < best_lane)) {
+                best = other;
+                best_lane = other_lane;
+            }
+        }
+        best = __shfl_sync(full, best, 0);
+        const int winner = __shfl_sync(full, c, __shfl_sync(full, best_lane, 0));
+        if (best > separation) {
+            separation = best;
+            second = winner;
+        }
+    };
     int end = count.data[0];
     if (end > capacity) end = capacity;
     const int n_pairs = min(pair_count.data[0], pair_list.shape[0]);
@@ -328,7 +434,9 @@ _FLOOD_CUDA = """
         remaining -= 1;
         int tail = seed;
         int first = (eligible.data[seed] != 0) ? seed : -1;
+        float nearest = (first >= 0) ? gap.data[seed] : 1.0e30f;
         const wp::vec3 seed_center = center.data[seed];
+        wp::vec3 first_center = seed_center;
         const wp::vec3 seed_normal = normal.data[seed];
         const wp::vec2 seed_mu = mu.data[seed];
         const wp::vec2 seed_angular = angular.data[seed];
@@ -346,10 +454,14 @@ _FLOOD_CUDA = """
                     const int j = base + lane;
                     int c = -1;
                     bool accept = false;
+                    int usable = 0;
+                    float candidate_gap = 0.0f;
+                    wp::vec3 position(0.0f);
                     if (j < stop) {
                         c = indices.data[j];
                         if (owner.data[c] < 0) {
-                            const wp::vec3 d = wp::sub(center.data[c], seed_center);
+                            position = center.data[c];
+                            const wp::vec3 d = wp::sub(position, seed_center);
                             const wp::vec2 cmu = mu.data[c];
                             const wp::vec2 cangular = angular.data[c];
                             const bool compatible = wp::dot(seed_normal, normal.data[c]) >= 0.995f
@@ -357,31 +469,33 @@ _FLOOD_CUDA = """
                                 && seed_angular[0] == cangular[0] && seed_angular[1] == cangular[1]
                                 && wp::abs(wp::dot(d, seed_normal)) <= 0.02f * r
                                 && wp::length_sq(d) <= 4.0f * r * r;
-                            if (compatible && shapes_adjacent(sa, shape_a.data[c]) && shapes_adjacent(sb, shape_b.data[c]))
+                            if (compatible && shapes_adjacent(sa, shape_a.data[c]) && shapes_adjacent(sb, shape_b.data[c])) {
                                 accept = true;
+                                usable = eligible.data[c];
+                                candidate_gap = gap.data[c];
+                            }
                         }
                     }
-                    unsigned ballot = __ballot_sync(0xffffffffu, accept);
+                    // Each lane loaded its own candidate; the loop below only shuffles registers.
+                    unsigned ballot = __ballot_sync(full, accept);
                     while (ballot) {
                         const int l = __ffs(ballot) - 1;
                         ballot &= ballot - 1u;
-                        const int cc = __shfl_sync(0xffffffffu, c, l);
+                        const int cc = __shfl_sync(full, c, l);
                         if (lane == 0) {
                             owner.data[cc] = seed;
                             next_contact.data[tail] = cc;
                         }
                         tail = cc;
                         remaining -= 1;
-                        if (eligible.data[cc] != 0) {
-                            if (first < 0) {
+                        const wp::vec3 p(__shfl_sync(full, position[0], l), __shfl_sync(full, position[1], l),
+                                         __shfl_sync(full, position[2], l));
+                        const float g = __shfl_sync(full, candidate_gap, l);
+                        if (__shfl_sync(full, usable, l) != 0) {
+                            nearest = fminf(nearest, g);
+                            if (first < 0 || precedes(p, first_center)) {
                                 first = cc;
-                            } else {
-                                const wp::vec3 position = center.data[cc];
-                                const wp::vec3 p0 = center.data[first];
-                                if (position[0] < p0[0]
-                                    || (position[0] == p0[0]
-                                        && (position[1] < p0[1] || (position[1] == p0[1] && position[2] < p0[2]))))
-                                    first = cc;
+                                first_center = p;
                             }
                         }
                     }
@@ -394,29 +508,68 @@ _FLOOD_CUDA = """
         }
         // Members in sorted order with the member farthest from the first location,
         // as _build collects them: the same independent test, applied in lane order.
+        // Members separated beyond the touching gate lose eligibility, as in _build.
         __syncwarp();
         const bool carry_only = first < 0;
-        const int anchor = carry_only ? seed : first;
-        const wp::vec3 anchor_center = center.data[anchor];
-        int second = anchor;
+        const float gate = fmaxf(nearest, 0.0f) + touch_tolerance * r;
+        const bool relocate = !carry_only && gap.data[first] > gate;
+        if (relocate) first = -1;
+        const int member_start = member_stop;
+        const wp::vec3 anchor_center = carry_only ? seed_center : first_center;
+        int second = carry_only ? seed : first;
         float separation = 0.0f;
         for (int base = index; base < stop; base += 32) {
             const int j = base + lane;
             const int c = (j < stop) ? indices.data[j] : -1;
-            unsigned ballot = __ballot_sync(0xffffffffu, c >= 0 && owner.data[c] == seed);
-            while (ballot) {
-                const int l = __ffs(ballot) - 1;
-                ballot &= ballot - 1u;
-                const int cc = __shfl_sync(0xffffffffu, c, l);
-                if (lane == 0) members.data[member_stop] = cc;
-                member_stop += 1;
-                if (carry_only || eligible.data[cc] != 0) {
-                    const float distance = wp::length_sq(wp::sub(center.data[cc], anchor_center));
-                    if (distance > separation) {
-                        separation = distance;
-                        second = cc;
+            const bool member = c >= 0 && owner.data[c] == seed;
+            const unsigned ballot = __ballot_sync(full, member);
+            bool usable = false;
+            float distance = -1.0f;
+            wp::vec3 position(0.0f);
+            if (member) {
+                members.data[member_stop + __popc(ballot & ((1u << lane) - 1u))] = c;
+                usable = eligible.data[c] != 0;
+                if (usable && !carry_only && gap.data[c] > gate) {
+                    usable = false;
+                    eligible.data[c] = 0;
+                }
+                position = center.data[c];
+                if (!relocate && (carry_only || usable)) {
+                    const float d = wp::length_sq(wp::sub(position, anchor_center));
+                    if (d >= 0.0f) distance = d;
+                }
+            }
+            member_stop += __popc(ballot);
+            if (relocate) {
+                unsigned candidates = __ballot_sync(full, usable);
+                while (candidates) {
+                    const int l = __ffs(candidates) - 1;
+                    candidates &= candidates - 1u;
+                    const wp::vec3 p(__shfl_sync(full, position[0], l), __shfl_sync(full, position[1], l),
+                                     __shfl_sync(full, position[2], l));
+                    const int cc = __shfl_sync(full, c, l);
+                    if (first < 0 || precedes(p, first_center)) {
+                        first = cc;
+                        first_center = p;
                     }
                 }
+            } else {
+                farthest(distance, c, separation, second);
+            }
+        }
+        if (relocate) {
+            // The lowest member lay beyond the gate: measure from the new first location.
+            __syncwarp();
+            second = first;
+            for (int base = member_start; base < member_stop; base += 32) {
+                const int k = base + lane;
+                const int c = (k < member_stop) ? members.data[k] : -1;
+                float distance = -1.0f;
+                if (c >= 0 && eligible.data[c] != 0) {
+                    const float d = wp::length_sq(wp::sub(center.data[c], first_center));
+                    if (d >= 0.0f) distance = d;
+                }
+                farthest(distance, c, separation, second);
             }
         }
         if (lane == 0) {
@@ -440,6 +593,9 @@ _FLOOD_CUDA = _FLOOD_CUDA.replace(
         const wp::vec3 delta = wp::sub(
             wp::transform_get_translation(shape_transform.data[a]), wp::transform_get_translation(shape_transform.data[b]));
         return wp::length_sq(delta) <= (1.0f + 1.0e-5f) * rad * rad;
+    };
+    const auto precedes = [](const wp::vec3& p, const wp::vec3& p0) {
+        return p[0] < p0[0] || (p[0] == p0[0] && (p[1] < p0[1] || (p[1] == p0[1] && p[2] < p0[2])));
     };""",
     1,
 )
@@ -457,6 +613,8 @@ def _flood_native(
     indices: wp.array[int],
     owner: wp.array[int],
     eligible: wp.array[int],
+    gap: wp.array[float],
+    touch_tolerance: float,
     center: wp.array[wp.vec3],
     normal: wp.array[wp.vec3],
     mu: wp.array[wp.vec2],
@@ -477,6 +635,9 @@ def _flood_native(
 
 _FLOOD_MIN_CONTACTS = 32
 """Body pairs with more contacts than this grow their regions on a warp; smaller pairs in ``_build``."""
+
+_TOUCH_TOLERANCE = wp.constant(0.01)
+"""Fraction of the smaller body's radius by which a contact may be separated and still count as touching."""
 
 _SUPPORT_EDGE_FRACTION = wp.constant(0.05)
 """Fraction of a footprint's principal extent that groups members into each end's support edge.
@@ -506,8 +667,8 @@ def _list_flood_pairs(
         return
     if start + min_contacts >= end or keys[start + min_contacts] != key:
         return
-    # Frozen pairs carry their history in ``_build`` and flood there only if the carry fails.
-    if _pair_frozen(frozen_bodies, frame, start):
+    # Frozen pairs carry their history in :func:`_carry_frozen_pairs` and flood only if the carry fails.
+    if _pair_frozen(frozen_bodies, frame, start) and frame.carry_failed[start] == 0:
         return
     index = wp.atomic_add(pair_count, 0, 1)
     if index < pair_list.shape[0]:
@@ -550,6 +711,8 @@ def _flood_regions(
         frame.indices,
         frame.owner,
         frame.eligible,
+        frame.gap,
+        _TOUCH_TOLERANCE,
         frame.center,
         frame.normal,
         frame.mu,
@@ -570,14 +733,8 @@ def _flood_regions(
 
 # Capped at the register count of the single-path kernel: the device-flood branch
 # otherwise raises it from 96 to 120, and the lost occupancy costs more than the
-# branch saves when a batch of small worlds floods every pair here. The cap needs
-# Warp's cuda_max_registers (1.17); older Warp builds the uncapped kernel.
-_BUILD_KERNEL_OPTIONS = (
-    {"cuda_max_registers": 96} if "cuda_max_registers" in inspect.signature(wp.kernel).parameters else {}
-)
-
-
-@wp.kernel(enable_backward=False, **_BUILD_KERNEL_OPTIONS)
+# branch saves when a batch of small worlds floods every pair here.
+@wp.kernel(enable_backward=False, cuda_max_registers=96)
 def _build(
     count: wp.array[int],
     q: wp.array[wp.transform],
@@ -589,11 +746,15 @@ def _build(
     prev: _PatchFrame,
     patches: FrictionPatches,
     flooded: int,
+    contact_surface_velocity: wp.array[wp.vec3],
+    dt: float,
 ):
     """One thread per sorted body pair; writes disjoint current/previous records.
 
-    With ``flooded``, pairs with more than ``_FLOOD_MIN_CONTACTS`` contacts were grown by
-    :func:`_flood_regions`; their seeds own themselves and each region's first location,
+    Frozen pairs carried by :func:`_carry_frozen_pairs` are skipped.
+
+    With ``flooded``, pairs with more than ``_FLOOD_MIN_CONTACTS`` contacts, including frozen pairs whose carry
+    failed, were grown by :func:`_flood_regions`; their seeds own themselves and each region's first location,
     member range and farthest member are stored. Other pairs flood here.
     """
     start = wp.tid()
@@ -603,13 +764,15 @@ def _build(
     key = frame.keys[start]
     if key == wp.int64(0x7FFFFFFFFFFFFFFF):
         return
+    if _pair_frozen(frozen_bodies, frame, start) and frame.carry_failed[start] == 0:
+        return
     stop = start + 1
     while stop < end and frame.keys[stop] == key:
         stop += 1
 
     # Binary search the previous pair, avoiding a scan over other worlds/pairs.
     lo = int(0)
-    hi = prev.center.shape[0]
+    hi = prev.valid.shape[0]
     while lo < hi:
         mid = (lo + hi) // 2
         if prev.keys[mid] < key:
@@ -621,21 +784,18 @@ def _build(
     # Index valid history once per pair rather than rescanning all old contacts
     # for every new friction location. Keep sorted order for matching ties.
     prev_anchor_stop = prev_start
-    while prev_stop < prev.center.shape[0] and prev.keys[prev_stop] == key:
+    while prev_stop < prev.valid.shape[0] and prev.keys[prev_stop] == key:
         p = prev.indices[prev_stop]
         prev.used[p] = 0
         if prev.valid[p] != 0:
             prev.members[prev_anchor_stop] = p
             prev_anchor_stop += 1
         prev_stop += 1
-    if _carry_frozen_pair(q, frozen_bodies, frame, prev, start, stop, prev_start, prev_stop):
-        return
 
     member_stop = start
     remaining = stop - start
-    # Pairs with more than _FLOOD_MIN_CONTACTS contacts were grown by _flood_regions.
     pair_flooded = int(0)
-    if flooded != 0 and remaining > _FLOOD_MIN_CONTACTS and not _pair_frozen(frozen_bodies, frame, start):
+    if flooded != 0 and remaining > _FLOOD_MIN_CONTACTS:
         pair_flooded = 1
     for index in range(start, stop):
         seed = frame.indices[index]
@@ -674,14 +834,8 @@ def _build(
                                 if frame.eligible[c] != 0:
                                     if first < 0:
                                         first = c
-                                    else:
-                                        position = frame.center[c]
-                                        p0 = frame.center[first]
-                                        if position[0] < p0[0] or (
-                                            position[0] == p0[0]
-                                            and (position[1] < p0[1] or (position[1] == p0[1] and position[2] < p0[2]))
-                                        ):
-                                            first = c
+                                    elif _precedes(frame.center[c], frame.center[first]):
+                                        first = c
                     expanded_a = sa
                     expanded_b = sb
                 cursor = patches.next_contact[cursor]
@@ -701,6 +855,8 @@ def _build(
             second = frame.second[seed]
             separation = frame.separation[seed]
         else:
+            nearest = float(1.0e30)
+            farthest = float(-1.0e30)
             # Preserve sorted contact order for footprint sums and tie breaking.
             # The collision list follows flood order and must remain unchanged.
             for j in range(index, stop):
@@ -710,10 +866,40 @@ def _build(
                 frame.members[member_stop] = c
                 member_stop += 1
                 if carry_only != 0 or frame.eligible[c] != 0:
+                    if carry_only == 0:
+                        gap = frame.gap[c]
+                        nearest = wp.min(nearest, gap)
+                        farthest = wp.max(farthest, gap)
                     distance = wp.length_sq(frame.center[c] - frame.center[first])
                     if distance > separation:
                         separation = distance
                         second = c
+            # Members separated beyond the touching gate are no friction locations: they would
+            # place the region's pooled load where nothing touches.
+            gate = wp.max(nearest, 0.0) + _TOUCH_TOLERANCE * frame.radius[seed]
+            if farthest > gate:
+                relocate = frame.gap[first] > gate
+                if relocate:
+                    first = -1
+                for j in range(member_start, member_stop):
+                    c = frame.members[j]
+                    if frame.eligible[c] != 0:
+                        if frame.gap[c] > gate:
+                            frame.eligible[c] = 0
+                        elif relocate:
+                            if first < 0:
+                                first = c
+                            elif _precedes(frame.center[c], frame.center[first]):
+                                first = c
+                second = first
+                separation = float(0.0)
+                for j in range(member_start, member_stop):
+                    c = frame.members[j]
+                    if frame.eligible[c] != 0:
+                        distance = wp.length_sq(frame.center[c] - frame.center[first])
+                        if distance > separation:
+                            separation = distance
+                            second = c
         anchors = int(1)
         if separation > 1.0e-8 * frame.radius[seed] * frame.radius[seed]:
             anchors = 2
@@ -869,6 +1055,10 @@ def _build(
                 support_gap = wp.dot(_world_point(q, a, prev.surface_a[p]) - _world_point(q, b, prev.surface_b[p]), n)
                 if not (support_gap <= wp.max(current_gap, frame.support_gap_limit[c]) + 1.0e-5 * r):
                     continue
+                # A separated contact keeps only its own history: witnesses nearer than its gap by
+                # more than the touching tolerance belong to a nearer contact, which carries them on.
+                if current_gap > _TOUCH_TOLERANCE * r and support_gap < current_gap - _TOUCH_TOLERANCE * r:
+                    continue
                 error = _carried_displacement(q, prev, p, n)
                 error += motion
                 tangent_delta = error - n * wp.dot(error, n)
@@ -926,6 +1116,7 @@ def _build(
                         if (
                             wp.dot(other_normal, n) < 0.995
                             or other_gap > wp.max(current_gap, frame.support_gap_limit[c]) + 1.0e-5 * r
+                            or (current_gap > _TOUCH_TOLERANCE * r and other_gap < current_gap - _TOUCH_TOLERANCE * r)
                         ):
                             break
                         other_center = 0.5 * (
@@ -945,8 +1136,15 @@ def _build(
                 error -= n * wp.dot(error, n)
                 carried_impulse = prev.tangent_impulse[chosen]
             stored_error = error
+            if contact_surface_velocity:
+                # The rows drive the surface's tangential motion over the coming step, which the next build
+                # pairs with that step's pose motion. The velocity is shape 1's relative to shape 0.
+                surface_motion = contact_surface_velocity[c] * dt
+                if frame.flipped[c] == 0:
+                    surface_motion = -surface_motion
+                stored_error += surface_motion - n * wp.dot(surface_motion, n)
             if a >= 0:
-                stored_error = wp.transform_vector(wp.transform_inverse(q[a]), error)
+                stored_error = wp.transform_vector(wp.transform_inverse(q[a]), stored_error)
             frame.displacement[c] = stored_error
             frame.source[c] = chosen
             if carry_only != 0 and chosen < 0:
@@ -978,71 +1176,136 @@ def _build(
 
 
 @wp.func
-def _pair_frozen(frozen_bodies: wp.array[int], frame: _PatchFrame, start: int):
-    """Whether either body of the sorted pair starting at ``start`` is frozen."""
+def _pair_frozen(frozen_bodies: wp.array[int], frame: _PatchFrame, index: int):
+    """Whether either body of the pair of sorted contact ``index`` is frozen; a pair's contacts share their bodies."""
     if frozen_bodies.shape[0] == 0:
         return False
-    a = frame.body_a[frame.indices[start]]
-    b = frame.body_b[frame.indices[start]]
+    a = frame.body_a[frame.indices[index]]
+    b = frame.body_b[frame.indices[index]]
     return (a >= 0 and frozen_bodies[a] != 0) or (b >= 0 and frozen_bodies[b] != 0)
 
 
 @wp.func
-def _carry_frozen_pair(
+def _sorted_range(keys: wp.array[wp.int64], n: int, key: wp.int64):
+    """Binary search the range of ``key`` in the first ``n`` sorted ``keys``."""
+    lo = int(0)
+    hi = n
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if keys[mid] < key:
+            lo = mid + 1
+        else:
+            hi = mid
+    start = lo
+    hi = n
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if keys[mid] <= key:
+            lo = mid + 1
+        else:
+            hi = mid
+    return start, lo
+
+
+@wp.kernel(enable_backward=False)
+def _check_frozen_carry(count: wp.array[int], frozen_bodies: wp.array[int], frame: _PatchFrame, prev: _PatchFrame):
+    """Flag frozen pairs whose contacts differ from the previous frame's, one thread per sorted contact.
+
+    A frozen pair carries only if its contacts repeat shape for shape in sorted order. Each previous contact's
+    sorted position goes to ``prev.used``, so :func:`_carry_frozen_pairs` maps regions across frames directly.
+    """
+    i = wp.tid()
+    n = frame.center.shape[0]
+    end = wp.min(count[0], n)
+    if i >= end:
+        return
+    key = frame.keys[i]
+    if key == wp.int64(0x7FFFFFFFFFFFFFFF):
+        return
+    if not _pair_frozen(frozen_bodies, frame, i):
+        return
+    start, stop = _sorted_range(frame.keys, end, key)
+    prev_start, prev_stop = _sorted_range(prev.keys, n, key)
+    if prev_stop - prev_start != stop - start:
+        frame.carry_failed[start] = 1
+        return
+    k = i - start
+    c = frame.indices[i]
+    p = prev.indices[prev_start + k]
+    prev.used[p] = k
+    if frame.shape_a[c] != prev.shape_a[p] or frame.shape_b[c] != prev.shape_b[p]:
+        frame.carry_failed[start] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _carry_frozen_pairs(
+    count: wp.array[int],
     q: wp.array[wp.transform],
     frozen_bodies: wp.array[int],
     frame: _PatchFrame,
     prev: _PatchFrame,
-    start: int,
-    stop: int,
-    prev_start: int,
-    prev_stop: int,
 ):
-    """Carry a frozen pair's history unchanged; its poses and contacts repeat and it has no rows."""
-    if prev_stop - prev_start != stop - start or not _pair_frozen(frozen_bodies, frame, start):
-        return False
-    a = frame.body_a[frame.indices[start]]
-    for k in range(stop - start):
-        c = frame.indices[start + k]
-        p = prev.indices[prev_start + k]
-        if frame.shape_a[c] != prev.shape_a[p] or frame.shape_b[c] != prev.shape_b[p]:
-            return False
-    for k in range(stop - start):
-        c = frame.indices[start + k]
-        p = prev.indices[prev_start + k]
-        frame.source[c] = p
-        frame.valid[c] = prev.valid[p]
-        frame.displacement[c] = prev.displacement[p]
-        frame.tangent_impulse[c] = prev.tangent_impulse[p]
-        frame.anchor_a[c] = prev.anchor_a[p]
-        frame.anchor_b[c] = prev.anchor_b[p]
-        if prev.valid[p] != 0:
-            frame.surface_a[c] = prev.surface_a[p]
-            frame.surface_b[c] = prev.surface_b[p]
-            normal = prev.normal[p]
-            if a >= 0:
-                normal = wp.transform_vector(q[a], normal)
-            frame.normal[c] = normal
-        for j in range(stop - start):
-            if prev.indices[prev_start + j] == prev.owner[p]:
-                frame.owner[c] = frame.indices[start + j]
-    return True
+    """Carry a frozen pair's history unchanged, one thread per sorted contact; its poses repeat and it has no rows."""
+    i = wp.tid()
+    n = frame.center.shape[0]
+    end = wp.min(count[0], n)
+    if i >= end:
+        return
+    key = frame.keys[i]
+    if key == wp.int64(0x7FFFFFFFFFFFFFFF):
+        return
+    if not _pair_frozen(frozen_bodies, frame, i):
+        return
+    start, stop = _sorted_range(frame.keys, end, key)
+    if frame.carry_failed[start] != 0:
+        return
+    prev_start, _prev_stop = _sorted_range(prev.keys, n, key)
+    c = frame.indices[i]
+    p = prev.indices[prev_start + i - start]
+    frame.source[c] = p
+    frame.valid[c] = prev.valid[p]
+    frame.displacement[c] = prev.displacement[p]
+    frame.tangent_impulse[c] = prev.tangent_impulse[p]
+    frame.anchor_a[c] = prev.anchor_a[p]
+    frame.anchor_b[c] = prev.anchor_b[p]
+    if prev.valid[p] != 0:
+        frame.surface_a[c] = prev.surface_a[p]
+        frame.surface_b[c] = prev.surface_b[p]
+        normal = prev.normal[p]
+        a = frame.body_a[frame.indices[start]]
+        if a >= 0:
+            normal = wp.transform_vector(q[a], normal)
+        frame.normal[c] = normal
+    owner = prev.owner[p]
+    if owner >= 0 and owner < prev.used.shape[0]:
+        j = prev.used[owner]
+        if j >= 0 and j < stop - start and prev.indices[prev_start + j] == owner:
+            frame.owner[c] = frame.indices[start + j]
 
 
 @wp.kernel(enable_backward=False)
 def _store_history(
     q: wp.array[wp.transform],
-    body_world: wp.array[int],
     frame: _PatchFrame,
     prev: _PatchFrame,
-    previous_world: wp.array[int],
     previous_q: wp.array[wp.transform],
+    count: wp.array[wp.int32],
 ):
-    """Carry contact history and input poses, independent of solver velocity passes."""
+    """Carry contact history and input poses, independent of solver velocity passes.
+
+    Rows past this step's contact count hold only the sorted sentinel key, and the next step reads the previous
+    frame through its sorted keys, so those rows copy nothing but the key (and drop a stale valid flag).
+    """
     c = wp.tid()
     if c < previous_q.shape[0]:
         previous_q[c] = q[c]
     if c >= frame.valid.shape[0]:
+        return
+    if c >= count[0]:
+        if prev.keys[c] != wp.int64(0x7FFFFFFFFFFFFFFF):
+            prev.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
+        if prev.valid[c] != 0:
+            prev.valid[c] = 0
         return
     normal = frame.normal[c]
     if frame.valid[c] != 0 and frame.body_a[c] >= 0:
@@ -1063,15 +1326,29 @@ def _store_history(
     prev.surface_b[c] = frame.surface_b[c]
     prev.valid[c] = frame.valid[c]
     prev.tangent_impulse[c] = frame.tangent_impulse[c]
-    world = int(-1)
-    if frame.valid[c] != 0:
-        if frame.body_a[c] >= 0:
-            world = body_world[frame.body_a[c]]
-        if world < 0 and frame.body_b[c] >= 0:
-            world = body_world[frame.body_b[c]]
-        # The solver maps the default, unpartitioned world (-1) to world zero.
-        world = wp.max(world, 0)
-    previous_world[c] = world
+
+
+@wp.kernel(enable_backward=False)
+def _reset_history(world_mask: wp.array[wp.bool], world_count: int, body_world: wp.array[int], prev: _PatchFrame):
+    """Discard the carried anchors of the selected worlds, or of every world without a mask.
+
+    The mask has the ``(world_count + 1,)`` reset layout; an anchor is discarded when either
+    of its bodies belongs to a selected world (the final entry selects global bodies).
+    """
+    c = wp.tid()
+    if prev.valid[c] == 0:
+        return
+    if world_mask:
+        selected = False
+        a = prev.body_a[c]
+        b = prev.body_b[c]
+        if a >= 0 and reset_world_selected(body_world[a], world_mask, world_count):
+            selected = True
+        if b >= 0 and reset_world_selected(body_world[b], world_mask, world_count):
+            selected = True
+        if not selected:
+            return
+    prev.valid[c] = 0
 
 
 @wp.kernel(enable_backward=False)
@@ -1114,14 +1391,14 @@ def _mark_changed_geometry(
     shape_transform: wp.array[wp.transform],
     shape_scale: wp.array[wp.vec3],
     shape_type: wp.array[int],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_margin: wp.array[float],
     shape_is_solid: wp.array[wp.bool],
     seen_body: wp.array[int],
     seen_transform: wp.array[wp.transform],
     seen_scale: wp.array[wp.vec3],
     seen_type: wp.array[int],
-    seen_source_ptr: wp.array[wp.uint64],
+    seen_source_ptr: wp.array[wp.handle],
     seen_margin: wp.array[float],
     seen_is_solid: wp.array[wp.bool],
     changed_shapes: wp.array[int],
@@ -1162,6 +1439,18 @@ def _mark_changed_geometry(
     seen_is_solid[s] = shape_is_solid[s]
 
 
+# Shape fields whose change retires friction-anchor history, in _mark_changed_geometry order.
+_GEOMETRY_FIELDS = (
+    "shape_body",
+    "shape_transform",
+    "shape_scale",
+    "shape_type",
+    "shape_source_ptr",
+    "shape_margin",
+    "shape_is_solid",
+)
+
+
 # Fields of the previous frame that _store_history writes and later steps read.
 _CARRIED_HISTORY_FIELDS = frozenset(
     (
@@ -1185,20 +1474,22 @@ _CARRIED_HISTORY_FIELDS = frozenset(
 )
 
 
+# Fields of the previous frame that _build and _check_frozen_carry write as scratch.
+_PREVIOUS_SCRATCH_FIELDS = frozenset(("used", "members"))
+
+
 @wp.kernel(enable_backward=False)
 def _copy_carried_history(
     src: _PatchFrame,
-    src_world: wp.array[int],
     src_q: wp.array[wp.transform],
     dst: _PatchFrame,
-    dst_world: wp.array[int],
     dst_q: wp.array[wp.transform],
 ):
     """Copy the carried patch history written by _store_history."""
     c = wp.tid()
     if c < src_q.shape[0]:
         dst_q[c] = src_q[c]
-    if c >= src_world.shape[0]:
+    if c >= src.valid.shape[0]:
         return
     dst.keys[c] = src.keys[c]
     dst.indices[c] = src.indices[c]
@@ -1216,19 +1507,6 @@ def _copy_carried_history(
     dst.surface_b[c] = src.surface_b[c]
     dst.valid[c] = src.valid[c]
     dst.tangent_impulse[c] = src.tangent_impulse[c]
-    dst_world[c] = src_world[c]
-
-
-# Shape fields whose change retires friction-anchor history, in _mark_changed_geometry order.
-_GEOMETRY_FIELDS = (
-    "shape_body",
-    "shape_transform",
-    "shape_scale",
-    "shape_type",
-    "shape_source_ptr",
-    "shape_margin",
-    "shape_is_solid",
-)
 
 
 class _FrictionPatchState:
@@ -1255,8 +1533,9 @@ class _FrictionPatchState:
         self._changed_shapes = wp.zeros(model.shape_body.shape[0], dtype=int, device=device)
         self._changed_bodies = wp.zeros(model.body_count, dtype=int, device=device)
         self.current = self._frame(capacity, device)
-        self.previous = self._frame(capacity, device)
-        self.previous_world = wp.full(capacity, -1, dtype=int, device=device)
+        # The previous frame holds the carried history and the two fields _build and _check_frozen_carry use as
+        # scratch on it; the rest only the current frame builds and reads.
+        self.previous = self._frame(capacity, device, _CARRIED_HISTORY_FIELDS | _PREVIOUS_SCRATCH_FIELDS)
         self.previous_q = wp.zeros(model.body_count, dtype=wp.transform, device=device)
         # Body pairs large enough for the warp flood: at most one per _FLOOD_MIN_CONTACTS + 1
         # contacts, grown by a fixed grid of warps so the launch does not scale with capacity.
@@ -1265,16 +1544,26 @@ class _FrictionPatchState:
         self._flood_pair_count = wp.zeros(1, dtype=int, device=device)
         self._flood_tiles = min(pair_capacity, 1024)
         self._no_frozen_bodies = wp.zeros(0, dtype=int, device=device)
+        self._no_route_bodies = wp.zeros(0, dtype=wp.int32, device=device)
+        # Every row is reset by the first build; later builds reset only rows a contact count reached.
+        self._clean_from = wp.full(1, capacity, dtype=int, device=device)
+        # Pair keys pack two body/shape ids of key_bits each, so the sort skips bits that are always zero.
+        # The sentinel's low 2 * key_bits bits are all ones, above every packed key.
+        ids = model.body_count + model.shape_body.shape[0] + 2
+        key_bits = max(int(ids).bit_length(), 1)
+        self._key_shift = key_bits if 2 * key_bits <= 62 else 32
+        self._sort_end_bit = 2 * key_bits if 2 * key_bits <= 62 else None
 
     def update_geometry(self, model):
         """Refresh body radii and retire history whose geometry changed, on the device."""
         self._refresh_body_radius(model)
-        if model.shape_body.shape[0] == 0:
+        shape_count = model.shape_body.shape[0]
+        if shape_count == 0:
             return
         self._changed_bodies.zero_()
         wp.launch(
             _mark_changed_geometry,
-            dim=model.shape_body.shape[0],
+            dim=shape_count,
             inputs=[*(getattr(model, name) for name in _GEOMETRY_FIELDS), *self._seen_geometry],
             outputs=[self._changed_shapes, self._changed_bodies],
             device=model.device,
@@ -1299,10 +1588,15 @@ class _FrictionPatchState:
             )
 
     @staticmethod
-    def _frame(n, device):
+    def _frame(n, device, fields=None):
+        """A patch frame of ``n`` slots; with ``fields``, every other field is empty."""
         frame = _PatchFrame()
-        frame.keys = wp.full(2 * n, 0x7FFFFFFFFFFFFFFF, dtype=wp.int64, device=device)
-        frame.indices = wp.zeros(2 * n, dtype=int, device=device)
+
+        def size(name, count):
+            return count if fields is None or name in fields else 0
+
+        frame.keys = wp.full(size("keys", 2 * n), 0x7FFFFFFFFFFFFFFF, dtype=wp.int64, device=device)
+        frame.indices = wp.zeros(size("indices", 2 * n), dtype=int, device=device)
         for field in (
             "center",
             "normal",
@@ -1313,12 +1607,13 @@ class _FrictionPatchState:
             "surface_b",
             "tangent_impulse",
         ):
-            setattr(frame, field, wp.zeros(n, dtype=wp.vec3, device=device))
-        frame.mu = wp.zeros(n, dtype=wp.vec2, device=device)
-        frame.angular = wp.zeros(n, dtype=wp.vec2, device=device)
-        frame.radius = wp.zeros(n, dtype=float, device=device)
-        frame.support_gap_limit = wp.zeros(n, dtype=float, device=device)
-        frame.separation = wp.zeros(n, dtype=float, device=device)
+            setattr(frame, field, wp.zeros(size(field, n), dtype=wp.vec3, device=device))
+        frame.mu = wp.zeros(size("mu", n), dtype=wp.vec2, device=device)
+        frame.angular = wp.zeros(size("angular", n), dtype=wp.vec2, device=device)
+        frame.radius = wp.zeros(size("radius", n), dtype=float, device=device)
+        frame.support_gap_limit = wp.zeros(size("support_gap_limit", n), dtype=float, device=device)
+        frame.gap = wp.zeros(size("gap", n), dtype=float, device=device)
+        frame.separation = wp.zeros(size("separation", n), dtype=float, device=device)
         for field in (
             "body_a",
             "body_b",
@@ -1334,8 +1629,9 @@ class _FrictionPatchState:
             "first",
             "region_stop",
             "second",
+            "carry_failed",
         ):
-            setattr(frame, field, wp.zeros(n, dtype=int, device=device))
+            setattr(frame, field, wp.zeros(size(field, n), dtype=int, device=device))
         return frame
 
     def build(
@@ -1344,17 +1640,20 @@ class _FrictionPatchState:
         state,
         contacts,
         *,
+        shape_material_mu,
         contact_gap_limit=float("inf"),
         friction_gap_limit=float("inf"),
         frozen_bodies=None,
-        shape_material_mu=None,
         angular_mu=None,
+        recovery_phi=None,
+        dt=0.0,
     ):
         """Build this step's friction patches.
 
-        ``angular_mu`` is (torsional, rolling, route) when free-rigid angular rows are enabled: the gated per-shape
-        coefficient arrays [m] and a per-body flag of the bodies whose contacts take the free-rigid route. Such
-        contacts then share a patch only if their pair coefficients match; other contacts group as before.
+        ``angular_mu`` is ``(torsional, rolling, route, modes)`` with free-rigid angular rows: the per-shape
+        coefficients [m], a per-body flag of the bodies whose contacts take the free-rigid route and the
+        per-shape friction modes that enable the rows. Such
+        contacts then share a patch only if their pair coefficients match.
         """
         wp.launch(
             _prepare,
@@ -1369,7 +1668,8 @@ class _FrictionPatchState:
                 contacts.rigid_contact_margin0,
                 contacts.rigid_contact_margin1,
                 model.shape_body,
-                model.shape_material_mu if shape_material_mu is None else shape_material_mu,
+                shape_material_mu,
+                model.shape_material_friction_mode,
                 model.shape_gap,
                 self.body_radius,
                 state.body_q,
@@ -1378,13 +1678,31 @@ class _FrictionPatchState:
                 int(angular_mu is not None),
                 angular_mu[0] if angular_mu is not None else model.shape_gap,
                 angular_mu[1] if angular_mu is not None else model.shape_gap,
-                angular_mu[2] if angular_mu is not None else self._no_frozen_bodies,
+                angular_mu[2] if angular_mu is not None else self._no_route_bodies,
+                angular_mu[3] if angular_mu is not None else model.shape_material_friction_mode,
+                recovery_phi,
+                self._key_shift,
+                self._clean_from,
                 self.current,
                 self.view,
             ],
             device=model.device,
         )
-        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, self.capacity)
+        wp.launch(_mark_clean_from, dim=1, inputs=[contacts.rigid_contact_count, self._clean_from], device=model.device)
+        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, self.capacity, 0, self._sort_end_bit)
+        if frozen_bodies is not None:
+            wp.launch(
+                _check_frozen_carry,
+                dim=self.capacity,
+                inputs=[contacts.rigid_contact_count, frozen_bodies, self.current, self.previous],
+                device=model.device,
+            )
+            wp.launch(
+                _carry_frozen_pairs,
+                dim=self.capacity,
+                inputs=[contacts.rigid_contact_count, state.body_q, frozen_bodies, self.current, self.previous],
+                device=model.device,
+            )
         # The warp-per-pair flood matches the serial one exactly; the switch exists so
         # tests can compare them.
         flooded = model.device.is_cuda and getattr(self, "device_flood", True)
@@ -1436,6 +1754,8 @@ class _FrictionPatchState:
                 self.previous,
                 self.view,
                 int(flooded),
+                contacts.rigid_contact_surface_velocity,
+                dt,
             ],
             device=model.device,
         )
@@ -1448,45 +1768,54 @@ class _FrictionPatchState:
             for name in _PatchFrame.vars:
                 count = self.capacity if name in _CARRIED_HISTORY_FIELDS else 0
                 setattr(frame, name, wp.empty(count, dtype=getattr(self.previous, name).dtype, device=device))
-            self._history_snapshot = (frame, wp.empty_like(self.previous_world), wp.empty_like(self.previous_q))
+            self._history_snapshot = (frame, wp.empty_like(self.previous_q))
 
     def snapshot_history(self):
         """Save the carried history so a repeated solve of the same step can restore it."""
         if not self.view.enabled:
             return
         self.reserve_history_snapshot()
-        frame, world, q = self._history_snapshot
-        self._copy_history(self.previous, self.previous_world, self.previous_q, frame, world, q)
+        frame, q = self._history_snapshot
+        self._copy_history(self.previous, self.previous_q, frame, q)
 
     def restore_history(self):
         """Restore the history saved by :meth:`snapshot_history`."""
         if not self.view.enabled or self._history_snapshot is None:
             return
-        frame, world, q = self._history_snapshot
-        self._copy_history(frame, world, q, self.previous, self.previous_world, self.previous_q)
+        frame, q = self._history_snapshot
+        self._copy_history(frame, q, self.previous, self.previous_q)
 
-    def _copy_history(self, src, src_world, src_q, dst, dst_world, dst_q):
+    def _copy_history(self, src, src_q, dst, dst_q):
         wp.launch(
             _copy_carried_history,
             dim=max(self.capacity, src_q.shape[0]),
-            inputs=[src, src_world, src_q],
-            outputs=[dst, dst_world, dst_q],
+            inputs=[src, src_q],
+            outputs=[dst, dst_q],
             device=src_q.device,
         )
 
-    def store(self, state):
+    def store(self, state, contacts=None):
+        """Carry this step's patch history; without ``contacts`` every capacity row is copied."""
+        if contacts is not None:
+            count = contacts.rigid_contact_count
+        else:
+            if getattr(self, "_full_count", None) is None:
+                self._full_count = wp.full(1, self.capacity, dtype=wp.int32, device=state.body_q.device)
+            count = self._full_count
         wp.launch(
             _store_history,
             dim=max(self.capacity, self.previous_q.shape[0]),
-            inputs=[
-                state.body_q,
-                self.body_world,
-                self.current,
-                self.previous,
-                self.previous_world,
-                self.previous_q,
-            ],
+            inputs=[state.body_q, self.current, self.previous, self.previous_q, count],
             device=state.body_q.device,
+        )
+
+    def reset(self, world_mask, world_count):
+        """Discard the carried anchors of the worlds selected by a ``(world_count + 1,)`` mask."""
+        wp.launch(
+            _reset_history,
+            dim=self.capacity,
+            inputs=[world_mask, world_count, self.body_world, self.previous],
+            device=self.body_world.device,
         )
 
 
@@ -1548,14 +1877,12 @@ def link_patch_rows(
 
 
 @wp.func
-def contact_tangent_basis(n: wp.vec3):
-    """Return the deterministic tangent pair every Steel friction row uses for ``n``."""
-    tangent0 = wp.cross(n, wp.vec3(1.0, 0.0, 0.0))
-    if wp.length_sq(tangent0) < 1.0e-12:
-        tangent0 = wp.cross(n, wp.vec3(0.0, 1.0, 0.0))
-    tangent0 = wp.normalize(tangent0)
-    tangent1 = wp.normalize(wp.cross(n, tangent0))
-    return tangent0, tangent1
+def warmstart_dt_scale(dt: float, history: wp.array[float]):
+    """Ratio of the step to the previous solver step stored in ``history[0]``; 1 without history."""
+    previous = history[0]
+    if previous > 0.0:
+        return dt / previous
+    return 1.0
 
 
 @wp.kernel(enable_backward=False)
@@ -1572,12 +1899,14 @@ def seed_patch_impulses(
     parents: wp.array2d[int],
     mu: wp.array2d[float],
     impulses: wp.array2d[float],
-    scale: float,
-    dt_scale: wp.array[float],
+    decay: float,
+    dt: float,
+    history: wp.array[float],
 ):
     """Transport cached patch impulses and project every anchor's seed onto its patch cone.
 
     Anchors without patch history keep the contact-matched warm start, bounded by the region's load.
+    Carried impulses are scaled by ``decay`` and by the step ratio :func:`warmstart_dt_scale`.
     """
     c = wp.tid()
     if c >= count[0] or path[c] != route or slot[c] < 0 or slots_needed[c] < 3:
@@ -1587,7 +1916,7 @@ def seed_patch_impulses(
     value = wp.vec2(impulses[w, s + 1], impulses[w, s + 2])
     source = frame.source[c]
     if source >= 0:
-        tangent = prev.tangent_impulse[source] * (scale * dt_scale[0])
+        tangent = prev.tangent_impulse[source] * (decay * warmstart_dt_scale(dt, history))
         if frame.body_a[c] >= 0:
             tangent = wp.transform_vector(q[frame.body_a[c]], tangent)
         n = frame.normal[c]
@@ -1606,12 +1935,26 @@ def seed_patch_impulses(
 
 @wp.func
 def _point_velocity(
-    q: wp.array[wp.transform], qd: wp.array[wp.spatial_vector], com: wp.array[wp.vec3], body: int, anchor: wp.vec3
+    q: wp.array[wp.transform],
+    qd: wp.array[wp.spatial_vector],
+    com: wp.array[wp.vec3],
+    body_to_articulation: wp.array[int],
+    body: int,
+    anchor: wp.vec3,
 ):
+    # Contact rows see a body outside every articulation at zero velocity, so its published velocity is ignored.
     velocity = wp.vec3(0.0)
-    if body >= 0:
+    if body >= 0 and body_to_articulation[body] >= 0:
         velocity = velocity_at_point(qd[body], wp.transform_vector(q[body], anchor - com[body]))
     return velocity
+
+
+_SLIP_SATURATION_TOLERANCE = wp.constant(0.05)
+"""Fraction of the Coulomb radius by which a slipping anchor's friction may fall short and still count as saturated.
+
+Gauss-Seidel clamps each anchor against the pooled normal load it sees mid-sweep. On a footprint with redundant
+contacts the later normal rows keep moving that load, so a sliding anchor can end a few percent inside the final cone.
+"""
 
 
 @wp.kernel(enable_backward=False)
@@ -1622,6 +1965,8 @@ def finish_patch_impulses(
     q_out: wp.array[wp.transform],
     qd_out: wp.array[wp.spatial_vector],
     com: wp.array[wp.vec3],
+    body_to_articulation: wp.array[int],
+    contact_surface_velocity: wp.array[wp.vec3],
     world: wp.array[int],
     slot: wp.array[int],
     path: wp.array[int],
@@ -1634,7 +1979,7 @@ def finish_patch_impulses(
 ):
     """Cache solved friction and release saturated anchors with tangential motion.
 
-    The tolerance is relative to geometry and timestep. Merely resting at the
+    The motion tolerance is relative to geometry and timestep. Merely resting at the
     Coulomb limit does not prove sliding, so it must not erase static history.
     """
     c = wp.tid()
@@ -1671,10 +2016,15 @@ def finish_patch_impulses(
         stored = wp.transform_vector(wp.transform_inverse(q[a]), tangent)
     frame.tangent_impulse[c] = stored
     radius = wp.max(mu[w, s + 1] * load, 0.0)
-    speed = _point_velocity(q_out, qd_out, com, a, frame.anchor_a[c]) - _point_velocity(
-        q_out, qd_out, com, b, frame.anchor_b[c]
+    speed = _point_velocity(q_out, qd_out, com, body_to_articulation, a, frame.anchor_a[c]) - _point_velocity(
+        q_out, qd_out, com, body_to_articulation, b, frame.anchor_b[c]
     )
+    if contact_surface_velocity:
+        if frame.flipped[c] == 0:
+            speed -= contact_surface_velocity[c]
+        else:
+            speed += contact_surface_velocity[c]
     # Check opposing tangential motion to distinguish slipping from impending slip.
-    if radius > 0.0 and wp.length(tangent) >= (1.0 - 1.0e-5) * radius:
+    if radius > 0.0 and wp.length(tangent) >= (1.0 - _SLIP_SATURATION_TOLERANCE) * radius:
         if wp.dot(speed, tangent) < -radius * (1.0e-5 * frame.radius[c] / dt):
             frame.valid[c] = 0

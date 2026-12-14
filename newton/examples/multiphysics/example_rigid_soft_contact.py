@@ -1,15 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Rigid Soft Contact
-#
-# Shows how to set up a rigid sphere colliding with a soft FEM beam.
-#
-# Command: uv run -m newton.examples rigid_soft_contact
-#          uv run -m newton.examples rigid_soft_contact --solver coupled --rigid-solver steel
-#
-###########################################################################
+"""Example Rigid Soft Contact
+
+Shows how to set up a rigid sphere colliding with a soft FEM beam.
+
+Success criteria:
+- An orange ball falls on a deformable cuboid
+- The deformable cuboid is vibrating/oscillating before the ball hits it.
+- The ball bounces off the cuboid and rolls off screen.
+- The cuboid approaches rest over time.
+
+Runs:
+- `python -m newton.examples rigid_soft_contact`
+- `python -m newton.examples rigid_soft_contact --solver coupled --rigid-solver steel`
+"""
 
 import numpy as np
 import warp as wp
@@ -53,13 +58,11 @@ def _register_rigid_solver_custom_attributes(builder: newton.ModelBuilder, rigid
 
 def _make_kamino_config() -> SolverKamino.Config:
     config = SolverKamino.Config()
-    config.use_collision_detector = False
     config.use_fk_solver = False
     config.dynamics.preconditioning = True
     config.padmm.max_iterations = 80
     config.padmm.primal_tolerance = 1.0e-5
     config.padmm.dual_tolerance = 1.0e-5
-    config.padmm.compl_tolerance = 1.0e-5
     config.padmm.rho_0 = 0.1
     config.padmm.use_acceleration = True
     config.padmm.warmstart_mode = "containers"
@@ -75,7 +78,7 @@ def _rigid_solver_entry_args(rigid_solver: str):
     if rigid_solver == "mjc":
         return "mjc", SolverMuJoCo, {"use_mujoco_contacts": False, "njmax": 64}
     if rigid_solver == "steel":
-        return "steel", SolverSteel, {"solve_mode": "matrix_free"}
+        return "steel", SolverSteel, {}
     raise ValueError(f"Unsupported rigid solver {rigid_solver!r}")
 
 

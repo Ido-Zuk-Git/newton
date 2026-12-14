@@ -10,12 +10,14 @@ from unittest.mock import Mock
 
 import newton
 from newton.solvers import SolverBase, SolverXPBD
+from newton.tests.unittest_utils import requires
 from newton.viewer import ViewerNull
 
 
 class TestSolverObservableConsumers(unittest.TestCase):
     """Check contact allocation boundaries without requiring a solver step."""
 
+    @requires("yaml")
     def test_robot_examples_export_only_on_final_substep(self):
         """Run real example loops with lightweight state and solver stand-ins."""
         for name in ("g1", "h1", "anymal_d", "policy"):
@@ -70,24 +72,8 @@ class TestSolverObservableConsumers(unittest.TestCase):
         viewer.show_contacts = True
         viewer.log_contacts(contacts, model.state(), observables=observables)
         self.assertIs(observables.contacts, contacts)
-        with self.assertRaisesRegex(ValueError, "Contacts instance"):
+        with self.assertRaisesRegex(ValueError, "different Contacts"):
             viewer.log_contacts(pipeline.contacts(), model.state(), observables=observables)
-
-    def test_kamino_does_not_require_export_capacity_without_request(self):
-        """Allow a native solver with a smaller unrelated pipeline until forces are requested."""
-        builder = newton.ModelBuilder()
-        builder.begin_world()
-        body = builder.add_body(mass=1.0)
-        builder.add_shape_sphere(body, radius=0.1)
-        builder.add_ground_plane()
-        builder.end_world()
-        model = builder.finalize(device="cpu")
-        contacts = newton.CollisionPipeline(model, rigid_contact_max=0, soft_contact_max=0).contacts()
-        config = newton.solvers.SolverKamino.Config(use_collision_detector=True)
-        solver = newton.solvers.SolverKamino(model, config=config)
-        solver.step(model.state(), model.state(), model.control(), None, 0.001)
-        with self.assertRaisesRegex(ValueError, "exceeds CollisionPipeline capacity"):
-            solver.observables(contacts=contacts, kinds={SolverBase.ObservableKind.CONTACT_F})
 
 
 if __name__ == "__main__":

@@ -1,48 +1,60 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Cable Bend/Twist Analytic Validation
-#
-# This is a visual and numerical comparison against two exact discrete
-# boundary-value solutions:
-#
-#   Bend rows:
-#       Root and tip are kinematic. The tip is placed on a constant-curvature
-#       discrete arc and rotated by the target bend angle. With identical bend
-#       springs and no external load, the analytic minimum-energy solution is
-#       uniform bend:
-#
-#           theta_i = i / (N - 1) * theta_tip
-#
-#       The numerical test compares against that analytic centerline. The
-#       viewer overlays simulated and analytic centerlines so bend agreement is
-#       visible without enabling joint-frame axes by default.
-#
-#   Twist rows:
-#       Root and tip are kinematic at their straight positions. The tip is
-#       twisted about the cable axis. With identical twist springs and no bend
-#       load, the analytic solution is uniform twist:
-#
-#           theta_i = i / (N - 1) * theta_tip
-#
-#       The numerical test compares against that analytic twist distribution.
-#       The viewer overlays simulated and analytic material-frame spokes so
-#       twist agreement is visible without enabling joint-frame axes by default.
-#
-# These rows are direct analytic checks for "bend does not create twist" and
-# "twist does not create bend" without relying on a continuum EI calibration.
-#
-# Run interactively:
-#   uv run --extra examples python -m newton.examples.vbd.example_cable_bend_twist_analytic
-#
-# Run as a test:
-#   uv run --extra examples python -m newton.examples.vbd.example_cable_bend_twist_analytic --test --viewer null
-#
-# Verification/report modes:
-#   --cable-analytic-mode {all,bend,twist,twist_max}   (default: all)
-#
-###########################################################################
+"""Cable Bend/Twist Analytic Validation
+
+This is a visual and numerical comparison against two exact discrete
+boundary-value solutions:
+
+  Bend rows:
+      Root and tip are kinematic. The tip is placed on a constant-curvature
+      discrete arc and rotated by the target bend angle. With identical bend
+      springs and no external load, the analytic minimum-energy solution is
+      uniform bend:
+
+          theta_i = i / (N - 1) * theta_tip
+
+      The numerical test compares against that analytic centerline. The
+      viewer overlays simulated and analytic centerlines so bend agreement is
+      visible without enabling joint-frame axes by default.
+
+  Twist rows:
+      Root and tip are kinematic at their straight positions. The tip is
+      twisted about the cable axis. With identical twist springs and no bend
+      load, the analytic solution is uniform twist:
+
+          theta_i = i / (N - 1) * theta_tip
+
+      The numerical test compares against that analytic twist distribution.
+      The viewer overlays simulated and analytic material-frame spokes so
+      twist agreement is visible without enabling joint-frame axes by default.
+
+These rows are direct analytic checks for "bend does not create twist" and
+"twist does not create bend" without relying on a continuum EI calibration.
+
+Verification/report modes:
+  --cable-analytic-mode {all,bend,twist,twist_max}   (default: all)
+
+Success criteria:
+- Kinematic endpoints follow the prescribed bend or twist targets.
+- After the ramp and hold, simulated overlays closely match the analytic reference for each
+  displayed row.
+
+Runs:
+- `python -m newton.examples cable_bend_twist_analytic`
+  - Both bend and twist rows are displayed.
+  - Bend rows follow constant-curvature centerlines without unwanted twist.
+  - Twist rows distribute twist uniformly without visible bending.
+- `python -m newton.examples cable_bend_twist_analytic --cable-analytic-mode bend`
+  - Only bend rows are displayed.
+  - Bend rows follow constant-curvature centerlines without unwanted twist.
+- `python -m newton.examples cable_bend_twist_analytic --cable-analytic-mode twist`
+  - Only twist rows are displayed.
+  - Twist rows distribute twist uniformly without visible bending.
+- `python -m newton.examples cable_bend_twist_analytic --cable-analytic-mode twist_max`
+  - The maximum-twist reference row is displayed.
+  - Twist rows distribute twist uniformly without visible bending.
+"""
 
 import math
 
@@ -51,6 +63,7 @@ import warp as wp
 
 import newton
 import newton.examples
+from newton.examples.cable import solver as cable_solver
 from newton.examples.vbd._viewer import com_from_node, node_xyz, set_viewer_camera
 
 
@@ -93,12 +106,12 @@ class Example:
     def __init__(self, viewer, args=None):
         self.viewer = viewer
         self.args = args
+        self.clamps = cable_solver.CableClamps(args)
 
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
-        self.sim_substeps = 10
-        self.sim_iterations = 10
+        self.sim_substeps, self.sim_iterations = cable_solver.budget(args, 10, 10, propagation=(5, 10))
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         self.cable_length = self.NUM_ELEMENTS * self.SEGMENT_LENGTH
@@ -126,7 +139,8 @@ class Example:
                 )
                 self._make_kinematic(builder, bodies[0])
                 self._make_kinematic(builder, bodies[-1])
-                builder.add_articulation(joints, label=f"analytic_bend_articulation_{i}")
+                if not self.clamps.steel:
+                    builder.add_articulation(joints, label=f"analytic_bend_articulation_{i}")
                 self.bend_cases.append({"target": target, "bodies": bodies, "tip": bodies[-1]})
 
         if mode in ("all", "twist", "twist_max"):
@@ -143,13 +157,19 @@ class Example:
                 )
                 self._make_kinematic(builder, bodies[0])
                 self._make_kinematic(builder, bodies[-1])
-                builder.add_articulation(joints, label=f"analytic_twist_articulation_{i}")
+                if not self.clamps.steel:
+                    builder.add_articulation(joints, label=f"analytic_twist_articulation_{i}")
                 self.twist_cases.append({"target": target, "bodies": bodies, "tip": bodies[-1]})
 
-        builder.color()
+        self.clamps.finish(builder)
+        if not self.clamps.steel:
+            builder.color()
         self.model = builder.finalize()
 
-        self.solver = newton.solvers.SolverVBD(self.model, iterations=self.sim_iterations)
+        self.clamps.bind(self.model)
+        self.solver = cable_solver.make_solver(
+            self.model, args, self.sim_iterations, contact_rows=max(32, 6 * len(self.clamps.bodies))
+        )
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
@@ -208,15 +228,12 @@ class Example:
             twist_stiffness=twist_stiffness,
             twist_damping=twist_damping,
             label=label,
-            wrap_in_articulation=False,
+            wrap_in_articulation=self.clamps.steel,
         )
         return list(bodies), list(joints)
 
     def _make_kinematic(self, builder, body_index: int) -> None:
-        builder.body_mass[body_index] = 0.0
-        builder.body_inv_mass[body_index] = 0.0
-        builder.body_inertia[body_index] = wp.mat33(0.0)
-        builder.body_inv_inertia[body_index] = wp.mat33(0.0)
+        self.clamps.pin(builder, body_index)
 
     def _load_scale(self, t: float) -> float:
         if t >= self.RAMP_TIME:
@@ -319,8 +336,9 @@ class Example:
                 _set_kinematic_targets_kernel,
                 dim=len(self._kinematic_pos_np),
                 inputs=[self._kinematic_indices, self._kinematic_pos, self._kinematic_rot],
-                outputs=[self.state_0.body_q, self.state_1.body_q],
+                outputs=self.clamps.pose_buffers(self.state_0, self.state_1),
             )
+            self.clamps.update(self.state_0, self.sim_dt)
             self.viewer.apply_forces(self.state_0)
             self.solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
             self.state_0, self.state_1 = self.state_1, self.state_0
@@ -475,6 +493,7 @@ class Example:
         self.viewer.end_frame()
 
     def test_final(self):
+        cable_solver.check_capacity(self.solver)
         bend_tip_errors = []
         bend_angle_rms_errors = []
         bend_shape_errors = []
@@ -531,7 +550,7 @@ class Example:
 
 
 if __name__ == "__main__":
-    parser = newton.examples.create_parser()
+    parser = cable_solver.create_parser()
     parser.add_argument(
         "--cable-analytic-mode",
         metavar="MODE",

@@ -10,6 +10,7 @@ newton
 .. rubric:: Submodules
 
 - :doc:`newton.actuators <newton_actuators>`
+- :doc:`newton.config <newton_config>`
 - :doc:`newton.controllers <newton_controllers>`
 - :doc:`newton.geometry <newton_geometry>`
 - :doc:`newton.ik <newton_ik>`
@@ -29,6 +30,7 @@ newton
 
    Axis
    BodyFlags
+   CameraLensType
    CollisionPipeline
    CollisionSubstepScheduler
    Contacts
@@ -42,10 +44,13 @@ newton
    Model
    ModelBuilder
    ModelFlags
+   NewtonDeprecationWarning
+   NewtonWarning
    ParticleFlags
    Rod
    SDF
    ShapeFlags
+   ShapeFrictionMode
    State
    StateFlags
    TendonGuide
@@ -80,6 +85,4 @@ newton
    * - ``MAXVAL``
      - ``10000000000.0``
    * - ``__version__``
-     - ``1.8.0.dev0``
-   * - ``use_coord_layout_targets``
-     - ``True``
+     - ``1.10.0.dev0``

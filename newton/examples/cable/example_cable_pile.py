@@ -1,21 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Cable Pile
-#
-# Demonstrates complex cable-to-cable contact and settling behavior.
-# Creates a pile of cables with alternating
-# orientations (X/Y axis) and sinusoidal waviness. Tests multi-body contact
-# resolution, stacking stability, and friction in dense cable assemblies.
-#
-# Run interactively:
-#   uv run --extra examples python -m newton.examples.cable.example_cable_pile
-#
-# Run as a test:
-#   uv run --extra examples python -m newton.examples.cable.example_cable_pile --test --viewer null
-#
-###########################################################################
+"""Example Cable Pile
+
+Demonstrates complex cable-to-cable contact and settling behavior.
+Creates a pile of cables with alternating
+orientations (X/Y axis) and sinusoidal waviness. Tests multi-body contact
+resolution, stacking stability, and friction in dense cable assemblies.
+
+Success criteria:
+- An ordered pile of cables drops onto the ground.
+- The pile settles and remains mostly static, with no sustained visible contact chatter or cables
+  falling through the ground.
+
+Runs:
+- `python -m newton.examples cable_pile`
+- `python -m newton.examples cable_pile --solver steel --solve-mode colored --device cuda:0`
+"""
 
 import math
 
@@ -24,6 +25,7 @@ import warp as wp
 
 import newton
 import newton.examples
+from newton.examples.cable import solver as cable_solver
 
 
 class Example:
@@ -39,13 +41,16 @@ class Example:
     ):
         self.viewer = viewer
         self.args = args
+        self.solver_type = getattr(args, "solver", "vbd") if args is not None else "vbd"
 
         # Simulation cadence
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
-        self.sim_substeps = 10
-        self.sim_iterations = 5
+        if self.solver_type == "kamino":
+            self.sim_substeps, self.sim_iterations = 2, 5
+        else:
+            self.sim_substeps, self.sim_iterations = cable_solver.budget(args, 10, 5, propagation=(5, 12))
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         # Cable pile parameters
@@ -63,6 +68,8 @@ class Example:
         layer_gap = cable_radius * 3.0
 
         builder = newton.ModelBuilder()
+        if self.solver_type == "kamino":
+            newton.solvers.SolverKamino.register_custom_attributes(builder)
         builder.rigid_gap = 0.0
 
         # Material properties
@@ -161,19 +168,41 @@ class Example:
                     label=f"cable_l{layer}_{lane}",
                 )
 
-        builder.color()
+        if getattr(args, "solver", "vbd") == "vbd":
+            builder.color()
 
         self.model = builder.finalize()
         # Size persistent contact history before graph capture.
-        self.collision_pipeline = newton.CollisionPipeline(self.model, contact_matching="sticky")
+        # Contacts per world: the task's peak, 2,873 contacts, under Steel and VBD, with a quarter on top.
+        self.contacts_per_world = cable_solver.contact_budget(self.model, 0.9)
+        # VBD's contact history reads sticky matching (sorted contacts); native Steel's warm start needs only the
+        # key-sorted match (cable_solver.pipeline_options).
+        matching = (
+            cable_solver.pipeline_options(args)
+            if getattr(args, "solver", "vbd") == "steel"
+            else {"contact_matching": "sticky"}
+        )
+        self.collision_pipeline = newton.CollisionPipeline(
+            self.model, rigid_contact_max=self.contacts_per_world * self.model.world_count, **matching
+        )
         self.contacts = self.collision_pipeline.contacts()
 
-        self.solver = newton.solvers.SolverVBD(
-            self.model,
-            iterations=self.sim_iterations,
-            rigid_body_contact_buffer_size=256,
-            rigid_contact_history=True,
-        )
+        if self.solver_type == "kamino":
+            config = newton.solvers.SolverKamino.Config.from_model(self.model, dynamics_solver="lox")
+            self.solver = newton.solvers.SolverKamino(self.model, config=config)
+        else:
+            self.solver = cable_solver.make_solver(
+                self.model,
+                args,
+                # Three rows (normal and two tangents) per contact of the world's budget.
+                contacts=self.contacts_per_world,
+                contact_rows=3 * self.contacts_per_world,
+                # A cable touching itself: the task's peak, 5 contacts, with room to spare.
+                same_articulation_contacts=32,
+                iterations=self.sim_iterations,
+                rigid_body_contact_buffer_size=256,
+                rigid_contact_history=True,
+            )
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
@@ -182,13 +211,6 @@ class Example:
         self.viewer.set_model(self.model)
         if hasattr(self.viewer, "camera"):
             self.viewer.camera.fov = 40.0
-
-        picking = getattr(self.viewer, "picking", None)
-        if picking is not None:
-            ps = picking.pick_state.numpy()
-            ps[0]["pick_stiffness"] = 100.0
-            ps[0]["pick_damping"] = 0.0
-            picking.pick_state.assign(ps)
 
         self.capture()
 
@@ -233,6 +255,7 @@ class Example:
 
     def test_final(self):
         """Test cable pile simulation for stability and correctness (called after simulation)."""
+        cable_solver.check_capacity(self.solver)
         cable_radius = 0.012
         cable_diameter = 2.0 * cable_radius
 
@@ -264,5 +287,5 @@ class Example:
 
 
 if __name__ == "__main__":
-    viewer, args = newton.examples.init()
+    viewer, args = newton.examples.init(cable_solver.create_parser(extra_solvers=("kamino",), solve_mode="colored"))
     newton.examples.run(Example(viewer, args), args)
