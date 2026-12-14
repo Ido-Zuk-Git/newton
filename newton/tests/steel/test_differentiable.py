@@ -218,6 +218,7 @@ def test_rejects_unsupported_configs(test, device):
                 _build_limited_chain(device, velocity_limit=1.0),
                 differentiable=True,
                 drive_mode="rows",
+                enable_joint_limits=False,
                 enable_joint_velocity_limits=True,
             )
         with test.assertRaisesRegex(ValueError, "articulated_rolling_friction=False"):

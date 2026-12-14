@@ -93,6 +93,7 @@ from .kernels import (
     finalize_mf_constraint_counts,
     finalize_world_constraint_counts,
     find_contact_family_segments,
+    free_rigid_angular_contact_torque,
     free_rigid_angular_friction_coefficients,
     integrate_generalized_joints,
     joint_limit_effective_gap,
@@ -4251,13 +4252,37 @@ class DifferentiableStep:
             if c is None or not model.joint_count:
                 contact_f.zero_()
             else:
+                # The rolling and spin rows' torques replace the angular part, as the default step reports them.
+                angular = solver._free_rigid_angular_rows
+                force = b.observable_buffers().contact_force(contact_f.shape[0]) if angular else contact_f
                 wp.launch(
                     _taped_compute_contact_spatial_force_from_impulses,
                     dim=contact_f.shape[0],
                     inputs=[c.count, c.normal, *_contact_force_inputs(c), inv_dt, contacts.rigid_contact_max],
-                    outputs=[contact_f],
+                    outputs=[force],
                     device=device,
                 )
+                if angular:
+                    wp.launch(
+                        _contact_f_with_angular_torques,
+                        dim=contact_f.shape[0],
+                        inputs=[
+                            c.count,
+                            contacts.rigid_contact_max,
+                            c.world,
+                            c.slot,
+                            c.path,
+                            c.slots_needed,
+                            c.normal,
+                            c.row_count,
+                            c.row_type,
+                            c.impulses[-1],
+                            inv_dt,
+                            force,
+                        ],
+                        outputs=[contact_f],
+                        device=device,
+                    )
         if body_parent_f is None:
             return
         if not model.articulation_count:
@@ -5527,6 +5552,50 @@ class _GradientPool:
 
     def zero(self) -> None:
         self.buffer.zero_()
+
+
+@wp.kernel
+def _contact_f_with_angular_torques(
+    contact_count: wp.array[wp.int32],
+    rigid_contact_max: int,
+    contact_world: wp.array[wp.int32],
+    contact_slot: wp.array[wp.int32],
+    contact_path: wp.array[wp.int32],
+    contact_slots_needed: wp.array[wp.int32],
+    contact_normal: wp.array[wp.vec3],
+    row_count: wp.array[wp.int32],
+    row_type: wp.array2d[int],
+    impulses: wp.array2d[wp.float32],
+    inv_dt: float,
+    contact_force: wp.array[wp.spatial_vector],
+    # outputs
+    contact_f: wp.array[wp.spatial_vector],
+):
+    """``add_free_rigid_angular_torques_to_contact_f`` out of place, with every row in the dense arrays."""
+    c = wp.tid()
+    force = contact_force[c]
+    if c >= wp.min(contact_count[0], rigid_contact_max):
+        contact_f[c] = force
+        return
+    torque = free_rigid_angular_contact_torque(
+        c,
+        contact_world,
+        contact_slot,
+        contact_path,
+        contact_slots_needed,
+        contact_normal,
+        row_count,
+        row_type,
+        impulses,
+        row_count,
+        row_type,
+        impulses,
+        row_count,
+        row_type,
+        impulses,
+        inv_dt,
+    )
+    contact_f[c] = wp.spatial_vector(wp.spatial_top(force), torque)
 
 
 @wp.kernel
@@ -9100,6 +9169,15 @@ class _ObservableBuffers:
         self.dense_slot_contact = wp.full(
             (solver._world_count, max(solver._articulation_constraint_max, 1)), -1, dtype=int, device=device
         )
+        self._contact_force = None
+
+    def contact_force(self, count: int) -> wp.array:
+        """Scratch for ``CONTACT_F`` before the angular rows' torques are written into it."""
+        if self._contact_force is None or self._contact_force.shape[0] != count:
+            self._contact_force = wp.zeros(
+                count, dtype=wp.spatial_vector, device=self.contact_wrench.device, requires_grad=True
+            )
+        return self._contact_force
 
 
 def _contact_force_inputs(c: _ContactBuffers) -> list:
