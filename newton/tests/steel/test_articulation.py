@@ -6249,11 +6249,14 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
     """elim: a looped mechanism landing on the ground follows the converged serial sweep and rests on every foot.
 
     The serial sweep at 256 iterations solves closure and contact rows together; elim solves the closures directly and
-    sweeps the contact rows with responses through the closure factor. Through the landing the body origins agree to
-    2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.2 mm, the sag of the direct solve's
-    regularization (``closure_direct_eps = 1e-4``) under the resting load: it scales with ``eps`` (about 1 mm at
-    ``1e-3``), and world-axis closure rows about halve it only because the tilted loop's out-of-plane row is a near copy of
-    an in-plane one, which counts that direction twice. The four feet share the weight
+    sweeps the contact rows with responses through the closure factor, refined once (the default
+    ``closure_direct_contact_refinements``) so that the closures hold while the contacts push on them. Through the landing
+    the body origins agree to 2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.1 mm (on an RTX
+    PRO 6000 with Warp 1.20.0: 0.13 / 0.007 mm on the dense solve, 0.43 / 0.045 mm on the block solve; a landing's
+    largest deviation depends on when each foot touches down, which
+    :func:`test_sparse_direct_contact_elim_refined_responses_follow_the_serial_sweep_per_step` avoids). Unrefined
+    responses let each closure give like a spring of compliance about ``closure_direct_eps = 1e-4`` and rest 0.11 mm
+    off (about 1 mm at ``1e-3``, where one refinement gives 0.002 mm). The four feet share the weight
     indeterminately, so only their total impulse is compared (to 2%), and every foot must carry load: every contact
     row of every world is solved, including the first one past the closure rows. At rest the closure rows' impulses
     (1%) and ``body_parent_f`` (5%), medians over the resting steps, match too: they carry the closure's reaction to
@@ -6265,7 +6268,7 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
     np.testing.assert_array_equal(buf.status.numpy(), 0)
     deviation = np.linalg.norm(elim - serial, axis=2).max(axis=1)
     test.assertLess(deviation.max(), 2.0e-3)
-    test.assertLess(deviation[-1], 2.0e-4)
+    test.assertLess(deviation[-1], 1.0e-4)
     for w, (a, b) in enumerate(zip(elim_last["contact"], serial_last["contact"], strict=True)):
         test.assertEqual(len(a), 4, msg=f"world {w}")
         test.assertTrue(np.all(a > 0.0), msg=f"world {w}: {a}")
@@ -6281,21 +6284,24 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
 _LANDING_STATE_FIELDS = ("joint_q", "joint_qd", "body_q", "body_qd")
 
 
-def _four_bar_landing_steps(device, overrides, starts=None, steps=240, nesterov_momentum=None):
+def _four_bar_landing_steps(
+    device, overrides, starts=None, steps=240, nesterov_momentum=None, iterations=2, loads=None
+):
     """Record the landing of :func:`_build_landing_four_bar`, or take one step from each of its recorded states.
 
     Without ``starts``, the landing is stepped and the state each step starts from is recorded: joint and body
     coordinates and velocities, and the friction patches' carried history (anchors, tangent impulses, previous body
     poses), the only solver state that crosses steps here (elim has no contact warm start, and the mass matrix is
     refreshed every step). With ``starts``, each recorded state is restored and stepped once; contacts are regenerated
-    from it by a run-to-run deterministic pipeline, so a step depends only on the state it starts from.
+    from it by a run-to-run deterministic pipeline, so a step depends only on the state it starts from. A ``loads``
+    list receives each step's loop-closure impulses (both worlds, concatenated) and ``body_parent_f`` [N, N m].
     Returns the solver, the recorded states and ``joint_qd`` [rad/s or m/s, depending on joint type] after each step.
     """
     model = _build_landing_four_bar(device)
     with kernel_overrides(overrides):
         solver = SolverSteel(
             model,
-            iterations=2,
+            iterations=iterations,
             update_mass_matrix_interval=1,
             articulation_constraint_max=256,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
@@ -6305,6 +6311,9 @@ def _four_bar_landing_steps(device, overrides, starts=None, steps=240, nesterov_
     history = [getattr(patches.previous, name) for name in sorted(_CARRIED_HISTORY_FIELDS)] + [patches.previous_q]
     pipe = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipe.contacts()
+    observables = None
+    if loads is not None:
+        observables = solver.observables({SolverSteel.ObservableKind.BODY_PARENT_F}, contacts=contacts)
     state_0, state_1 = model.state(), model.state()
     control = model.control()
     record = starts is None
@@ -6321,12 +6330,60 @@ def _four_bar_landing_steps(device, overrides, starts=None, steps=240, nesterov_
                 a.assign(saved)
         state_0.clear_forces()
         pipe.collide(state_0, contacts)
-        solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 120.0, observables=observables)
         joint_qd.append(state_1.joint_qd.numpy())
+        if loads is not None:
+            rows, types, impulses = solver._constraint_count.numpy(), solver._row_type.numpy(), solver._impulses.numpy()
+            closure = [impulses[w, : rows[w]][types[w, : rows[w]] == PGS_CONSTRAINT_TYPE_CONNECT] for w in range(2)]
+            loads.append((np.concatenate(closure), observables.body_parent_f.numpy()))
         if record:
             state_0, state_1 = state_1, state_0
-    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    if solver._closure_direct_sparse is not None:
+        np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
     return solver, starts, np.asarray(joint_qd)
+
+
+def test_sparse_direct_contact_elim_refined_responses_follow_the_serial_sweep_per_step(test, device):
+    """elim with refined contact responses: each step of the four-bar landing follows the serial sweep, loads included.
+
+    The landing of :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep` is recorded with the serial sweep
+    at 256 iterations, which solves closure and contact rows together. From every recorded state one step is taken with
+    elim (256 contact sweeps, converged) on the dense and on the block solve, and compared with the serial step from the
+    same state, so each step measures how the two solves differ, without the trajectories' drift. Over the last 120
+    steps, at rest on four feet, the largest ``joint_qd`` error per step must average below 1e-5, the closure impulses
+    below 3e-4 of the serial ones and ``body_parent_f`` below 5e-4, relative per step. On an RTX PRO 6000 with Warp
+    1.20.0 they are 9.7e-7, 1.3e-4 and 2.2e-4 on the dense solve and 9.7e-7, 1.2e-4 and 2.0e-4 on the block solve,
+    float32 rounding of the closure rows' ``W J_c`` (``W ~ 1 / eps``) applied to the contact push. Without refinements
+    the contact responses see each closure as a spring of compliance about ``closure_direct_eps``: 2.0e-4, 7.7e-4 and
+    4.7e-4. With refined responses but the closure rows' share of the contact push taken from the velocity change, as
+    unrefined responses allow, the velocities are right (9.7e-7) but the closure impulses and parent forces are off by
+    about their own size (1.0 and 1.2).
+    """
+    serial_loads = []
+    _, starts, serial = _four_bar_landing_steps(device, {}, iterations=256, loads=serial_loads)
+    rest = slice(120, None)
+    for name, overrides in (("dense", {}), ("block", {"closure_direct_dense_max_dofs": 0})):
+        loads = []
+        solver, _, joint_qd = _four_bar_landing_steps(
+            device, {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 256, **overrides}, starts, loads=loads
+        )
+        buf = solver._closure_direct_sparse
+        test.assertEqual(buf.dense, name == "dense")
+        test.assertGreater(buf.refine, 0)
+        velocity = np.abs(joint_qd - serial).max(axis=1)[rest].mean()
+        closure, parent_f = (
+            np.mean(
+                [
+                    np.linalg.norm(a[k] - b[k]) / np.linalg.norm(b[k])
+                    for a, b in zip(loads[rest], serial_loads[rest], strict=True)
+                ]
+            )
+            for k in (0, 1)
+        )
+        msg = f"{name}: joint_qd {velocity:.3g}, closure {closure:.3g}, body_parent_f {parent_f:.3g}"
+        test.assertLess(velocity, 1.0e-5, msg=msg)
+        test.assertLess(closure, 3.0e-4, msg=msg)
+        test.assertLess(parent_f, 5.0e-4, msg=msg)
 
 
 def test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step(test, device):
@@ -6583,10 +6640,11 @@ def test_sparse_direct_joint_rows_match_the_serial_sweep(test, device):
     test.assertTrue(solver._ds_joint_rows)
 
 
-def _contact_ladder(device, offsets, constraint_max=128):
+def _contact_ladder(device, offsets, constraint_max=128, overrides=None):
     """The closure ladder on the ground (its lowest tips start 1 cm into it) with the elim contact solve."""
     model = _build_closure_ladder(device, offsets=offsets, ground=True)
-    with kernel_overrides({**_SPARSE_DIRECT, "closure_direct_contacts": "elim", "closure_direct_contact_sweeps": 8}):
+    elim = {**_SPARSE_DIRECT, "closure_direct_contacts": "elim", "closure_direct_contact_sweeps": 8}
+    with kernel_overrides({**elim, **(overrides or {})}):
         solver = SolverSteel(
             model,
             iterations=2,
@@ -6615,17 +6673,47 @@ def _compact_rows_JY(buf, count, w):
 
 
 def test_sparse_direct_contact_responses_match_float64(test, device):
-    """elim: each contact row's response Y = K^-1 J^T and diagonal J Y through the closure factor, against float64.
+    """elim: each contact row's response, its diagonal and its closure share through the closure factor, in float64.
 
-    ``K`` is assembled densely in float64 from the solve's own closure rows, weights and mass matrix; the contact rows
-    are unpacked from the compact layout (J by depth along the contact body's root path). The step's impulses on
-    all rows, closures included, must also account for its velocity change: ``H (v_out - v_hat) = J^T lambda``.
+    ``K = H + J_c^T W J_c`` is assembled densely in float64 from the solve's own closure rows, weights and mass
+    matrix; the contact rows are unpacked from the compact layout (J by depth along the contact body's root path).
+    A row's response is ``y_0 = K^-1 J^T`` refined ``closure_direct_contact_refinements`` times,
+    ``K y_k = H y_(k-1)``, and with refinements the solve also stores the sum of the iterates ``sum_k y_k``, from which
+    the sweep takes the closure rows' share ``-W J_c sum_k y_k`` of a unit push on the row. The step's impulses on all rows, closures included, must account for its
+    velocity change, ``H (v_out - v_hat) = J^T lambda``: a closure share taken from the velocity change alone, as
+    without refinements, breaks that balance by about the closure force once the responses are refined. Checked
+    without refinements, with the default and with two, on the dense solve and on the block solve's three response kernels (several rows
+    per warp, one row per warp, the whole block per row).
     """
+    block = {"closure_direct_contact_refinements": 2, "closure_direct_dense_max_dofs": 0, "closure_ds_threads": 128}
+    for case in (
+        {"closure_direct_contact_refinements": 0},
+        {},
+        {"closure_direct_contact_refinements": 2},
+        {**block, "closure_ds_contact_rows_per_warp": 2},
+        {**block, "closure_ds_contact_rows_per_warp": 1},
+        {**block, "closure_ds_contact_warps": 1},
+    ):
+        with test.subTest(**case):
+            _check_contact_responses_against_float64(test, device, case)
+
+
+def _check_contact_responses_against_float64(test, device, overrides):
+    """One case of :func:`test_sparse_direct_contact_responses_match_float64`."""
     from newton._src.solvers.steel import closure_direct_compact, closure_direct_sparse  # noqa: PLC0415
 
-    model, solver = _contact_ladder(device, offsets=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    model, solver = _contact_ladder(device, offsets=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], overrides=overrides)
     buf = solver._closure_direct_sparse
     test.assertEqual(buf.sides, 1)  # the tips collide with the ground only
+    if "closure_direct_dense_max_dofs" in overrides:
+        test.assertFalse(buf.dense)
+    refinements = buf.refine
+    if "closure_direct_contact_refinements" in overrides:
+        test.assertEqual(refinements, overrides["closure_direct_contact_refinements"])
+    if "closure_ds_contact_rows_per_warp" in overrides:
+        test.assertEqual((buf.yr, buf.yw > 0), (overrides["closure_ds_contact_rows_per_warp"], True))
+    if "closure_ds_contact_warps" in overrides:
+        test.assertEqual(buf.yw, 0)
     state, out = model.state(), model.state()
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
     control = model.control()
@@ -6637,7 +6725,7 @@ def test_sparse_direct_contact_responses_match_float64(test, device):
     def wrapped(s, rhs, n, dt):
         cap["v_hat"] = s._v_out.numpy().copy()
         original(s, rhs, n, dt)
-        for name in ("Jw", "swrow", "Ha"):
+        for name in ("Jw", "swrow", "Ha", "cZ"):
             cap[name] = getattr(buf, name).numpy().copy()
         cap["diag"] = s._diag.numpy().copy()
         cap["count"] = s._constraint_count.numpy().copy()
@@ -6659,6 +6747,7 @@ def test_sparse_direct_contact_responses_match_float64(test, device):
     np.testing.assert_array_equal(buf.status.numpy(), 0)
     plan, D, KL, MAXR, KJ = buf.plan, buf.D, buf.KL, buf.MAXR, buf.KJ
     sup_dof, sup_count = buf.sup_dof.numpy().reshape(KL, KJ), buf.sup_count.numpy()
+    rows_local = buf.rows_local.numpy()
     slots = solver._connect_slot.numpy()[buf.world_closure_start.numpy()[:, None] + np.arange(KL)]
     dofs = solver._world_dof_indices.numpy()
     checked = 0
@@ -6675,7 +6764,7 @@ def test_sparse_direct_contact_responses_match_float64(test, device):
         Jt = cap["Jw"][w].astype(np.float64).reshape(KL, MAXR, KJ)
         sw = cap["swrow"][w].astype(np.float64).reshape(KL, MAXR)
         for k in range(KL):
-            for r in range(buf.rows_local.numpy()[k]):
+            for r in range(rows_local[k]):
                 j = np.zeros(D)
                 j[sup_dof[k, : sup_count[k]]] = Jt[k, r, : sup_count[k]]
                 K += np.outer(j, j)
@@ -6686,8 +6775,15 @@ def test_sparse_direct_contact_responses_match_float64(test, device):
             if not j.any():
                 continue
             y = np.linalg.solve(K, j)
+            total = y.copy()
+            for _ in range(refinements):
+                y = np.linalg.solve(K, H @ y)
+                total += y
             test.assertLess(np.linalg.norm(y_gpu - y) / np.linalg.norm(y), 2.0e-3, msg=f"world {w} row {r}")
             test.assertAlmostEqual(cap["diag"][w, r] - solver._cfm, j @ y, delta=2.0e-3 * (j @ y))
+            if refinements:
+                z_gpu = cap["cZ"][w, r - int(buf.cbase.numpy()[w])].astype(np.float64)
+                test.assertLess(np.linalg.norm(z_gpu - total) / np.linalg.norm(total), 2.0e-3, msg=f"world {w} row {r}")
             checked += 1
         momentum = H @ (cap["v_out"][dofs[w]] - cap["v_hat"][dofs[w]]).astype(np.float64)
         test.assertLess(np.linalg.norm(generalized_impulse - momentum), 1.0e-2 * np.linalg.norm(momentum))
@@ -6700,7 +6796,12 @@ def test_sparse_direct_contact_elim_is_translation_invariant(test, device):
     World 1 is world 0 translated, and every step both start from world 0's state. World poses 256 m out carry about
     1.5e-5 m of float32 rounding; closure gaps taken from them would carry it too, and the closure bias would turn it
     into impulses world 0 does not see. The remaining differences come from the lever arms of the motion subspaces,
-    which still round at the world position: O(1e-5) relative per row.
+    which still round at the world position: O(1e-5) relative per row. The ladder's base is fixed and its tips start
+    1 cm into the ground; with the closures held rigid by the refined contact responses, the tips can leave the ground
+    only by bending the loops, so the normal impulses grow with the sweep count as the serial sweep's do with its
+    iterations (about 2.8e3 at 8 sweeps and 2e4 at 64, against 3e2 unrefined), and a few friction rows of that
+    near-locked contact problem differ by up to 3.3% of the largest impulse (on an RTX PRO 6000; at most 1.1% with
+    unrefined responses, which let the loops give).
     """
     shift = 256.0
     model, solver = _contact_ladder(device, offsets=[(0.0, 0.0, 0.0), (shift, shift, 0.0)])
@@ -6732,7 +6833,7 @@ def test_sparse_direct_contact_elim_is_translation_invariant(test, device):
         raw = solver._closure_direct_sparse.geom_row.numpy()[:, 3].reshape(2, -1)
         np.testing.assert_allclose(raw[1], raw[0], rtol=0.0, atol=1.0e-7)
         scale = np.abs(imp[0, :rows]).max()
-        np.testing.assert_allclose(imp[1, :rows], imp[0, :rows], rtol=0.0, atol=3.0e-2 * scale)
+        np.testing.assert_allclose(imp[1, :rows], imp[0, :rows], rtol=0.0, atol=5.0e-2 * scale)
         loaded += int((imp[0, :rows][types[0, :rows] == PGS_CONSTRAINT_TYPE_CONTACT] > 0).any())
         qd_out = out.joint_qd.numpy()
         np.testing.assert_allclose(
@@ -7312,6 +7413,7 @@ for _name in (
     "test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step",
     "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
+    "test_sparse_direct_contact_elim_refined_responses_follow_the_serial_sweep_per_step",
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
     "test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor",
@@ -7335,7 +7437,6 @@ for _name in (
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
     "test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step",
     "test_sparse_direct_joint_rows_match_the_serial_sweep",
-    "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
 ):
     add_function_test(

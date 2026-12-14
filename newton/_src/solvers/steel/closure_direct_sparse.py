@@ -25,7 +25,9 @@ and each world runs one thread block that keeps its whole factor in shared memor
   (4) Forward/backward solves and refinements. (5) ``v`` and the impulses.
 
 With ``closure_direct_contacts="elim"`` the same block then forms each contact row's response ``Y = K^-1 J^T``
-through the factor (``closure_direct_compact.py`` builds and sweeps those rows).
+through the factor (``closure_direct_compact.py`` builds and sweeps those rows), refined
+``closure_direct_contact_refinements`` times as the closure solve refines its own rows, ``(K + S) y_k = (H + S)
+y_(k-1)``, so the sweep sees the closures held rather than as springs of compliance ~``eps``.
 
 Valid with one articulation per world (identical articulations) and loop-closure (connect) rows as the only
 articulation rows besides contacts. Deterministic (no atomics on the data path).
@@ -465,6 +467,10 @@ class DirectSparseBuffers:
         self.KS = self.KZ * self.sides
         self.cJ = wp.zeros((W, self.C, self.KS) if self.compact else (1, 1, 1), dtype=wp.float32, device=device)
         self.cY = wp.zeros((W, self.C, D) if self.compact else (1, 1, 1), dtype=wp.float32, device=device)
+        # Refined responses (closure_direct_contact_refinements): the sum sum_k y_k of each contact row's iterates, from
+        # which the sweep takes the closure rows' share of its push (-W J_c sum_k y_k; -W J_c dv no longer gives it).
+        self.refine = int(solver._closure_ds_contact_refinements) if self.compact else 0
+        self.cZ = wp.zeros((W, self.C, D) if self.refine else (1, 1, 1), dtype=wp.float32, device=device)
         self.chead = wp.zeros((W, self.C) if self.compact else (1, 1), dtype=wp.int32, device=device)
         self.cbase = wp.zeros(W if self.compact else 1, dtype=wp.int32, device=device)
         # Contact responses: one warp per row, each warp keeping its vector in shared memory after the solve's own
@@ -1419,6 +1425,7 @@ def get_ds_solve_kernel(
     KZ: int = 1,
     SIDES: int = 1,
     YR: int = 1,
+    REFINE: int = 0,
 ) -> wp.Kernel:
     TPT = max(1, (TILES + NT - 1) // NT)
     SLOT = NT // BC
@@ -1442,6 +1449,79 @@ def get_ds_solve_kernel(
     const float* Jc = &Jg.data[(size_t)world * {C * KS}];
 """
     contact_post = ""
+    SLD = (D + 31) // 32  # entries of a D-vector per lane of a warp
+
+    # Refined responses (REFINE > 0, closure_direct_contact_refinements): (K + S) y_k = (H + S) y_(k-1), as the closure
+    # solve refines its own rows, and cZ_r = sum_k y_k, from which the sweep takes the closure rows' share of its push.
+    def warp_fwd_bwd(k: str = "") -> str:
+        """In-place forward and backward solves with L of one warp's vector ``xw{k}`` (new order)."""
+        return f"""                for (int j = 0; j < {D}; j++) {{
+                    float xj = xw{k}[j];
+                    if (xj == 0.0f) continue;
+                    const int o = co[j], o1 = co[j + 1];
+                    xj /= L[o];
+                    __syncwarp();
+                    if (lane == 0) xw{k}[j] = xj;
+                    for (int q = o + 1 + lane; q < o1; q += 32) xw{k}[ri[q]] -= L[q] * xj;
+                    __syncwarp();
+                }}
+                for (int j = {D} - 1; j >= 0; j--) {{
+                    const int o = co[j], o1 = co[j + 1];
+                    float acc = 0.0f;
+                    for (int q = o + 1 + lane; q < o1; q += 32) acc += L[q] * xw{k}[ri[q]];
+                    {wsum("acc")}
+                    if (lane == 0) xw{k}[j] = (xw{k}[j] - acc) / L[o];
+                    __syncwarp();
+                }}"""
+
+    def warp_refine(ks: list[str]) -> str:
+        """Refinements of the warp's vectors ``xw{k}``; ``zr{k}`` (per lane) keeps their sums."""
+        if not REFINE:
+            return ""
+        decl = "\n".join(
+            f"""                float zr{k}[{SLD}];
+                #pragma unroll
+                for (int s = 0; s < {SLD}; s++) {{ const int i = lane + 32 * s; zr{k}[s] = i < {D} ? xw{k}[i] : 0.0f; }}"""
+            for k in ks
+        )
+        body = "\n".join(
+            f"""                    {{
+                        float tr[{SLD}];
+                        #pragma unroll
+                        for (int s = 0; s < {SLD}; s++) {{
+                            const int i = lane + 32 * s;
+                            float t = 0.0f;
+                            if (i < {D}) {{
+                                t = shifted ? pivot_shift * dK[i] * xw{k}[i] : 0.0f;
+                                const int c1 = h_ptr.data[i + 1];
+                                for (int c = h_ptr.data[i]; c < c1; c++) t += Hw[h_list.data[2 * c]] * xw{k}[h_list.data[2 * c + 1]];
+                            }}
+                            tr[s] = t;
+                        }}
+                        __syncwarp();
+                        #pragma unroll
+                        for (int s = 0; s < {SLD}; s++) {{ const int i = lane + 32 * s; if (i < {D}) xw{k}[i] = tr[s]; }}
+                        __syncwarp();
+                    }}
+{warp_fwd_bwd(k)}
+                    #pragma unroll
+                    for (int s = 0; s < {SLD}; s++) {{ const int i = lane + 32 * s; if (i < {D}) zr{k}[s] += xw{k}[i]; }}"""
+            for k in ks
+        )
+        return f"""{decl}
+                for (int rit = 0; rit < {REFINE}; rit++) {{
+{body}
+                }}"""
+
+    def warp_store_sums(k: str, row: str, ok: str = "true") -> str:
+        """Store the sums ``zr{k}`` of contact row ``row``'s iterates in ``cZ`` (original DOF order)."""
+        if not REFINE:
+            return ""
+        return f"""                if ({ok}) {{
+                    float* Zr = &Zg.data[((size_t)world * {C} + {row}) * {D}];
+                    #pragma unroll
+                    for (int s = 0; s < {SLD}; s++) {{ const int i = lane + 32 * s; if (i < {D}) Zr[perm.data[i]] = zr{k}[s]; }}
+                }}"""
 
     def multi_row_responses(head: str) -> str:
         """Compact layout, YR rows per warp: every pass over L serves YR rows (one load of L and its row index per
@@ -1528,6 +1608,7 @@ def get_ds_solve_kernel(
                     if (lane == 0) {{ {each("xw{k}[j] = (xw{k}[j] - acc{k}) / L[o];")} }}
                     __syncwarp();
                 }}
+{warp_refine([str(k) for k in ks])}
                 for (int d = lane; d < {D}; d += 32) {{
                     const int id = iperm.data[d];
                     {each("if (ok{k}) Yc[(size_t)r{k} * " + str(D) + " + d] = xw{k}[id];")}
@@ -1537,6 +1618,7 @@ def get_ds_solve_kernel(
                 {redp}
                 if (lane == 0) {{ {each("if (ok{k}) cdiag.data[wrow + cb + r{k}] += part{k};")} }}
                 __syncwarp();
+{"".join(warp_store_sums(str(k), f"r{k}", f"ok{k}") for k in ks)}
             }}
         }}
         __syncthreads();
@@ -1595,32 +1677,16 @@ def get_ds_solve_kernel(
                 for (int d = lane; d < {D}; d += 32) xw[d] = 0.0f;
                 __syncwarp();
 {scatter_warp}
-                // Forward L z = P J^T, column by column; columns still zero are skipped.
-                for (int j = 0; j < {D}; j++) {{
-                    float xj = xw[j];
-                    if (xj == 0.0f) continue;
-                    const int o = co[j], o1 = co[j + 1];
-                    xj /= L[o];
-                    __syncwarp();
-                    if (lane == 0) xw[j] = xj;
-                    for (int q = o + 1 + lane; q < o1; q += 32) xw[ri[q]] -= L[q] * xj;
-                    __syncwarp();
-                }}
-                // Backward L^T y = z.
-                for (int j = {D} - 1; j >= 0; j--) {{
-                    const int o = co[j], o1 = co[j + 1];
-                    float acc = 0.0f;
-                    for (int q = o + 1 + lane; q < o1; q += 32) acc += L[q] * xw[ri[q]];
-                    {wsum("acc")}
-                    if (lane == 0) xw[j] = (xw[j] - acc) / L[o];
-                    __syncwarp();
-                }}
+                // Forward L z = P J^T, column by column; columns still zero are skipped. Backward L^T y = z.
+{warp_fwd_bwd()}
+{warp_refine([""])}
                 for (int d = lane; d < {D}; d += 32) Yc[(size_t)r * {D} + d] = xw[iperm.data[d]];
                 float part = 0.0f;
 {dot_warp}
                 {wsum("part")}
                 if (lane == 0) cdiag.data[wrow + cb + r] += part;
                 __syncwarp();
+{warp_store_sums("", "r")}
             }}
         }}
         __syncthreads();
@@ -1649,6 +1715,27 @@ def get_ds_solve_kernel(
             }}"""
             for k in range(SIDES)
         )
+        block_refine = block_store_sums = ""
+        if REFINE:
+            # sm (the closure solve's sum, no longer needed) keeps sum_k y_k, tv is the scratch of H y.
+            block_refine = f"""            for (int i = tid; i < {D}; i += {NT}) sm[i] = x[i];
+            __syncthreads();
+            for (int rit = 0; rit < {REFINE}; rit++) {{
+                for (int i = tid; i < {D}; i += {NT}) {{
+                    float s = shifted ? pivot_shift * dK[i] * x[i] : 0.0f;
+                    const int c1 = h_ptr.data[i + 1];
+                    for (int c = h_ptr.data[i]; c < c1; c++) s += Hw[h_list.data[2 * c]] * x[h_list.data[2 * c + 1]];
+                    tv[i] = s;
+                }}
+                __syncthreads();
+                for (int i = tid; i < {D}; i += {NT}) x[i] = tv[i];
+                __syncthreads();
+                trisolve();
+                for (int i = tid; i < {D}; i += {NT}) sm[i] += x[i];
+                __syncthreads();
+            }}"""
+            block_store_sums = f"""            for (int i = tid; i < {D}; i += {NT}) Zg.data[((size_t)world * {C} + r) * {D} + perm.data[i]] = sm[i];
+            __syncthreads();"""
         return f"""
     {{{head}
         for (int r = 0; r < nc; r++) {{
@@ -1663,6 +1750,7 @@ def get_ds_solve_kernel(
             __syncthreads();
 {scatter_block}
             trisolve();
+{block_refine}
             for (int i = tid; i < {D}; i += {NT}) Yc[(size_t)r * {D} + perm.data[i]] = x[i];
             float part = 0.0f;
 {dot_block}
@@ -1675,6 +1763,7 @@ def get_ds_solve_kernel(
                 cdiag.data[wrow + cb + r] += sum;
             }}
             __syncthreads();
+{block_store_sums}
         }}
     }}
 """
@@ -2407,6 +2496,7 @@ def get_ds_solve_kernel(
         cdiag: wp.array2d[float],
         ancestors: wp.array[int],
         na_arr: wp.array[int],
+        Zg: wp.array3d[float],
         v_out: wp.array[float],
         impulses: wp.array2d[float],
     ): ...
@@ -2476,6 +2566,7 @@ def get_ds_solve_kernel(
         cdiag: wp.array2d[float],
         ancestors: wp.array[int],
         na_arr: wp.array[int],
+        Zg: wp.array3d[float],
         v_out: wp.array[float],
         impulses: wp.array2d[float],
     ):
@@ -2546,6 +2637,7 @@ def get_ds_solve_kernel(
             cdiag,
             ancestors,
             na_arr,
+            Zg,
             v_out,
             impulses,
         )
@@ -2553,6 +2645,7 @@ def get_ds_solve_kernel(
     name = (
         f"closure_ds_solve_{D}_{NNZ}_{KL}_{KJ}_{MAXR}_{'s' if USE_SMEM else 'g'}_{NT}_{BC}_c{CMODE}w{YW}"
         + (f"_cc{C}_{KS}_{SIDES}_r{YR}" if CMODE == 1 else "")
+        + (f"_ref{REFINE}" if REFINE else "")
         + ("_t" if TIMING else "")
     )
     ds_solve.__name__ = name
@@ -2610,6 +2703,7 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
             buf.KZ,
             buf.sides,
             buf.yr,
+            buf.refine,
         ),
         buf.smem_bytes,
     )
@@ -2679,6 +2773,7 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
             solver._diag,
             buf.ancestors_flat,
             buf.na,
+            buf.cZ,
         ],
         outputs=[solver._v_out, solver._impulses],
         block_dim=buf.threads,
