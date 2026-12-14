@@ -23552,6 +23552,7 @@ def _get_pgs_solve_mf_gs_kernel(
 
     if skip_factored_rows:
         snippet = _skip_leading_factored_rows(snippet, D, symmetric_momentum=symmetric_momentum)
+        snippet = _accumulate_velocity_limit_impulses(snippet)
 
     if G > 1:
         # The packed prologue defines the lane-mask helpers after the world's lanes.
@@ -23864,6 +23865,26 @@ def _skip_leading_factored_rows(snippet: str, D: int, *, symmetric_momentum: boo
 """
     snippet = snippet[:start] + region + snippet[end:]
     return snippet.replace(head, scan + head, 1)
+
+
+def _accumulate_velocity_limit_impulses(snippet: str) -> str:
+    """Store each dense velocity-limit row's accumulated correction instead of only its last one.
+
+    The serial sweep stores a velocity-limit row's last stateless correction (zero once the row is satisfied). The
+    direct sweep's closure reaction with refined responses (:func:`closure_direct_sweep.launch_closure_reaction`) sums
+    ``Z_r lambda_r`` over the stored impulses, so it needs each row's net impulse: with the last correction only, the
+    limits' share of the closure impulses was lost although the velocities were right. The corrections are unchanged
+    (stateless and unrelaxed), and nothing in the sweep reads these impulses back (momentum skips the rows and the
+    velocity rebuild stops once a limit projects), so the velocities stay bit for bit the same.
+    """
+    reset = "            if (vlim_satisfied && lane < vlim_first) s_lam_dense[vlim_base + lane] = 0.0f;\n"
+    store = "            if (lane == 0) s_lam_dense[i] = delta_impulse;"
+    if reset not in snippet and store not in snippet:
+        return snippet  # no dense velocity-limit pass
+    if snippet.count(reset) != 1 or snippet.count(store) != 1:
+        raise RuntimeError("unexpected MF-GS dense velocity-limit pass for skip_factored_rows")
+    snippet = snippet.replace(reset, "", 1)
+    return snippet.replace(store, "            if (lane == 0) s_lam_dense[i] += delta_impulse;", 1)
 
 
 # Worlds per warp of the general matrix-free sweep (``general_sweep_worlds_per_warp``): 32 / G lanes per world.

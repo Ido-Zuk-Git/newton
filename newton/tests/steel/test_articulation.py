@@ -22,6 +22,7 @@ from newton._src.solvers.steel.friction_patches import _CARRIED_HISTORY_FIELDS
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     PGS_CONSTRAINT_TYPE_MIMIC,
     integrate_generalized_joints,
     remove_free_root_transport_from_qdd,
@@ -6785,6 +6786,65 @@ def test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop(test, devic
     test.assertGreater(int(solver._closure_direct_sparse.status.numpy()[7]), 0)
 
 
+def test_sparse_direct_sweep_velocity_limit_impulses_balance_the_step(test, device):
+    """sweep: the step's impulses, velocity-limit and closure rows alike, account for its velocity change.
+
+    A velocity limit is a stateless correction: each visit applies only the impulse of the current overshoot. A limit
+    row must store its net correction rather than its last one (zero once the row holds): the row's own impulse
+    reports the limit's reaction, and with refined responses the closures' share of the swept rows' impulses,
+    ``-W J_c sum_r Z_r lambda_r``, is formed from the stored impulses, so with the last correction the closure
+    impulses lost the limits' share as well, while the velocities were right. The four-bar falls with its loop closed
+    and its hinges held at 1 rad/s; after a step, ``H (v_out - v_hat) = J^T lambda`` over the closure and
+    velocity-limit rows, with the solve's own mass matrix and closure rows, without refinements and with one (the
+    default). Storing the last correction missed the balance by 141% (unrefined) and 95% (refined) of the momentum
+    change (RTX PRO 6000). The velocities do not depend on what a limit row stores.
+    """
+    for refinements in (0, 1):
+        with test.subTest(refinements=refinements):
+            sweep = {
+                **_SPARSE_SWEEP,
+                "closure_direct_contact_sweeps": 64,
+                "closure_direct_contact_refinements": refinements,
+            }
+            solver, _, rates, _ = _four_bar_velocity_limit_run(device, sweep, 2, 1.0, steps=3)
+            test.assertGreater(rates[-1], 1.0 - 1.0e-3)
+            buf = solver._closure_direct_sparse
+            np.testing.assert_array_equal(buf.status.numpy(), 0)
+            test.assertEqual(buf.refine, refinements)
+            plan, D, KL, MAXR, KJ = buf.plan, buf.D, buf.KL, buf.MAXR, buf.KJ
+            sup_dof, sup_count = buf.sup_dof.numpy().reshape(KL, KJ), buf.sup_count.numpy()
+            rows_local = buf.rows_local.numpy()
+            slots = solver._connect_slot.numpy()[buf.world_closure_start.numpy()[:, None] + np.arange(KL)]
+            dofs = solver._world_dof_indices.numpy()
+            count, types = solver._constraint_count.numpy(), solver._row_type.numpy()
+            impulses, J_world = solver._impulses.numpy(), solver._J_world.numpy()
+            v_hat, v_out = solver._v_hat.numpy(), solver._v_out.numpy()
+            Ha, Jw, sw = buf.Ha.numpy(), buf.Jw.numpy(), buf.swrow.numpy()
+            for w in range(buf.W):
+                H = np.zeros((D, D))
+                for d in range(D):
+                    for s in range(int(plan.na[d])):
+                        a = int(plan.ancestors[d, s])
+                        H[d, a] = H[a, d] = Ha[w, d, s]
+                generalized_impulse = np.zeros(D)
+                Jt = Jw[w].astype(np.float64).reshape(KL, MAXR, KJ)
+                sww = sw[w].astype(np.float64).reshape(KL, MAXR)
+                for k in range(KL):
+                    for r in range(rows_local[k]):
+                        if sww[k, r] > 0.0:  # the closure rows are stored scaled by sqrt(W)
+                            j = np.zeros(D)
+                            j[sup_dof[k, : sup_count[k]]] = Jt[k, r, : sup_count[k]]
+                            generalized_impulse += j / sww[k, r] * impulses[w, slots[w, k] + r]
+                limit_rows = np.flatnonzero(types[w, : count[w]] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
+                test.assertEqual(limit_rows.size, 6)
+                for r in limit_rows:
+                    generalized_impulse += J_world[w, r, :D].astype(np.float64) * impulses[w, r]
+                momentum = H @ (v_out[dofs[w, :D]] - v_hat[dofs[w, :D]]).astype(np.float64)
+                test.assertLess(
+                    np.linalg.norm(generalized_impulse - momentum), 1.0e-2 * np.linalg.norm(momentum), msg=f"world {w}"
+                )
+
+
 def test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction(test, device):
     """sweep: options that replace the regular response path or split its sweep are rejected by the constructor,
     each with its reason and the setting to use."""
@@ -8902,6 +8962,7 @@ for _name in (
     "test_sparse_direct_sweep_drive_rows_match_the_serial_sweep",
     "test_sparse_direct_sweep_drive_rows_keep_the_implicit_joint_damping",
     "test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop",
+    "test_sparse_direct_sweep_velocity_limit_impulses_balance_the_step",
     "test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_contact_sweep_with_distance_limits_and_mesh_recovery_matches_the_serial_sweep",
@@ -8940,6 +9001,7 @@ for _name in (
     "test_sparse_direct_sweep_drive_rows_match_the_serial_sweep",
     "test_sparse_direct_sweep_drive_rows_keep_the_implicit_joint_damping",
     "test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop",
+    "test_sparse_direct_sweep_velocity_limit_impulses_balance_the_step",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_contact_sweep_velocity_iterations_match_the_serial_sweep",
     "test_sparse_direct_contact_sweep_with_compliance_matches_the_serial_sweep",
