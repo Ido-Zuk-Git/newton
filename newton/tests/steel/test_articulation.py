@@ -7156,97 +7156,91 @@ def test_sparse_direct_sweep_row_offset_matches_the_full_layout(test, device):
                 test.assertGreater(len(solver._size_groups), 2)
 
 
-def _live_rows(solver):
-    """Each world's live rows as ``(row type, impulse)`` in slot order, without the row offset's placeholders (the
-    slots past a world's live factored rows that a disabled closure or factored mimic row left free), and the
-    world's live factored row count."""
-    buf = solver._closure_direct_sparse
-    counts = np.minimum(solver._constraint_count.numpy(), solver._articulation_constraint_max)
-    types, impulses = solver._row_type.numpy(), solver._impulses.numpy()
-    rows_per_closure = solver._connect_rows.numpy()
-    live = np.zeros(buf.W, dtype=np.int64)
-    for k, slot in enumerate(solver._connect_slot.numpy()):
-        if slot >= 0:
-            live[solver._connect_world.numpy()[k]] += rows_per_closure[k]
-    if buf.mimic_factor:
-        for k, slot in enumerate(solver._mimic_slot.numpy()):
-            if slot >= 0:
-                live[solver._mimic_world.numpy()[k]] += 1
-    out = []
-    for w in range(buf.W):
-        keep = [r for r in range(counts[w]) if not (buf.row_offset and live[w] <= r < buf.row_offset)]
-        out.append((types[w, keep], impulses[w, keep]))
-    return out, live
+def _disable_closures(model, worlds, mimic_worlds=()):
+    """Disable the BALL closure of each world in ``worlds`` (``Model.joint_enabled``) and the mimic joint equality of
+    each world in ``mimic_worlds``, in place."""
+    balls = np.flatnonzero(model.joint_type.numpy() == newton.JointType.BALL)
+    _set_joint_enabled(model, balls[list(worlds)], False)
+    if mimic_worlds:
+        enabled = model.mujoco.equality_constraint_enabled.numpy()
+        enabled[list(mimic_worlds)] = False
+        model.mujoco.equality_constraint_enabled.assign(enabled)
 
 
 def test_sparse_direct_sweep_row_offset_keeps_disabled_factored_rows_in_place(test, device):
-    """sweep: under closure_sweep_row_offset a disabled closure or factored mimic row keeps its world's other rows
-    at and past ``R0``, out of the unstored slots that alias the previous world's last rows.
+    """sweep: a disabled closure or factored mimic row keeps its ``R0`` factored slots in both row layouts, so
+    closure_sweep_row_offset still matches the full layout bit for bit.
 
-    Four landing four-bars with a flap whose mimic row is factored with the closure (``R0`` = 4: the BALL closure's
-    three rows and the mimic row), joint friction, crank limits and contact torsion. Worlds 0 and 3 land at once and
-    fill the row budget to its last slot; world 1's closure is disabled through ``Model.joint_enabled`` and world 2's
-    closure and its mimic row's joint equality too, so they reserve 1 and 0 factored rows; they start 1 m up and land
-    within the run, with at most 24 other rows, inside the ``M - R0`` slots the offset leaves them. Every world steps
-    bit for bit as in the full layout, with the same rows in the same order (past the placeholders), the same impulses
-    and the same dropped rows, and worlds 0 and 3 as in the run with every row enabled. Before the reservation, worlds
-    1 and 2 put their first other rows into the unstored slots, aliased with the previous world's last rows, which no
-    H^-1 J^T kernel or diagonal covers, and both left the full layout's trajectory.
+    A disabled factored row reserves no slot; under the row offset the rows after it then moved below ``R0``, into
+    the unstored slots aliased with the previous world's last rows, and with refined responses their iterate sums were
+    written before their world's ``cZ`` rows (before ``cZ`` itself in world 0). The solve pads each world's free
+    factored slots with inert closure rows in both layouts.
+
+    ``two_worlds``: the four-bar of :func:`test_sparse_direct_sweep_row_offset_matches_the_full_layout` (2 worlds,
+    16 rows) with the BALL closure disabled in world 0 or in world 1 (unpadded, world 1's run left the full layout's
+    trajectory from step 12 and ``status[3]`` counted every step). ``mimic``: four landing four-bars with a flap whose
+    mimic row is factored with the closure (``R0`` = 4), a 28-row budget that every world fills, the closure disabled
+    in world 1 and the closure and the mimic's joint equality in world 2: same row types, impulses and dropped rows
+    in both layouts, and worlds 0 and 3 as with every row enabled.
     """
-    rows, worlds = 32, 4
-
-    def disable(solver):
-        model = solver.model
-        balls = np.flatnonzero(model.joint_type.numpy() == newton.JointType.BALL)
-        test.assertEqual(len(balls), worlds)
-        _set_joint_enabled(model, balls[[1, 2]], False)
-        enabled = model.mujoco.equality_constraint_enabled.numpy()
-        test.assertEqual(len(enabled), worlds)
-        enabled[2] = False
-        model.mujoco.equality_constraint_enabled.assign(enabled)
-
-    runs = {}
-    for offset, disabled in ((False, True), (True, True), (True, False)):
-        model = _build_landing_four_bar(device, worlds=worlds, heights=[0.0, 1.0, 1.0, 0.0], flap_mimic=True)
-        _row_offset_scene(model)
-        overrides = {**_SPARSE_SWEEP, "closure_direct_mimic": "factor", "closure_sweep_row_offset": offset}
-        solver, traj, _ = _row_offset_run(
-            device, model, overrides, rows, setup=disable if disabled else None, contact_torsion_device=True
+    cases = [("two_worlds", 2, (w,), (), 16, lambda: _build_landing_four_bar(device), {}) for w in (0, 1)]
+    cases.append(
+        (
+            "mimic",
+            4,
+            (1, 2),
+            (2,),
+            28,
+            lambda: _build_landing_four_bar(device, worlds=4, flap_mimic=True),
+            {"closure_direct_mimic": "factor", "contact_torsion_device": True},
         )
-        runs[offset, disabled] = (solver, traj.reshape(len(traj), -1))
-    full, traj = runs[False, True]
-    solver, traj_ro = runs[True, True]
-    enabled_solver, traj_enabled = runs[True, False]
-    buf = solver._closure_direct_sparse
-    test.assertTrue(buf.mimic_factor)
-    test.assertEqual(buf.row_offset, 4)
-    rows_full, live_full = _live_rows(full)
-    rows_ro, live_ro = _live_rows(solver)
-    np.testing.assert_array_equal(live_full, [4, 1, 0, 4])
-    np.testing.assert_array_equal(live_ro, live_full)
-    # Worlds 0 and 3 fill their last slots, which alias the next world's unstored slots.
-    counts, counts_full = solver._constraint_count.numpy(), full._constraint_count.numpy()
-    test.assertEqual(int(counts[0]), rows)
-    test.assertEqual(int(counts[3]), rows)
-    np.testing.assert_array_equal(counts, counts_full + buf.row_offset - live_full)
-    test.assertTrue(np.isfinite(traj).all())
-    np.testing.assert_array_equal(solver._row_dropped_all.numpy(), full._row_dropped_all.numpy())
-    np.testing.assert_array_equal(traj_ro, traj)
-    for w, ((t_full, i_full), (t_ro, i_ro)) in enumerate(zip(rows_full, rows_ro, strict=True)):
-        np.testing.assert_array_equal(t_ro, t_full, err_msg=f"world {w}")
-        np.testing.assert_array_equal(i_ro, i_full, err_msg=f"world {w}")
-    # No live factored row past R0 (the disabled ones are not counted).
-    np.testing.assert_array_equal(buf.status.numpy(), 0)
-    # Worlds 0 and 3, every row enabled, step as with every row of every world enabled.
-    per_world = traj_ro.shape[1]
-    body_cols = model.body_count * 7
-    bodies, dofs = body_cols // worlds, (per_world - body_cols) // worlds
-    for w in (0, 3):
-        cols = np.r_[w * bodies : (w + 1) * bodies, body_cols + w * dofs : body_cols + (w + 1) * dofs]
-        np.testing.assert_array_equal(traj_ro[:, cols], traj_enabled[:, cols], err_msg=f"world {w}")
-    enabled_rows, _ = _live_rows(enabled_solver)
-    for w in (0, 3):
-        np.testing.assert_array_equal(rows_ro[w][1], enabled_rows[w][1], err_msg=f"world {w}")
+    )
+    for name, worlds, closed_off, mimic_off, rows, build, extra in cases:
+        with test.subTest(case=name, disabled=closed_off):
+            overrides = {**_SPARSE_SWEEP}
+            kw = dict(extra)
+            if "closure_direct_mimic" in kw:
+                overrides["closure_direct_mimic"] = kw.pop("closure_direct_mimic")
+            runs = {}
+            for offset, disabled in ((False, True), (True, True), (True, False)):
+                model = build()
+                _row_offset_scene(model)
+
+                def setup(solver, disabled=disabled, closed_off=closed_off, mimic_off=mimic_off):
+                    if disabled:
+                        _disable_closures(solver.model, closed_off, mimic_off)
+
+                runs[offset, disabled] = _row_offset_run(
+                    device, model, {**overrides, "closure_sweep_row_offset": offset}, rows, setup=setup, **kw
+                )
+            (full, traj, impulses), (solver, traj_ro, impulses_ro) = runs[False, True], runs[True, True]
+            _, traj_enabled, impulses_enabled = runs[True, False]
+            buf = solver._closure_direct_sparse
+            R0 = 4 if name == "mimic" else 3
+            test.assertEqual(buf.row_offset, R0)
+            test.assertTrue(np.isfinite(traj).all())
+            np.testing.assert_array_equal(traj_ro, traj)
+            np.testing.assert_array_equal(impulses_ro, impulses)
+            counts = solver._constraint_count.numpy()
+            np.testing.assert_array_equal(counts, full._constraint_count.numpy())
+            np.testing.assert_array_equal(solver._row_type.numpy(), full._row_type.numpy())
+            np.testing.assert_array_equal(solver._row_dropped_all.numpy(), full._row_dropped_all.numpy())
+            np.testing.assert_array_equal(buf.status.numpy(), 0)
+            # The disabled worlds' free factored slots are inert closure rows; their other rows start at R0.
+            for w in closed_off:
+                types = solver._row_type.numpy()[w, :R0]
+                test.assertTrue(np.all((types == PGS_CONSTRAINT_TYPE_CONNECT) | (types == PGS_CONSTRAINT_TYPE_MIMIC)))
+                test.assertGreater(int(counts[w]), R0)
+            if name == "mimic":
+                # Every world fills its budget, the disabled ones too.
+                np.testing.assert_array_equal(counts, rows)
+            # The worlds with every row enabled step as with every row of every world enabled.
+            body_cols = model.body_count * 7
+            bodies, dofs = body_cols // worlds, (traj_ro.shape[1] - body_cols) // worlds
+            for w in sorted(set(range(worlds)) - set(closed_off)):
+                cols = np.r_[w * bodies : (w + 1) * bodies, body_cols + w * dofs : body_cols + (w + 1) * dofs]
+                np.testing.assert_array_equal(traj_ro[:, cols], traj_enabled[:, cols], err_msg=f"world {w}")
+                np.testing.assert_array_equal(impulses_ro[w], impulses_enabled[w], err_msg=f"world {w}")
 
 
 def _contact_ladder(device, offsets, constraint_max=128, overrides=None):

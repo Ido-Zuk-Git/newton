@@ -6963,6 +6963,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
             self._reserve_rows(self._mimic_world_index, self._slot_counter, launch_mimic, ordered=True)
 
+        if self._closure_ds_sweep:
+            closure_direct_sweep.launch_mark_factored_row_start(self)
         if self._mimic_count and buf.mimic_factor:
             reserve_mimic()
         if self._connect_count:
@@ -6994,9 +6996,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             closure_direct_sparse.launch_connect_rows(self, state_in, state_aug)
         if self._mimic_count and buf.mimic_factor:
             closure_direct_sparse.launch_factor_mimic_rows(self, state_in)
-        if buf.row_offset:
-            # The row offset stores no slot below R0: a disabled factored row must not hand its slots to later rows.
-            closure_direct_sweep.launch_reserve_factored_rows(self)
+        if self._closure_ds_sweep:
+            # A disabled factored row keeps its slots, in both layouts: under the row offset no slot below R0 is
+            # stored, and the full layout keeps the same slots so the two match.
+            closure_direct_sweep.launch_pad_factored_rows(self)
         if self._closure_ds_compact:
             # Compact rows are indexed from the first slot past the world's factored rows.
             wp.launch(
