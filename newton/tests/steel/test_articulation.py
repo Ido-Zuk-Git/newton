@@ -6128,6 +6128,20 @@ def test_sparse_direct_closure_solve_rejects_mimic_rows(test, device):
                 SolverSteel(model, iterations=2, update_mass_matrix_interval=1)
 
 
+def test_sparse_direct_elim_rejects_tendon_friction_rows(test, device):
+    """A tendon friction-loss row on the closure ladder raises with the elim compact rows, which do not sweep it."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    newton.solvers.SolverMuJoCo.register_custom_attributes(template)
+    _add_closure_ladder(template, units=2)
+    # Joint 0 is the first spine hinge, joint 5 the second one.
+    newton.solvers.mujoco.add_tendon_fixed(template, [(0, 1.0), (5, -1.0)], frictionloss=0.5)
+    builder = newton.ModelBuilder()
+    builder.replicate(template, 2, xforms=[wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()) for x in (0.0, 1.0)])
+    model = builder.finalize(device=device)
+    with kernel_overrides(_SPARSE_ELIM), test.assertRaisesRegex(NotImplementedError, "tendon friction-loss rows"):
+        SolverSteel(model, iterations=2, update_mass_matrix_interval=1)
+
+
 _SPARSE_ELIM = {
     **_SPARSE_DIRECT,
     "closure_direct_eps": 1.0e-4,
@@ -7409,6 +7423,7 @@ for _name in (
     "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
     "test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device",
     "test_sparse_direct_closure_solve_rejects_mimic_rows",
+    "test_sparse_direct_elim_rejects_tendon_friction_rows",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
     "test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step",
     "test_sparse_direct_joint_rows_match_the_serial_sweep",

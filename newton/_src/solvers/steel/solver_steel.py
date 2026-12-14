@@ -18530,6 +18530,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ("contact_compliance", self._contact_compliance),
                 ("steel:adhesion", self._adhesion_enabled),
                 ("joint friction rows", bool(self._joint_friction_warp_kernels)),
+                ("tendon friction-loss rows", self._tendon.has_friction_rows),
                 ("joint velocity limits", self._enable_joint_velocity_limits),
                 (
                     "mesh recovery contacts (textured SDF meshes)",
