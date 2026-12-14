@@ -108,10 +108,14 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     (the velocity-only pass solves the closures again from the position pass's velocity with the unbiased right-hand
     side and the same factor, then sweeps the other rows with the position pass's responses). The drive rows'
     descriptors are formed after the closure factor, and the direct solve's mass matrix keeps the implicit passive joint
-    damping. With joint velocity limits, ``status[7]`` of the direct solve counts the worlds whose limits still fail
-    after the sweep; a zero count does not certify the reactions: on a Robotiq 2F-85 grasp with a 2 rad/s bound the
-    closing-phase closure impulses stay about 70% off a converged serial sweep's at 64 and at 256 sweeps (the hold phase
-    about 2%), so treat velocity limits in this mode as unvalidated. It refuses, with :class:`NotImplementedError` at
+    damping. Joint velocity limits are the serial sweep's stateless corrections: a correction is never released once
+    applied. With the closures factored a correction moves only the mechanism's free motion, so on a looped mechanism
+    alone the limits hold where the constrained solution has them (matched to 3e-7 rad/s on a four-bar and 8e-5 rad/s
+    on a Robotiq 2F-85 before contact, where the serial sweep keeps corrections fired on the unconverged loop's
+    transient rates and is 0.1-0.45 rad/s off). When other rows such as contacts slow a limited joint after a correction
+    fired in the same solve, neither path releases it: both brake the joint below its limit and their fixed points
+    differ. ``status[7]`` of the direct solve counts only the worlds whose limits still fail after the sweep. It
+    refuses, with :class:`NotImplementedError` at
     construction, the options that replace that sweep or its response path or split it: ``row_schedule`` other than
     ``"interleaved"``, bilateral pre-elimination (use ``closure_direct_mimic="factor"``), rod joints and
     ``solve_mode="colored"``, and as guards ``articulated_contact_response="propagation"`` (the constructor already
