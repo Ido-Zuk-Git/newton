@@ -5157,6 +5157,37 @@ f 4 5 8
         for body_index in fixed_body_indices:
             self.assertEqual(builder.body_mass[body_index], 0.0)
 
+    def test_moving_frame_with_welded_inertia(self):
+        """Accept inertia across a chain of fixed joints and stop at a moving joint."""
+
+        def load(*, joint="", moments=".02 .03 .04"):
+            xml = f"""<mujoco>
+              <compiler inertiafromgeom="false"/>
+              <worldbody>
+                <body name="parent">
+                  <freejoint/>
+                  <geom type="sphere" size=".1" mass="3"/>
+                  <body name="frame">
+                    <body name="child">
+                      {joint}
+                      <inertial pos=".1 0 0" mass="5" diaginertia="{moments}"/>
+                    </body>
+                  </body>
+                </body>
+              </worldbody>
+            </mujoco>"""
+            builder = newton.ModelBuilder()
+            builder.add_mjcf(xml)
+            return builder
+
+        builder = load()
+        np.testing.assert_allclose(builder.body_mass, [0.0, 0.0, 5.0])
+        np.testing.assert_allclose(builder.body_com[2], [0.1, 0.0, 0.0])
+        with self.assertRaisesRegex(ValueError, "requires an <inertial> element"):
+            load(joint="<joint/>")
+        with self.assertRaisesRegex(ValueError, "requires an <inertial> element"):
+            load(moments="0 .02 .02")
+
     def test_inertial_locks_body_against_frame_geom_mass(self):
         """Regression: explicit <inertial> must lock body mass/COM against later frame geoms.
 

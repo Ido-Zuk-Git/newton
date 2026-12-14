@@ -35,6 +35,28 @@ For floating-base articulations, the root ``FREE`` joint usually has the world
 as parent, so this parent-frame twist matches the world-frame body twist in
 practice.
 
+For example, consider a free pelvis with identity joint frames. The position
+in ``joint_q`` tracks the pelvis frame origin. The first three entries of its
+``joint_qd`` slice track the velocity of the **pelvis body's center of mass**.
+The whole articulation's COM velocity is a separate mass-weighted average
+over all bodies.
+
+Let ``R`` rotate body vectors into world axes and let ``c`` be the local
+:attr:`Model.body_com` offset. With angular velocity ``omega`` in world axes,
+the two pelvis velocities satisfy
+
+.. code-block:: text
+
+   v_com    = v_origin + cross(omega, R @ c)
+   v_origin = v_com    - cross(omega, R @ c)
+
+For an upright pelvis with its COM 0.1 m below the origin, angular velocity
+(0, 2, 0) rad/s and origin velocity (1, 0, 0) m/s give COM velocity
+(0.8, 0, 0) m/s. When converting raw MuJoCo free-joint ``qvel`` manually,
+rotate its body-frame angular velocity into world axes before shifting the
+origin velocity to the COM. :class:`~newton.solvers.SolverMuJoCo` handles
+these conversions internally. See :ref:`Twist conventions`.
+
 To convert between these two representations, we use forward and inverse kinematics:
 forward kinematics (:func:`newton.eval_fk`) converts generalized coordinates to maximal coordinates, and inverse kinematics (:func:`newton.eval_ik`) converts maximal coordinates to generalized coordinates.
 
