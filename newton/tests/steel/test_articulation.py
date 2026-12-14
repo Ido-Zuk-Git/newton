@@ -6503,6 +6503,81 @@ def test_sparse_direct_contact_sweep_matches_the_serial_sweep(test, device):
         _assert_landing_matches(test, bodies, last, serial_ws, serial_ws_last, 2.0e-3, 2.0e-4)
 
 
+def test_sparse_direct_contact_sweep_follows_the_serial_sweep_per_step(test, device):
+    """sweep: each step beside a second articulation and a free box converges to the serial sweep's step.
+
+    The four-bar lands with its right feet on the paddle of :func:`_build_landing_four_bar_with_paddle` (a second
+    articulation with joint limits, outside the closure factor) and a box (a free rigid body) dropped on its plate.
+    The landing is recorded with the serial sweep; from every recorded state one step is taken and compared with
+    4,096 plain serial iterations from the same state, which solve the closure and the other rows together, so each
+    step measures how the two solves differ, without the trajectories' drift or touchdown timing. Per step the error
+    is the largest over the DOFs, averaged over the 160 steps. With 1,024 sweeps (converged) and the default
+    refinement the step follows the serial one on the dense and the block solve, and so do the closure impulses and
+    the mechanism links' ``body_parent_f`` (their share of the swept push comes from the iterates' sum); without
+    refinement each closure gives like a spring of compliance about ``closure_direct_eps`` (1e-4 here) during the sweep,
+    so even the converged step stays off. The paddle's hinge reaction is left out: the feet on the paddle and on the
+    ground can squeeze it along x with any internal friction force, which neither solve determines (the sweep's
+    converged split differs from the serial one by about 3.5 N, refined or not, while the velocities agree). The
+    sweep converges: 256 sweeps are within 5% of 16 sweeps' distance from the converged step. RTX PRO 6000, Warp
+    1.20.0, dense / block: refined 4.8e-5 / 5.0e-5 rad/s, closure impulses 2.2e-4 / 2.2e-4 relative; unrefined
+    2.6e-4 / 2.6e-4 rad/s and 1.9e-3 / 1.9e-3; 16 sweeps 9.9e-3 rad/s from the converged step, 256 sweeps 1.0e-4.
+    """
+    model = _build_landing_four_bar_with_paddle(device)
+    # The mechanism's non-root links (the root's FREE joint carries no load) in both worlds.
+    links = np.flatnonzero(np.isin(np.arange(model.body_count) % (model.body_count // 2), (1, 2, 3)))
+    plain = {
+        "nesterov_momentum": False,
+        "enable_joint_limits": True,
+        "build": _build_landing_four_bar_with_paddle,
+        "steps": 160,
+    }
+    _, starts, _ = _four_bar_landing_steps(device, {}, iterations=256, **plain)
+    serial_loads = []
+    _, _, serial = _four_bar_landing_steps(device, {}, starts, iterations=4096, loads=serial_loads, **plain)
+
+    def per_step(overrides):
+        loads = []
+        solver, _, joint_qd = _four_bar_landing_steps(device, overrides, starts, loads=loads, **plain)
+        return solver, joint_qd, loads
+
+    def errors(joint_qd, loads, ref, ref_loads):
+        velocity = np.abs(joint_qd - ref).max(axis=1).mean()
+        closure = np.mean(
+            [np.linalg.norm(a[0] - b[0]) / np.linalg.norm(b[0]) for a, b in zip(loads, ref_loads, strict=True)]
+        )
+        parent_f = np.mean(
+            [
+                np.linalg.norm(a[1][links] - b[1][links]) / np.linalg.norm(b[1][links])
+                for a, b in zip(loads, ref_loads, strict=True)
+            ]
+        )
+        return velocity, closure, parent_f
+
+    converged = {**_SPARSE_SWEEP, "closure_direct_contact_sweeps": 1024}
+    for name, solve in (("dense", {}), ("block", {"closure_direct_dense_max_dofs": 0})):
+        with test.subTest(solve=name):
+            solver, qd, loads = per_step({**converged, **solve})
+            buf = solver._closure_direct_sparse
+            test.assertEqual((buf.dense, buf.refine), (name == "dense", 1))
+            velocity, closure, parent_f = errors(qd, loads, serial, serial_loads)
+            _, qd0, loads0 = per_step({**converged, **solve, "closure_direct_contact_refinements": 0})
+            velocity0, closure0, _ = errors(qd0, loads0, serial, serial_loads)
+            sweeps = {**converged, **solve}
+            far = errors(*per_step({**sweeps, "closure_direct_contact_sweeps": 16})[1:], qd, loads)[0]
+            near = errors(*per_step({**sweeps, "closure_direct_contact_sweeps": 256})[1:], qd, loads)[0]
+            msg = (
+                f"{name}: joint_qd {velocity:.3g} (unrefined {velocity0:.3g}), closure {closure:.3g} (unrefined "
+                f"{closure0:.3g}), body_parent_f {parent_f:.3g}; 16 / 256 sweeps from converged {far:.3g} / {near:.3g}"
+            )
+            test.assertLess(velocity, 1.0e-4, msg=msg)
+            test.assertLess(velocity, 0.3 * velocity0, msg=msg)
+            test.assertLess(closure, 5.0e-4, msg=msg)
+            test.assertLess(closure, 0.2 * closure0, msg=msg)
+            test.assertLess(parent_f, 2.0e-3, msg=msg)
+            test.assertLess(far, 2.0e-2, msg=msg)
+            test.assertLess(near, 5.0e-2 * far, msg=msg)
+
+
 def test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction(test, device):
     """sweep: options that replace the regular response path or split its sweep are rejected by the constructor."""
     model = _build_landing_four_bar(device)
@@ -7857,6 +7932,7 @@ for _name in (
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
     "test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor",
     "test_sparse_direct_contact_sweep_matches_the_serial_sweep",
+    "test_sparse_direct_contact_sweep_follows_the_serial_sweep_per_step",
     "test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
