@@ -10329,7 +10329,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             iterations: Number of sweeps.
             regularize: Apply the per-row regularization weights.
             freeze_drive_rows: Skip PGS joint-drive rows (velocity-only iterations).
-            friction_start_iteration: First iteration that solves friction rows.
+            friction_start_iteration: First iteration that solves friction rows (the sparse direct closure solve's
+                contact sweeps take theirs from their own sweep count).
             iteration_offset: Iteration index of the first sweep.
             local: Also run the articulation-local solves (the general sweep alone otherwise).
             velocity_pass: The velocity-only iterations (the sparse direct solve's sweep mode reuses the position
@@ -10375,21 +10376,16 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         if self._closure_ds_active and self._closure_ds_sweep:
             self._launch_ds_regular_sweep(
-                rhs,
-                iterations,
-                regularize,
-                friction_start_iteration,
-                velocity_pass=velocity_pass,
-                freeze_drive_rows=freeze_drive_rows,
+                rhs, iterations, regularize, velocity_pass=velocity_pass, freeze_drive_rows=freeze_drive_rows
             )
             return
         if self._closure_ds_active:
             closure_direct_sparse.launch_solve(self, rhs, iterations, self._closure_direct_dt)
-            if self._ds_contacts_present and self._closure_ds_contact_sweeps > 0:
-                # The contact rows' responses come from the closure factor; sweep them after the closure solve.
-                closure_direct_compact.launch_sweeps(
-                    self, rhs, self._closure_ds_contact_sweeps, friction_start_iteration
-                )
+            sweeps = self._closure_ds_contact_sweeps
+            if self._ds_contacts_present and sweeps > 0:
+                # The contact rows' responses come from the closure factor; sweep them after the closure solve. Late
+                # friction counts back from the last of these sweeps, not from the closure solve's ``iterations``.
+                closure_direct_compact.launch_sweeps(self, rhs, sweeps, self._friction_start_iteration(sweeps))
             return
         if iterations <= 0 or self._pgs_solve_mf_gs_kernel is None:
             return
@@ -10438,7 +10434,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         rhs: wp.array,
         iterations: int,
         regularize: bool,
-        friction_start_iteration: int,
         *,
         velocity_pass: bool = False,
         freeze_drive_rows: bool = False,
@@ -10446,10 +10441,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         """``closure_direct_contacts="sweep"``: the direct closure solve, then Steel's regular sweep over the other rows.
 
         The solve kernel also writes the mechanism block of every other row's response through the closure factor
-        (``Y = K^-1 J^T``) and the diagonal; see ``closure_direct_sweep.py`` for the step order. ``velocity_pass``
-        (the velocity-only iterations, ``iterations`` sweeps): the closure solve once more from the position solve's
-        velocity with the unbiased right-hand side, its impulses added to the position solve's, then the regular
-        sweep and the closure reaction with the position solve's responses and diagonal (``K`` is unchanged).
+        (``Y = K^-1 J^T``) and the diagonal; see ``closure_direct_sweep.py`` for the step order. ``iterations`` are the
+        closure solve's; the sweep runs ``closure_direct_contact_sweeps``, and late friction
+        (``contact_friction_position_iterations``) counts back from its last sweep. ``velocity_pass``
+        (the velocity-only iterations, ``iterations`` sweeps, friction in every one): the closure solve once more from
+        the position solve's velocity with the unbiased right-hand side, its impulses added to the position solve's,
+        then the regular sweep and the closure reaction with the position solve's responses and diagonal (``K`` is
+        unchanged).
         """
         buf = self._closure_direct_sparse
         if velocity_pass:
@@ -10494,7 +10492,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(regularize),
                 int(freeze_drive_rows),
                 0,
-                int(min(friction_start_iteration, sweeps)),
+                0 if velocity_pass else self._friction_start_iteration(sweeps),
                 0,
             ],
             outputs=[self._v_out],
