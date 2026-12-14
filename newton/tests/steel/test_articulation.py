@@ -8228,6 +8228,10 @@ def test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants(
     test.assertEqual(auto(65536), 8)
     test.assertEqual(auto(65536, max_worlds=2), 2)
     test.assertEqual(auto(65536, sm_count=0), 1)
+    # At most 3 DOFs per lane: a 55-DOF world stays at one world per warp, a 20-DOF one packs 4 (8 lanes).
+    big = {"max_worlds": 16, "max_block_bytes": 48 * 1024}
+    test.assertEqual(solver_steel._auto_mfgs_worlds_per_warp(55, 3904, 65536, 188, **big), 1)
+    test.assertEqual(solver_steel._auto_mfgs_worlds_per_warp(20, 1364, 65536, 188, **big), 4)
 
 
 class TestSteelRevoluteLoop(unittest.TestCase):

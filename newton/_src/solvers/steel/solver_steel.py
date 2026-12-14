@@ -23741,7 +23741,10 @@ _MFGS_TORSION_MIN_LANES = 8
 # shared memory per SM, 1 KiB reserved per block, 128-byte granularity. The sweep takes about 100-130 registers per
 # thread (108 measured on the Robotiq gripper at every G), which holds one-warp blocks to 16 per SM.
 _MFGS_AUTO_MIN_LANES = 4
-_MFGS_AUTO_DOFS_PER_LANE = 4
+# At most 3 DOFs per lane: the 55-DOF Strandbeest walker at 16 lanes (4 per lane) swept 11-12% slower than one world
+# per warp at 16,384 and 65,536 worlds on the serial path (2 per lane on the 20-DOF Robotiq gripper at 8 lanes: 20%
+# faster).
+_MFGS_AUTO_DOFS_PER_LANE = 3
 _MFGS_AUTO_REGISTER_BLOCKS = 16
 # A doubling must raise the resident worlds by a quarter (1.5 missed G = 2 on heavy blocks at 4,096 worlds, -8 to -20%).
 _MFGS_AUTO_MIN_GAIN = 1.25
