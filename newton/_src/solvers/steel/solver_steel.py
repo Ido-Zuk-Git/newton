@@ -351,6 +351,7 @@ from .tendon import (
     invert_tendon_mass_factor_for_size,
     populate_tendon_rows_for_size,
     project_tendon_link_impulses_for_size,
+    spatial_tendon_body_mask,
 )
 
 # SolverSteel rejects models with ``requires_grad``, so no kernel needs an adjoint.
@@ -1279,6 +1280,8 @@ class _SteelModelPlan:
             body_articulation[joint_child[owned]] = joint_articulation[owned]
             closure = (joint_articulation < 0) & (joint_child >= 0)
             loop_joint_articulation[closure] = body_articulation[joint_child[closure]]
+            # A tendon's mass terms enter the articulation's mass matrix, which free rigid bodies bypass.
+            tendon_body = spatial_tendon_body_mask(model)
             for art in range(articulation_count):
                 first_joint = int(articulation_start[art])
                 last_joint = int(articulation_start[art + 1])
@@ -1303,6 +1306,7 @@ class _SteelModelPlan:
                     tree_end - first_joint == 1
                     and int(joint_type[first_joint]) == int(JointType.FREE)
                     and int(joint_parent[first_joint]) == -1
+                    and not tendon_body[joint_child[first_joint]]
                 ):
                     is_free_rigid[art] = 1
                     free_rigid_body_indices.append(int(joint_child[first_joint]))
@@ -6538,6 +6542,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         self._tendon = self._new_tendon_plan(model)
         self._tendon_count = self._tendon.count
+        # Fast paths that exclude tendons stay off while any tendon exists, so a notify can switch its terms on.
+        tendon_type = getattr(getattr(model, "mujoco", None), "tendon_type", None)
+        self._model_has_tendons = tendon_type is not None and tendon_type.shape[0] > 0
         if model.tendon_count:
             warnings.warn(
                 f"SolverSteel: the model's {model.tendon_count} routed tendons (ModelBuilder.add_tendon) are not "
@@ -8493,7 +8500,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._contact_torsion_enabled
             and self._mimic_count == 0
             and self._connect_count == 0
-            and self._tendon_count == 0
+            and not self._model_has_tendons
             and self._distance_limit_count == 0
             and self._has_owned_dof_topology(model)
         )
@@ -8889,7 +8896,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             not self._kernel_overrides.get("sparse_mass_matrix", True)
             or self._mass_solve == "articulated_body"
             or self._sparse_diagonal_contact_solve
-            or self._tendon_count
+            or self._model_has_tendons
         ):
             return
         if self._rod_material is not None or _model_has_bilateral_constraints(model) or self._distance_limit_count:
@@ -19183,7 +19190,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._paired_factor_coordinates
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
-            and not self._tendon_count
+            and not self._model_has_tendons
             # Its row passes take no global torsion lists.
             and self._mfgs_torsion_link_rows is None
             and bool(self._kernel_overrides.get("propagation_latency_fused", True))

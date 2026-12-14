@@ -1140,6 +1140,35 @@ def test_tendon_single_joint_armature_converges_in_one_propagation_iteration(tes
             test.assertAlmostEqual(run.qd("ball"), speed, delta=1.0e-4)
 
 
+def test_tendon_armature_reaches_free_body_contacts(test, device):
+    """A free body tied to the world by a tendon with armature responds to a contact through that armature.
+
+    A ball of mass ``m`` hits a free body of mass ``M`` whose spatial tendon to a world site runs along the hit
+    with armature ``a``: both leave at ``m v0 / (m + M + a)``, in every contact response, also when the
+    armature is switched on by a notification.
+    """
+    a, m, big_m, v0, dt = 20.0, 1.0, 1.0, 1.0, 2.0e-3
+    mjcf = f"""<mujoco>{_NO_GRAVITY}<worldbody><site name="anchor" pos="1 0 0"/>
+      <body name="body"><freejoint name="body"/><geom type="sphere" size="0.05" mass="{big_m}"/>
+      <site name="tie" pos="0 0 0"/></body>{_ball("-0.105 0 0", m)}</worldbody>
+      <tendon><spatial armature="{{armature}}"><site site="anchor"/><site site="tie"/></spatial></tendon></mujoco>"""
+    speed = m * v0 / (m + big_m + a)
+    for notify in (False, True):
+        for mode, options in (("serial", {}), ("serial", _PROPAGATION), ("colored", _PROPAGATION)):
+            with test.subTest(solve_mode=mode, notify=notify, **options):
+                armature = 0.0 if notify else a
+                run = _Run(
+                    mjcf.format(armature=armature), device, solve_mode=mode, gravity=0.0, contacts=True,
+                    qd={"ball": (v0,)}, iterations=64, **options,
+                )  # fmt: skip
+                if notify:
+                    run.model.mujoco.tendon_armature.assign(np.array([a], dtype=np.float32))
+                    run.solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
+                run.step(dt, 6)
+                test.assertAlmostEqual(run.qd("body"), speed, delta=1.0e-3)
+                test.assertAlmostEqual(run.qd("ball"), speed, delta=1.0e-3)
+
+
 def test_tendon_actuated_gripper_holds_a_box_under_propagation(test, device):
     """A tendon position actuator's grip force reaches the contacts of the propagation response in full.
 
@@ -1291,6 +1320,7 @@ for _name in (
     "test_tendon_run_to_run_spatial_tendons_follow_their_articulation",
     "test_tendon_armature_reaches_propagation_contacts",
     "test_tendon_single_joint_armature_converges_in_one_propagation_iteration",
+    "test_tendon_armature_reaches_free_body_contacts",
     "test_tendon_actuated_gripper_holds_a_box_under_propagation",
     "test_tendon_mass_terms_reach_same_articulation_propagation_rows",
     "test_tendon_propagation_response_follows_a_stale_mass_matrix",

@@ -1585,6 +1585,20 @@ def _ranges(adr: np.ndarray, num: np.ndarray, items: np.ndarray) -> tuple[np.nda
     return owner, first + np.arange(owner.size, dtype=np.int64)
 
 
+def spatial_tendon_body_mask(model) -> np.ndarray:
+    """Mark the bodies that carry a site or geom of a spatial tendon."""
+    mask = np.zeros(model.body_count, dtype=bool)
+    mujoco = getattr(model, "mujoco", None)
+    wrap_shape = getattr(mujoco, "tendon_wrap_shape", None) if mujoco is not None else None
+    if wrap_shape is None or wrap_shape.shape[0] == 0:
+        return mask
+    wrap_type = mujoco.tendon_wrap_type.numpy()
+    shapes = wrap_shape.numpy()[wrap_type != int(TENDON_WRAP_PULLEY)]
+    bodies = model.shape_body.numpy()[shapes[shapes >= 0]]
+    mask[bodies[bodies >= 0]] = True
+    return mask
+
+
 class TendonPlan:
     """Static per-tendon tables for the tendon row family (host validation, device lookup arrays)."""
 
