@@ -5834,7 +5834,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._fk_id_valid.zero_()
         if not self._coupling_iteration_restarts:
             return
-        tendon_history = getattr(self._tendon, "mass_has_prev", None) is not None
+        tendon_history = getattr(self._tendon, "mass_J_prev_dt", None) is not None
         rod_history = self._rod_material is not None and self._rod_material.has_history
         if not (self._friction_anchors_enabled or rod_history or tendon_history):
             return
@@ -6636,7 +6636,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and old.mass_J_prev.shape == new.mass_J_prev.shape
         ):
             wp.copy(new.mass_J_prev, old.mass_J_prev)
-            wp.copy(new.mass_has_prev, old.mass_has_prev)
+            wp.copy(new.mass_J_prev_dt, old.mass_J_prev_dt)
         if getattr(old, "_history_snapshot", None) is not None:
             new.reserve_history_snapshot()
         if (
@@ -6705,17 +6705,17 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _clear_tendon_armature_history(self, world_mask: "wp.array[wp.bool] | None") -> None:
         """Restart the spatial-tendon armature ``dJ/dt`` history of the selected worlds (``None``: all)."""
-        has_prev = getattr(self._tendon, "mass_has_prev", None)
-        if has_prev is None:
+        J_prev_dt = getattr(self._tendon, "mass_J_prev_dt", None)
+        if J_prev_dt is None:
             return
         if world_mask is None:
-            has_prev.zero_()
+            J_prev_dt.zero_()
             return
         wp.launch(
             clear_tendon_armature_history,
-            dim=has_prev.shape[0],
+            dim=J_prev_dt.shape[0],
             inputs=[world_mask, int(self.model.world_count), self._tendon.art, self._articulation_model_world],
-            outputs=[has_prev],
+            outputs=[J_prev_dt],
             device=self.model.device,
         )
 
@@ -13865,7 +13865,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[
                     tendon.mass_J,
                     tendon.mass_J_prev,
-                    tendon.mass_has_prev,
+                    tendon.mass_J_prev_dt,
                     self._H_by_size[size],
                     state_aug._joint_tau,
                     tendon.length,

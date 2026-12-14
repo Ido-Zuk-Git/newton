@@ -1277,7 +1277,7 @@ def apply_tendon_mass_terms_for_size(
     # in/out
     J_scratch: wp.array3d[float],
     J_prev: wp.array2d[float],
-    has_prev: wp.array[int],
+    J_prev_dt: wp.array[float],
     H_group: wp.array3d[float],
     joint_tau: wp.array[float],
     tendon_length: wp.array[float],
@@ -1350,7 +1350,7 @@ def apply_tendon_mass_terms_for_size(
             jd = J_scratch[s, 0, d]
             if jd != 0.0:
                 jqd += jd * joint_qd[ctx.dof_start + d]
-        if armature != 0.0 and has_prev[k] != 0:
+        if armature != 0.0 and J_prev_dt[k] > 0.0:
             for d in range(n_dofs):
                 jqd_prev += J_prev[s, d] * joint_qd[ctx.dof_start + d]
     tendon_length[k] = length
@@ -1358,8 +1358,9 @@ def apply_tendon_mass_terms_for_size(
 
     K = armature
     force = float(0.0)
-    if not fixed and armature != 0.0 and has_prev[k] != 0:
-        force -= armature * (jqd - jqd_prev) / dt
+    if not fixed and armature != 0.0 and J_prev_dt[k] > 0.0:
+        # J_prev was taken one step ago, so the difference spans that step's dt.
+        force -= armature * (jqd - jqd_prev) / J_prev_dt[k]
 
     stiffness = wp.max(tendon_stiffness[k], 0.0)
     damping = wp.max(tendon_damping[k], 0.0)
@@ -1420,9 +1421,9 @@ def apply_tendon_mass_terms_for_size(
         if armature != 0.0:
             for d in range(n_dofs):
                 J_prev[s, d] = J_scratch[s, 0, d]
-            has_prev[k] = 1
+            J_prev_dt[k] = dt
         else:
-            has_prev[k] = 0
+            J_prev_dt[k] = 0.0
     if ordered != 0:
         mass_term[k] = wp.vec2(K, force)
         return
@@ -1529,13 +1530,13 @@ def clear_tendon_armature_history(
     tendon_art: wp.array[int],
     articulation_world: wp.array[int],
     # outputs
-    has_prev: wp.array[int],
+    J_prev_dt: wp.array[float],
 ):
     """Restart the armature ``dJ/dt`` backward difference of the tendons in the worlds ``world_mask`` selects."""
     k = wp.tid()
     art = tendon_art[k]
     if art >= 0 and reset_world_selected(articulation_world[art], world_mask, world_count):
-        has_prev[k] = 0
+        J_prev_dt[k] = 0.0
 
 
 @wp.kernel
@@ -1833,7 +1834,7 @@ class TendonPlan:
             plan.mass_scratch_index = wp.array(scratch_index, dtype=wp.int32, device=device)
             plan.mass_J = wp.zeros((rows_scratch, 1, max_size), dtype=float, device=device)
             plan.mass_J_prev = wp.zeros((rows_scratch, max_size), dtype=float, device=device)
-            plan.mass_has_prev = wp.zeros(n, dtype=wp.int32, device=device)
+            plan.mass_J_prev_dt = wp.zeros(n, dtype=float, device=device)
         return plan
 
     def build_mass_order(self, model) -> None:
@@ -1906,25 +1907,25 @@ class TendonPlan:
 
     def reserve_history_snapshot(self) -> None:
         """Allocate the copy :meth:`snapshot_history` writes; call outside graph capture."""
-        if getattr(self, "mass_has_prev", None) is not None and getattr(self, "_history_snapshot", None) is None:
-            self._history_snapshot = (wp.empty_like(self.mass_J_prev), wp.empty_like(self.mass_has_prev))
+        if getattr(self, "mass_J_prev_dt", None) is not None and getattr(self, "_history_snapshot", None) is None:
+            self._history_snapshot = (wp.empty_like(self.mass_J_prev), wp.empty_like(self.mass_J_prev_dt))
 
     def snapshot_history(self) -> None:
         """Save the spatial-armature ``dJ/dt`` history so a repeated solve of the same step can restore it."""
-        if getattr(self, "mass_has_prev", None) is None:
+        if getattr(self, "mass_J_prev_dt", None) is None:
             return
         self.reserve_history_snapshot()
-        J_prev, has_prev = self._history_snapshot
+        J_prev, J_prev_dt = self._history_snapshot
         wp.copy(J_prev, self.mass_J_prev)
-        wp.copy(has_prev, self.mass_has_prev)
+        wp.copy(J_prev_dt, self.mass_J_prev_dt)
 
     def restore_history(self) -> None:
         """Restore the history saved by :meth:`snapshot_history`."""
         if getattr(self, "_history_snapshot", None) is None:
             return
-        J_prev, has_prev = self._history_snapshot
+        J_prev, J_prev_dt = self._history_snapshot
         wp.copy(self.mass_J_prev, J_prev)
-        wp.copy(self.mass_has_prev, has_prev)
+        wp.copy(self.mass_J_prev_dt, J_prev_dt)
 
     def limited_np(self) -> np.ndarray:
         """Mask of the enforced tendons with range-limit rows."""

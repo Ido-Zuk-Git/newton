@@ -516,6 +516,24 @@ def _guyed_slider_speed(q, q_start, qd_start, armature=1.0):
     return qd_start * math.sqrt(inertia(1.0 + q_start) / inertia(1.0 + q))
 
 
+def test_tendon_armature_history_follows_a_changing_step(test, device):
+    """The spatial-tendon armature's dJ/dt spans the step its previous Jacobian was taken over.
+
+    After a long step, a short one must change the slider's speed by about the short step's share, as energy
+    conservation gives; a difference divided by the short step would apply the long step's correction in full.
+    """
+    mjcf = f"""<mujoco>{_HEAD}<worldbody><site name="w" pos="0 0 2.5"/>{_frame(_slider("m", "1 0 1", axis="1 0 0"))}
+    </worldbody><tendon><spatial armature="1"><site site="w"/><site site="m_s"/></spatial></tendon></mujoco>"""
+    for short_dt in (1.0e-3, 1.0e-6):
+        with test.subTest(short_dt=short_dt):
+            run = _Run(mjcf, device, qd={"m": 1.0}, iterations=8)
+            run.step(0.05, 1)
+            q_mid, qd_mid = run.q("m"), run.qd("m")
+            run.step(short_dt, 1)
+            expected = _guyed_slider_speed(run.q("m"), q_mid, qd_mid)
+            test.assertAlmostEqual(run.qd("m"), expected, delta=5.0e-5)
+
+
 def test_tendon_armature_history_restarts_on_reset(test, device):
     """A reset, or notify_state_changed, restarts the spatial-tendon armature dJ/dt history.
 
@@ -1318,6 +1336,7 @@ for _name in (
     "test_tendon_friction_follows_an_upper_only_limit_row",
     "test_tendon_spring_is_slack_inside_its_dead_band",
     "test_tendon_armature_history_restarts_on_reset",
+    "test_tendon_armature_history_follows_a_changing_step",
     "test_tendon_margin_and_routed_tendons_warn",
     "test_tendon_position_dampratio_is_critically_damped",
     "test_tendon_dampratio_inertia_is_taken_at_the_reference_pose",
