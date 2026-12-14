@@ -260,6 +260,7 @@ def test_defaults(test, device):
     test.assertIsNone(solver.joint_limit_activation_gap)
     test.assertFalse(solver.enable_joint_velocity_limits)
     test.assertEqual(solver.velocity_limit_activation_fraction, 0.0)
+    test.assertEqual(solver.velocity_limit_mode, "releasable")
     test.assertEqual(solver.articulation_constraint_max, 32)
     test.assertEqual(solver.free_body_constraint_max, 512)
     test.assertTrue(solver.warn_constraint_overflow)
@@ -277,6 +278,7 @@ def test_constructor_validates_options(test, device):
         ({"velocity_limit_activation_fraction": -0.1}, "velocity_limit_activation_fraction"),
         ({"velocity_limit_activation_fraction": 1.5}, "velocity_limit_activation_fraction"),
         ({"velocity_limit_activation_fraction": float("nan")}, "velocity_limit_activation_fraction"),
+        ({"velocity_limit_mode": "clamp"}, "velocity_limit_mode"),
         ({"articulation_constraint_max": 0}, "articulation_constraint_max"),
         ({"articulation_constraint_max": _DENSE_META_MAX_PARENT + 2}, "articulation_constraint_max"),
         ({"free_body_constraint_max": 0}, "free_body_constraint_max"),
@@ -871,7 +873,7 @@ def test_fuse_joint_velocity_limits_clamps_driven_dofs_without_rows(test, device
     num_links = 3
     qdot_max = 1.0
 
-    def run(fuse):
+    def run(fuse, velocity_limit_mode="releasable"):
         model = _build_chain_model(device, num_links=num_links, num_worlds=1)
         n = model.joint_dof_count
         model.joint_target_ke.assign(np.full(n, 200.0, dtype=np.float32))
@@ -883,6 +885,7 @@ def test_fuse_joint_velocity_limits_clamps_driven_dofs_without_rows(test, device
             drive_mode="rows",
             enable_joint_velocity_limits=True,
             fuse_joint_velocity_limits=fuse,
+            velocity_limit_mode=velocity_limit_mode,
             iterations=64,
             articulation_constraint_max=16,
             free_body_constraint_max=16,
@@ -899,11 +902,14 @@ def test_fuse_joint_velocity_limits_clamps_driven_dofs_without_rows(test, device
         return max_speed, int(solver._constraint_count.numpy()[0])
 
     fused_speed, fused_rows = run(True)
-    dedicated_speed, dedicated_rows = run(False)
-    # Both formulations are stateless passes at the end of each iteration and leave the
-    # same small Gauss-Seidel residual above the limit on a coupled chain.
-    test.assertLessEqual(fused_speed, dedicated_speed * 1.05)
+    stateless_speed, dedicated_rows = run(False, "stateless")
+    releasable_speed, _ = run(False)
+    # The fused clamp and stateless rows are both stateless passes at the end of each iteration
+    # and leave the same small Gauss-Seidel residual above the limit on a coupled chain.
+    test.assertLessEqual(fused_speed, stateless_speed * 1.05)
     test.assertLessEqual(fused_speed, qdot_max * 1.25)
+    # Releasable rows (the default) converge onto the limit.
+    test.assertLessEqual(releasable_speed, qdot_max * 1.001)
     # The fused clamp drops the two velocity-limit rows of every driven DOF; the drive and
     # position-limit rows remain.
     test.assertGreaterEqual(fused_rows, num_links)

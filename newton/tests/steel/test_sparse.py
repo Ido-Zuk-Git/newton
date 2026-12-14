@@ -1752,9 +1752,12 @@ def _mixed_problem():
 
 
 class TestSteelSparsePGS(unittest.TestCase):
-    @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
-    def test_cuda_free_velocity_limit_is_stateless(self):
-        """Clamp the free x velocity independently of an accelerated y contact in the same world."""
+    def _free_velocity_limit_sweep(self, *, stateless, nesterov_momentum):
+        """Sweep a free x velocity-limit row and a y contact in two worlds, both limits holding 3 N s on entry.
+
+        World 0 moves at -2 m/s along x (violated lower limit), world 1 at +2 m/s (inside the limit); both approach
+        the contact at 2 m/s. Returns the stored impulses and the velocity change.
+        """
         device = "cuda:0"
 
         def array(value, dtype=float):
@@ -1774,8 +1777,16 @@ class TestSteelSparsePGS(unittest.TestCase):
         velocity[:, 1] = -2.0
         impulses = array([[0.0, 3.0], [0.0, 3.0]])
         delta = wp.zeros((2, 6), device=device)
+        kernel = _get_pgs_solve_sparse_kernel(
+            1,
+            6,
+            6,
+            free_body_constraint_max=2,
+            nesterov_momentum=nesterov_momentum,
+            stateless_velocity_limits=stateless,
+        )
         wp.launch_tiled(
-            _get_pgs_solve_sparse_kernel(1, 6, 6, free_body_constraint_max=2, nesterov_momentum=True),
+            kernel,
             dim=[1],
             inputs=[
                 2,
@@ -1808,13 +1819,37 @@ class TestSteelSparsePGS(unittest.TestCase):
             block_dim=64,
             device=device,
         )
-        result = delta.numpy()
-        # Four unrelaxed projections halve the negative x velocity four times.
-        np.testing.assert_array_equal(impulses.numpy()[:, 1], [0.125, 0.0])
+        return impulses.numpy(), delta.numpy()
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
+    def test_cuda_free_velocity_limit_is_stateless(self):
+        """Clamp the free x velocity independently of an accelerated y contact in the same world (stateless mode)."""
+        impulses, result = self._free_velocity_limit_sweep(stateless=True, nesterov_momentum=True)
+        # Four unrelaxed projections halve the negative x velocity four times; the entry impulse is ignored.
+        np.testing.assert_array_equal(impulses[:, 1], [0.125, 0.0])
         np.testing.assert_array_equal(result[:, 0], [1.875, 0.0])
         np.testing.assert_array_equal(result[:, 2:], 0.0)
         self.assertEqual(result[0, 1], result[1, 1])
-        np.testing.assert_array_equal(impulses.numpy()[:, 0], result[:, 1])
+        np.testing.assert_array_equal(impulses[:, 0], result[:, 1])
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
+    def test_cuda_free_velocity_limit_releases_its_impulse(self):
+        """Accumulate a violated free velocity limit's impulse and release a satisfied one's, unrelaxed.
+
+        Each projection moves the row's impulse by half the residual speed (inverse diagonal 0.5, unit response):
+        world 0 adds impulse while its speed is below the limit, world 1 releases the 3 N s it holds while its speed
+        is inside the limit, so the two worlds mirror each other. With Nesterov momentum the stored impulses still
+        account for every x velocity change.
+        """
+        impulses, result = self._free_velocity_limit_sweep(stateless=False, nesterov_momentum=False)
+        np.testing.assert_array_equal(impulses[:, 1], [4.875, 1.125])
+        np.testing.assert_array_equal(result[:, 0], [1.875, -1.875])
+        np.testing.assert_array_equal(result[:, 2:], 0.0)
+        self.assertEqual(result[0, 1], result[1, 1])
+        impulses, result = self._free_velocity_limit_sweep(stateless=False, nesterov_momentum=True)
+        self.assertTrue(np.all(impulses[:, 1] >= 0.0))
+        np.testing.assert_allclose(result[:, 0], impulses[:, 1] - 3.0, atol=1.0e-6)
+        np.testing.assert_allclose(result[:, 1], impulses[:, 0], atol=1.0e-6)
 
     @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
     def test_cuda_free_patch_friction_pools_the_linked_normal_load(self):
