@@ -950,14 +950,16 @@ Differences from :class:`~newton.solvers.SolverMuJoCo`:
 - Not modeled: ``solref``/``solimp`` softening, force-space limit gains, the limit ``margin``
   (a nonzero margin warns), actuators with activation dynamics or a non-affine gain or bias
   (they warn and are ignored), and tendon equality constraints.
-- A tendon must move the DOFs of one articulation. Sites on the world or on kinematic bodies
-  are allowed; a tendon across two articulations warns and is ignored.
+- A tendon must move the DOFs of one articulation. Sites on the world, on bodies welded to the
+  world or on kinematic bodies are allowed; a tendon across two articulations warns and is ignored.
 
 After ``notify_model_changed`` with :attr:`~newton.ModelFlags.TENDON_PROPERTIES` or
 :attr:`~newton.ModelFlags.ACTUATOR_PROPERTIES` Steel re-derives its tendon tables, including a
 stiffness, damping, armature or actuator switched on from zero. A friction-loss row or mass
 term keeps its slot when its value returns to zero. Spring rest lengths also follow
-:attr:`~newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`. Three edits raise
+:attr:`~newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`. With an automatic ``springlength``
+on a tendon with stiffness, or a ``dampratio`` actuator, joint notifications read the model on
+the host, so issue them outside CUDA graph capture. Three edits raise
 :class:`NotImplementedError` and need a new solver: one that adds or removes limit or
 friction-loss rows; a limit range moved across twice its activation gap, which changes the rows
 it reserves; and mass terms added to an articulation whose mass matrix is diagonal or

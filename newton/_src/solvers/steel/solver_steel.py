@@ -5249,9 +5249,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         the model arrays are edited in place. A captured
         notification reads the arrays it was captured with; after replacing a model array,
         notify eagerly or recapture. Body notifications read ``body_flags`` on the host.
-        The positive-restitution check of sparse mass factors (with restitution enabled) and
-        the ``dampratio`` gains of tendon position actuators also read model data on the host, so
-        issue those notifications outside CUDA graph capture.
+        The positive-restitution check of sparse mass factors (with restitution enabled), the
+        ``dampratio`` gains of tendon position actuators and the automatic spring lengths of tendons
+        with stiffness also read model data on the host, so issue those notifications outside CUDA
+        graph capture.
 
         With ``enable_joint_friction``, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` on the host and
@@ -5320,7 +5321,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Fixed tendon lengths add sum(c * ref) for the joint references (mujoco:dof_ref), and the rest length of
             # a tendon spring with an automatic springlength is taken at the joints' rest pose (joint_rest_q).
             self._tendon.refresh_length_offset(self.model)
-            self._tendon.resolve_spring_lengths(self.model)
+            if self._tendon.auto_spring:
+                self._tendon.resolve_spring_lengths(self.model)
         if flags & (ModelFlags.TENDON_PROPERTIES | ModelFlags.ACTUATOR_PROPERTIES):
             self._refresh_tendon_plan()
         elif flags & (

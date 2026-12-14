@@ -12,7 +12,12 @@ import warp as wp
 
 import newton
 from newton.solvers import SolverMuJoCo, SolverSteel
-from newton.tests.unittest_utils import StdOutCapture, add_function_test, get_test_devices
+from newton.tests.unittest_utils import (
+    StdOutCapture,
+    add_function_test,
+    get_selected_cuda_test_devices,
+    get_test_devices,
+)
 
 G = 9.81
 _HEAD = (
@@ -1312,6 +1317,23 @@ def test_tendon_armature_switched_on_by_notify_under_propagation(test, device):
             np.testing.assert_allclose(run.state_0.joint_qd.numpy(), state_0.joint_qd.numpy(), atol=1.0e-5)
 
 
+def test_tendon_joint_notifications_are_capturable(test, device):
+    """Joint DOF and reference-pose notifications of a model with limited and explicit-length tendons capture."""
+    mjcf = f"""<mujoco>{_HEAD}<worldbody><site name="top" pos="0 0 2.5"/>
+      {_frame(_slider("m", "0 0 1") + _slider("n", "0.5 0 1"))}</worldbody><tendon>
+      <spatial limited="true" range="0 1.6"><site site="top"/><site site="m_s"/></spatial>
+      <fixed stiffness="10" springlength="0.1"><joint joint="n" coef="1"/></fixed></tendon></mujoco>"""
+    run = _Run(mjcf, device)
+    run.step(1.0e-3, 2)
+    flags = newton.ModelFlags.JOINT_DOF_PROPERTIES | newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
+    run.solver.notify_model_changed(flags)
+    with wp.ScopedCapture(device) as capture:
+        run.solver.notify_model_changed(flags)
+        run.solver.step(run.state_0, run.state_1, run.control, None, 1.0e-3)
+    wp.capture_launch(capture.graph)
+    test.assertTrue(np.isfinite(run.state_1.joint_q.numpy()).all())
+
+
 class TestSteelTendon(unittest.TestCase):
     pass
 
@@ -1364,6 +1386,12 @@ for _name in (
     "test_tendon_armature_switched_on_by_notify_under_propagation",
 ):
     add_function_test(TestSteelTendon, _name, globals()[_name], devices=get_test_devices())
+add_function_test(
+    TestSteelTendon,
+    "test_tendon_joint_notifications_are_capturable",
+    test_tendon_joint_notifications_are_capturable,
+    devices=get_selected_cuda_test_devices(),
+)
 # The dropped rows print the device-side overflow warning, which the test captures itself.
 add_function_test(
     TestSteelTendon,

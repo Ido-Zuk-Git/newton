@@ -1618,6 +1618,7 @@ class TendonPlan:
         self.biasprm = None
         self.mass_order: dict[int, tuple] = {}
         self.mass_term = None
+        self.auto_spring = False
 
     @classmethod
     def build(
@@ -1785,6 +1786,8 @@ class TendonPlan:
         plan.flags_np = flags
         plan.range_np = trange
         plan.springlength_np = springlength
+        # Only a stiff tendon reads its rest band; a stiffness edit rebuilds the plan.
+        plan.auto_spring = bool(np.any((art >= 0) & (springlength[:, 0] == -1.0) & (stiffness > 0.0)))
         plan.mass_np = has_mass & (art >= 0)
         plan._paths = (ttype, joint_adr, joint_num, tjoint, wrap_adr, wrap_num, wrap_type, wrap_shape)
         plan.art = wp.array(art, dtype=wp.int32, device=device)
