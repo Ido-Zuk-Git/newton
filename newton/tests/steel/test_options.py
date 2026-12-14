@@ -4,10 +4,12 @@
 """Solver-wide options, global worlds, target layouts and the private API surface of SolverSteel."""
 
 import ast
+import functools
 import inspect
 import re
 import typing
 import unittest
+import unittest.mock
 import warnings
 from pathlib import Path
 
@@ -15,6 +17,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_FRICTION
 from newton._src.solvers.steel.solver_steel import _ConstructionOption, _StepOption
 from newton.solvers import SolverSteel
 from newton.tests.steel._fixtures import (
@@ -29,7 +32,7 @@ from newton.tests.steel._fixtures import (
     steel_mode_options,
 )
 from newton.tests.steel._fixtures import run_fixture as run_compliance_fixture
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices, requires
 
 
 def _assert_bitwise(test, a, b, label):
@@ -119,6 +122,7 @@ def test_angular_damping_follows_in_place_edits(test, device):
     test.assertEqual(float(state_in.joint_qd.numpy()[5]), 0.0)
 
 
+@requires("pxr.Usd")
 def test_physx_attributes_import_from_usd_and_are_read_every_step(test, device):
     """Import the PhysX body and collision USD attributes into the steel namespace, and step with replaced arrays."""
     from pxr import Sdf, Usd, UsdGeom, UsdPhysics
@@ -152,8 +156,16 @@ def test_physx_attributes_import_from_usd_and_are_read_every_step(test, device):
     np.testing.assert_allclose(model.steel.rigid_body_max_angular_velocity.numpy(), [0.5 * np.pi], rtol=1.0e-6)
     np.testing.assert_allclose(model.steel.rigid_body_max_depenetration_velocity.numpy(), [1.5])
     np.testing.assert_allclose(model.steel.min_torsional_patch_radius.numpy(), [0.004])
+    # The radius selects torsional friction of strength mu * r in every solver
+    np.testing.assert_array_equal(
+        model.shape_material_friction_mode.numpy(), [newton.ShapeFrictionMode.SLIDING_TORSIONAL]
+    )
+    np.testing.assert_allclose(
+        model.shape_material_mu_torsional.numpy(), model.shape_material_mu.numpy() * 0.004, rtol=1.0e-6
+    )
     # Contact torsion is CUDA-only; this check covers the body attributes.
     model.steel.min_torsional_patch_radius.zero_()
+    model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING))
 
     solver = SolverSteel(model)
     model.steel.rigid_body_angular_damping = wp.zeros(1, dtype=wp.float32, device=device)
@@ -353,6 +365,213 @@ def test_friction_switches_validate_their_values(test, device):
     for value in (-0.5, float("nan"), float("inf")):
         with test.subTest(scale=value), test.assertRaisesRegex(ValueError, "contact_friction_scale"):
             SolverSteel(model, contact_friction_scale=value)
+
+
+def _friction_row_mu(solver):
+    """Return the friction coefficient of every active friction row of each row family."""
+    families = [
+        (solver._constraint_count, solver._row_type, solver._row_mu),
+        (solver._mf_constraint_count, solver._mf_row_type, solver._mf_row_mu),
+    ]
+    if solver._propagation_active:
+        families.append(
+            (solver._propagation_constraint_count, solver._propagation_row_type, solver._propagation_row_mu)
+        )
+    values = []
+    for count_array, type_array, mu_array in families:
+        row_type, mu = type_array.numpy(), mu_array.numpy()
+        for world, rows in enumerate(count_array.numpy()):
+            values.append(mu[world, :rows][row_type[world, :rows] == PGS_CONSTRAINT_TYPE_FRICTION])
+    return np.concatenate(values)
+
+
+def _build_hovering_box(device, mu):
+    """Build a free box sliding 2 mm above the ground without gravity, so its contacts carry no normal load."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.default_shape_cfg.mu = mu
+    builder.default_shape_cfg.gap = 0.01
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.102), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    return builder.finalize(device=device)
+
+
+def test_pair_friction_mean_stays_finite(test, device):
+    """Average two coefficients whose float32 sum overflows into a finite pair coefficient on every route.
+
+    Loaded contacts brake the sliding boxes, and unloaded contacts carry no friction impulse.
+    """
+    mu = 3.0e38
+    for label, options in _solves(device):
+        with test.subTest(solve=label):
+            solver, _, joint_qd, friction = _run(
+                _build_contact_scene(device, mu=mu), init=_set_box_velocities, steps=4, **options
+            )
+            row_mu = _friction_row_mu(solver)
+            test.assertGreater(row_mu.size, 0)
+            test.assertTrue(np.isfinite(row_mu).all(), label)
+            # Friction anchors split a contact's coefficient between their rows.
+            test.assertEqual(row_mu.max(), np.float32(mu), label)
+            test.assertTrue(all(np.isfinite(f).all() for f in friction), label)
+            starts = solver.model.joint_qd_start.numpy()
+            sliding = [starts[j] for j, t in enumerate(solver.model.joint_type.numpy()) if t == newton.JointType.FREE]
+            # Sliding at mu = 0.6 keeps more than 1.3 m/s over these steps.
+            test.assertLess(float(np.abs(joint_qd[sliding]).max()), 1.0, label)
+            solver, _, joint_qd, friction = _run(
+                _build_hovering_box(device, mu), init=_set_box_velocities, steps=4, **options
+            )
+            test.assertGreater(_friction_row_mu(solver).size, 0, label)
+            test.assertTrue(all(np.all(f == 0.0) for f in friction), label)
+            test.assertEqual(joint_qd[0], np.float32(1.5), label)
+
+
+def test_scaled_friction_overflow_is_rejected(test, device):
+    """Reject a shape coefficient that is not finite after the friction scale, at construction and on notify."""
+    pattern = r"shape_material_mu \* contact_friction_scale is not finite for shape 0"
+    with test.assertRaisesRegex(ValueError, pattern):
+        SolverSteel(_build_contact_scene(device, mu=3.0e38), contact_friction_scale=2.0)
+    model = _build_contact_scene(device)
+    solver = SolverSteel(model, contact_friction_scale=2.0)
+    for mu in (3.0e38, float("inf")):
+        model.shape_material_mu.fill_(mu)
+        with test.subTest(mu=mu):
+            with test.assertRaisesRegex(ValueError, pattern):
+                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+            np.testing.assert_array_equal(solver._shape_mu.numpy()[: model.shape_count], 0.0)
+            with test.assertRaisesRegex(RuntimeError, pattern):
+                solver.check_constraint_capacity()
+    # A reset while a coefficient is still flagged keeps its worlds reported.
+    solver.reset(model.state())
+    model.shape_material_mu.fill_(0.6)
+    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    np.testing.assert_allclose(solver._shape_mu.numpy()[: model.shape_count], 1.2, rtol=1.0e-7)
+    with test.assertRaisesRegex(RuntimeError, r"scaled shape friction was not finite in worlds \[0, 1\]"):
+        solver.check_constraint_capacity()
+    solver.reset(model.state())
+    solver.check_constraint_capacity()
+
+
+def test_rejected_shape_friction_is_reported_until_its_worlds_reset(test, device):
+    """Report the worlds of a rejected shape after valid coefficients return, until a reset selects them."""
+    static = newton.ModelBuilder()
+    for _ in range(2):
+        static.begin_world()
+        static.add_ground_plane()
+        static.end_world()
+    # The second model has no articulations, so its reset takes a separate path.
+    for model in (_build_contact_scene(device), static.finalize(device=device)):
+        solver = SolverSteel(model)
+        state = model.state()
+        shape = int(np.flatnonzero(model.shape_world.numpy() == 1)[0])
+        mu = model.shape_material_mu.numpy()
+        mu[shape] = np.inf
+        model.shape_material_mu.assign(mu)
+        with test.assertRaisesRegex(ValueError, f"not finite for shape {shape}"):
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        model.shape_material_mu.fill_(0.6)
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        for selected in ([True, False, True], [False, True, False]):
+            with test.assertRaisesRegex(RuntimeError, r"not finite in worlds \[1\]"):
+                solver.check_constraint_capacity()
+            solver.reset(state, world_mask=wp.array(selected, dtype=wp.bool, device=device))
+        solver.check_constraint_capacity()
+
+    # A global shape collides in every world.
+    scene = newton.ModelBuilder()
+    scene.add_shape_box(scene.add_body(), hx=0.1, hy=0.1, hz=0.1)
+    builder = newton.ModelBuilder()
+    builder.replicate(scene, 2)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model)
+    shape = model.shape_count - 1
+    test.assertEqual(int(model.shape_world.numpy()[shape]), -1)
+    mu = model.shape_material_mu.numpy()
+    mu[shape] = np.inf
+    model.shape_material_mu.assign(mu)
+    with test.assertRaisesRegex(ValueError, f"not finite for shape {shape}"):
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    model.shape_material_mu.fill_(0.6)
+    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    with test.assertRaisesRegex(RuntimeError, r"not finite in worlds \[0, 1, -1\]"):
+        solver.check_constraint_capacity()
+    solver.reset(model.state(), world_mask=wp.array([True, True, False], dtype=wp.bool, device=device))
+    with test.assertRaisesRegex(RuntimeError, r"not finite in worlds \[-1\]"):
+        solver.check_constraint_capacity()
+    solver.reset(model.state())
+    solver.check_constraint_capacity()
+
+
+def _check_rejection_outlives_valid_steps(test, device, capture):
+    """Step with overflowing coefficients, then twice with valid ones, and expect the check to report it until reset."""
+    model = _build_contact_scene(device)
+    solver = SolverSteel(model, contact_friction_scale=2.0)
+    state_in, state_out = model.state(), model.state()
+    _set_box_velocities(model, state_in)
+    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", reduce_contacts=False)
+    contacts = pipeline.contacts()
+    control = model.control()
+
+    def step():
+        try:
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        except ValueError:
+            test.assertFalse(capture)
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, control, contacts, DT)
+        state_in.assign(state_out)
+
+    step()
+    advance = step
+    if capture:
+        with wp.ScopedCapture(device) as scoped:
+            step()
+        advance = functools.partial(wp.capture_launch, scoped.graph)
+    model.shape_material_mu.fill_(3.0e38)
+    advance()
+    model.shape_material_mu.fill_(0.6)
+    advance()
+    advance()
+    with test.assertRaisesRegex(RuntimeError, r"not finite in worlds \[0, 1\]"):
+        solver.check_constraint_capacity()
+    solver.reset(state_in)
+    solver.check_constraint_capacity()
+
+
+def test_rejected_shape_friction_outlives_valid_steps(test, device):
+    """Report an eager step with rejected coefficients after later valid notifications and steps."""
+    _check_rejection_outlives_valid_steps(test, device, capture=False)
+
+
+def test_rejected_shape_friction_outlives_valid_replays(test, device):
+    """Report a replay with rejected coefficients after later valid replays."""
+    _check_rejection_outlives_valid_steps(test, device, capture=True)
+
+
+def test_captured_scaled_friction_overflow_is_reported(test, device):
+    """Report a captured notification's overflowing coefficient through check_constraint_capacity until a valid one."""
+    model = _build_contact_scene(device)
+    solver = SolverSteel(model, contact_friction_scale=2.0)
+    with wp.ScopedCapture(device) as capture:
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    model.shape_material_mu.fill_(3.0e38)
+    wp.capture_launch(capture.graph)
+    pattern = r"shape_material_mu \* contact_friction_scale is not finite for shape 0"
+    for _ in range(2):
+        with test.assertRaisesRegex(RuntimeError, pattern):
+            solver.check_constraint_capacity()
+    np.testing.assert_array_equal(solver._shape_mu.numpy()[: model.shape_count], 0.0)
+    # A reset leaves the materials as they are, so the error stays.
+    solver.reset(model.state())
+    with test.assertRaisesRegex(RuntimeError, pattern):
+        solver.check_constraint_capacity()
+    model.shape_material_mu.fill_(0.6)
+    wp.capture_launch(capture.graph)
+    np.testing.assert_allclose(solver._shape_mu.numpy()[: model.shape_count], 1.2, rtol=1.0e-7)
+    with test.assertRaisesRegex(RuntimeError, r"scaled shape friction was not finite in worlds \[0, 1\]"):
+        solver.check_constraint_capacity()
+    solver.reset(model.state())
+    solver.check_constraint_capacity()
 
 
 def _friction_start_runs(device):
@@ -555,6 +774,12 @@ for _cls, _fn, _devices in (
     (TestSteelFrictionOptions, test_contact_friction_scale_matches_scaled_materials, get_test_devices()),
     (TestSteelFrictionOptions, test_contact_friction_scale_applies_to_notified_materials, get_test_devices()),
     (TestSteelFrictionOptions, test_friction_switches_validate_their_values, get_test_devices()),
+    (TestSteelFrictionOptions, test_pair_friction_mean_stays_finite, get_test_devices()),
+    (TestSteelFrictionOptions, test_scaled_friction_overflow_is_rejected, get_test_devices()),
+    (TestSteelFrictionOptions, test_rejected_shape_friction_is_reported_until_its_worlds_reset, get_test_devices()),
+    (TestSteelFrictionOptions, test_rejected_shape_friction_outlives_valid_steps, get_test_devices()),
+    (TestSteelFrictionOptions, test_rejected_shape_friction_outlives_valid_replays, get_cuda_test_devices()),
+    (TestSteelFrictionOptions, test_captured_scaled_friction_overflow_is_reported, get_cuda_test_devices()),
     (TestSteelFrictionOptions, test_friction_position_iterations_gate_every_solve_path, get_test_devices()),
     (TestSteelFrictionOptions, test_friction_position_iterations_validate_their_value, get_test_devices()),
     (TestSteelFrictionOptions, test_velocity_iterations_always_solve_friction, get_cuda_test_devices()),
@@ -713,7 +938,7 @@ def _construct(test, model, expect_warning, **kwargs):
     """Construct the solver, requiring exactly the unsolvable-global-contact warning or no warning."""
     if expect_warning:
         return _expect_one_warning(
-            test, newton.exceptions.NewtonWarning, _UNSOLVABLE_GLOBAL_WARNING, lambda: SolverSteel(model, **kwargs)
+            test, newton.NewtonWarning, _UNSOLVABLE_GLOBAL_WARNING, lambda: SolverSteel(model, **kwargs)
         )
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -1164,10 +1389,8 @@ class TestSteelSolveModeOptions(unittest.TestCase):
         )
         for kwargs, message, expected in deprecated:
             with self.subTest(**kwargs):
-                with self.assertWarnsRegex(newton.exceptions.NewtonDeprecationWarning, re.escape(message)) as caught:
-                    warnings.filterwarnings(
-                        "ignore", message=_CPU_COLORED_WARNING, category=newton.exceptions.NewtonWarning
-                    )
+                with self.assertWarnsRegex(newton.NewtonDeprecationWarning, re.escape(message)) as caught:
+                    warnings.filterwarnings("ignore", message=_CPU_COLORED_WARNING, category=newton.NewtonWarning)
                     solver = SolverSteel(model, **kwargs)
                 self.assertEqual(Path(caught.filename).resolve(), Path(__file__).resolve())
                 self.assertEqual((solver.solve_mode, solver.articulated_contact_response), expected)
@@ -1176,38 +1399,35 @@ class TestSteelSolveModeOptions(unittest.TestCase):
         """Expose the normalized pair without warnings and reject unknown values and an unsupported pair."""
         model, _ = _build_plane_model("cpu", separation=0.0, restitution=0.0)
         with warnings.catch_warnings():
-            warnings.simplefilter("error", newton.exceptions.NewtonDeprecationWarning)
-            warnings.filterwarnings("ignore", message=_CPU_COLORED_WARNING, category=newton.exceptions.NewtonWarning)
+            warnings.simplefilter("error", newton.NewtonDeprecationWarning)
+            warnings.filterwarnings("ignore", message=_CPU_COLORED_WARNING, category=newton.NewtonWarning)
             solver = SolverSteel(model)
             self.assertEqual((solver.solve_mode, solver.articulated_contact_response), ("serial", "immediate"))
             solver = SolverSteel(model, solve_mode="colored", articulated_contact_response="propagation")
             self.assertEqual((solver.solve_mode, solver.articulated_contact_response), ("colored", "propagation"))
-        with self.assertRaisesRegex(ValueError, re.escape("requires articulated_contact_response='propagation'")):
+        with self.assertRaisesRegex(ValueError, "requires a CUDA device"):
             SolverSteel(model, solve_mode="colored", articulated_contact_response="immediate")
         with self.assertRaisesRegex(ValueError, "solve_mode must be 'serial' or 'colored'"):
             SolverSteel(model, solve_mode="dense")
         with self.assertRaisesRegex(ValueError, "articulated_contact_response must be 'immediate' or 'propagation'"):
             SolverSteel(model, articulated_contact_response="colored")
 
-    def test_nesterov_momentum_is_an_opt_in_serial_immediate_option(self):
-        """Offer nesterov_momentum off by default, read-only, and only with the serial immediate interleaved sweep."""
+    def test_nesterov_momentum_is_a_construction_option(self):
+        """Keep Nesterov momentum device-dependent and read-only after construction."""
         parameter = inspect.signature(SolverSteel.__init__).parameters["nesterov_momentum"]
-        self.assertIs(parameter.default, False)
+        self.assertIsNone(parameter.default)
         self.assertIsInstance(SolverSteel.nesterov_momentum, _ConstructionOption)
         model, _ = _build_plane_model("cpu", separation=0.0, restitution=0.0)
         solver = SolverSteel(model)
         self.assertFalse(solver.nesterov_momentum)
         with self.assertRaises(AttributeError):
             solver.nesterov_momentum = True
-        for options in ({"articulated_contact_response": "propagation"}, {"row_schedule": "contact_then_internal"}):
-            with self.subTest(**options), self.assertRaisesRegex(ValueError, "nesterov_momentum requires"):
-                SolverSteel(model, nesterov_momentum=True, **options)
 
     def test_colored_sleeping_requires_cuda(self):
         """On CPU the colored mode runs the serial propagation sweep, so sleeping with it names CUDA, not the mode."""
         model = _floor_model("cpu", "static")
         with warnings.catch_warnings(), self.assertRaisesRegex(NotImplementedError, "requires CUDA"):
-            warnings.filterwarnings("ignore", message=_CPU_COLORED_WARNING, category=newton.exceptions.NewtonWarning)
+            warnings.filterwarnings("ignore", message=_CPU_COLORED_WARNING, category=newton.NewtonWarning)
             SolverSteel(model, solve_mode="colored", articulated_contact_response="propagation", enable_sleeping=True)
 
 
@@ -1250,9 +1470,11 @@ class TestSteelPrivateApi(unittest.TestCase):
         default to the values that leave the model's per-body and per-shape properties in charge.
         """
         parameters = inspect.signature(SolverSteel.__init__).parameters
-        for opt_in in ("enable_joint_limits", "enable_joint_friction", "contact_compliance"):
+        for opt_in in ("enable_joint_friction", "contact_compliance"):
             with self.subTest(opt_in=opt_in):
                 self.assertIs(parameters[opt_in].default, False)
+        # None ignores joint limits like False, and warns about finite ones.
+        self.assertIsNone(parameters["enable_joint_limits"].default)
         self.assertEqual(parameters["friction_mode"].default, "fixed_normal")
         self.assertIn(".. experimental::", SolverSteel.__doc__)
         for option, default in (
@@ -1322,9 +1544,7 @@ class TestSteelPrivateApi(unittest.TestCase):
                 mode.NOT_GUARANTEED,
             )
             wp.config.deterministic = mode.GPU_TO_GPU
-            with self.assertWarnsRegex(
-                newton.exceptions.NewtonWarning, "is GPU_TO_GPU; .* supports at most RUN_TO_RUN"
-            ):
+            with self.assertWarnsRegex(newton.NewtonWarning, "is GPU_TO_GPU; .* supports at most RUN_TO_RUN"):
                 self.assertEqual(SolverSteel(model).deterministic, mode.RUN_TO_RUN)
             if cuda_model is not None:
                 wp.config.deterministic = mode.RUN_TO_RUN
@@ -1376,15 +1596,6 @@ class TestSteelPrivateApi(unittest.TestCase):
         for path in sorted(_PACKAGE_DIR.glob("*.py")):
             with self.subTest(file=path.name):
                 self.assertIsNone(pattern.search(path.read_text(encoding="utf-8").replace(profiling, "")))
-
-    def test_prescribed_response_is_not_a_public_execution_knob(self):
-        """Select the kinematic-body response internally, not through a constructor option."""
-        init_method = self.solver_methods["__init__"]
-        parameters = {
-            argument.arg
-            for argument in [*init_method.args.posonlyargs, *init_method.args.args, *init_method.args.kwonlyargs]
-        }
-        self.assertNotIn("exclude_fully_kinematic_free_articulations", parameters)
 
     def test_kernel_factories_are_private_cached_functions(self):
         """Keep the size-specialized kernel factories private, cached and keyed by device architecture."""
@@ -1469,6 +1680,176 @@ add_function_test(
     TestSteelReuseKinematicsOption,
     "test_reuse_kinematics_defaults_off_and_publishes_eval_fk_state",
     test_reuse_kinematics_defaults_off_and_publishes_eval_fk_state,
+    devices=get_test_devices(),
+)
+
+
+def test_cfm_damps_the_sweep_and_keeps_its_solution(test, device):
+    """Scale a limit row's step by ``A / (A + cfm)`` and converge to the same rigid stop for any cfm."""
+    inertia = 0.5
+    response = 1.0 / inertia
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * inertia))
+    joint = builder.add_joint_revolute(-1, link, axis=(0.0, 1.0, 0.0), limit_lower=-1.0, limit_upper=0.0, armature=0.0)
+    builder.add_articulation([joint])
+    model = builder.finalize(device=device)
+    qd0 = 2.0
+
+    def end_speed(cfm, iterations):
+        solver = SolverSteel(model, cfm=cfm, iterations=iterations, enable_joint_limits=True)
+        state_0, state_1 = model.state(), model.state()
+        state_0.joint_qd.assign([qd0])
+        solver.step(state_0, state_1, model.control(), None, DT)
+        return float(state_1.joint_qd.numpy()[0])
+
+    # One sweep at the limit (phi = 0) leaves cfm / (A + cfm) of the approach speed.
+    test.assertAlmostEqual(end_speed(response, 1), 0.5 * qd0, delta=1.0e-5)
+    test.assertAlmostEqual(end_speed(3.0 * response, 1), 0.75 * qd0, delta=1.0e-5)
+    test.assertAlmostEqual(end_speed(1.0e-7, 1), 0.0, delta=1.0e-5)
+    # The converged sweep stops the joint whatever cfm is; a softening cfm would leave cfm * lambda.
+    test.assertAlmostEqual(end_speed(3.0 * response, 64), 0.0, delta=1.0e-5)
+
+
+def test_cfm_scales_a_regularized_contact_penetration(test, device):
+    """Scale the resting penetration of a regularized contact by ``(A + cfm) / A``."""
+    g, beta, dt = 0.5, 0.2, 1.0 / 240.0
+    penetration = {}
+    for cfm in (0.0, 1.0):
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        body = builder.add_body(
+            xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3) * 0.004)
+        )
+        builder.add_shape_sphere(body, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0))
+        model = builder.finalize(device=device)
+        solver = SolverSteel(model, cfm=cfm, baumgarte=beta, contact_regularization=g, iterations=64)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        for _ in range(240):
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, dt)
+            state_0, state_1 = state_1, state_0
+        penetration[cfm] = 0.1 - float(state_0.body_q.numpy()[0, 2])
+    # One row through the COM of a 1 kg body: A = 1, and the row settles at g (A + cfm) m |gravity| dt^2 / beta.
+    expected = g * 9.81 * dt * dt / beta
+    test.assertAlmostEqual(penetration[0.0], expected, delta=0.03 * expected)
+    test.assertAlmostEqual(penetration[1.0], 2.0 * expected, delta=0.03 * expected)
+
+
+class TestSteelCfmOption(unittest.TestCase):
+    """What the ``cfm`` option changes in the Gauss-Seidel sweep."""
+
+
+add_function_test(
+    TestSteelCfmOption,
+    "test_cfm_damps_the_sweep_and_keeps_its_solution",
+    test_cfm_damps_the_sweep_and_keeps_its_solution,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelCfmOption,
+    "test_cfm_scales_a_regularized_contact_penetration",
+    test_cfm_scales_a_regularized_contact_penetration,
+    devices=get_test_devices(),
+)
+
+
+def test_eager_shape_notify_single_status_readback(test: unittest.TestCase, device):
+    """Eager shape notifications validate on device with at most one small status readback."""
+    vb0 = newton.ModelBuilder()
+    b0 = vb0.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+    vb0.add_shape_box(body=b0, hx=0.05, hy=0.05, hz=0.05)
+
+    vb1 = newton.ModelBuilder()
+    b1 = vb1.add_body(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.02))
+    vb1.add_shape_box(body=b1, hx=0.06, hy=0.04, hz=0.04)
+    vb1.add_shape_sphere(body=b1, radius=0.03)
+
+    world = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(world)
+    world.add_ground_plane()
+    slot = world.add_body(xform=wp.transform((0.0, 0.0, 0.2), wp.quat_identity()))
+    world.add_body_variants(slot, [vb0, vb1], initial=0)
+
+    builder = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(builder)
+    builder.replicate(world, 8)
+    model = builder.finalize(device=device)
+
+    is_cuda = wp.get_device(device).is_cuda
+    configs = ({}, {"free_rigid_torsional_friction": 0.01}) if is_cuda else ({},)
+    orig_numpy = wp.array.numpy
+    for solver_kwargs in configs:
+        solver = SolverSteel(model, iterations=4, **solver_kwargs)
+        sel = wp.array(np.ones(8, dtype=np.int32), dtype=wp.int32, device=device)
+        flags = model.select_body_variants(sel)
+
+        sync_sizes: list[int] = []
+
+        def _counting_numpy(arr, *args, _sizes=sync_sizes, **kwargs):
+            _sizes.append(int(arr.size))
+            return orig_numpy(arr, *args, **kwargs)
+
+        with unittest.mock.patch.object(wp.array, "numpy", _counting_numpy):
+            solver.notify_model_changed(flags)
+
+        test.assertLessEqual(len(sync_sizes), 1, f"Expected <=1 host sync, got {sync_sizes} ({solver_kwargs})")
+        test.assertTrue(
+            all(sz < model.shape_count for sz in sync_sizes),
+            f"Full-shape host copy detected: {sync_sizes} vs shape_count={model.shape_count}",
+        )
+
+    # Error & warning semantics remain intact on eager notifications.
+    solver_default = SolverSteel(model, iterations=4)
+    solver_torsion = SolverSteel(model, iterations=4, free_rigid_torsional_friction=0.01) if is_cuda else None
+
+    orig_mu = model.shape_material_mu.numpy().copy()
+    bad_mu = orig_mu.copy()
+    bad_mu[0] = np.inf
+    model.shape_material_mu.assign(bad_mu)
+    with test.assertRaisesRegex(ValueError, "shape_material_mu"):
+        solver_default.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    model.shape_material_mu.assign(orig_mu)
+
+    orig_mode = model.shape_material_friction_mode.numpy().copy()
+    if solver_torsion is not None:
+        bad_mode = orig_mode.copy()
+        bad_mode[0] = 2  # Invalid ShapeFrictionMode (torsional bit without sliding bit)
+        model.shape_material_friction_mode.assign(bad_mode)
+        with test.assertRaisesRegex(ValueError, "ShapeFrictionMode"):
+            solver_torsion.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+    warn_mode = orig_mode.copy()
+    warn_mode[1] = int(newton.ShapeFrictionMode.SLIDING_ROLLING)
+    model.shape_material_friction_mode.assign(warn_mode)
+    with test.assertWarns(newton.NewtonWarning):
+        solver_default.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    model.shape_material_friction_mode.assign(orig_mode)
+
+    orig_adh = model.steel.adhesion.numpy().copy()
+    bad_adh = orig_adh.copy()
+    bad_adh[0] = -1.0
+    model.steel.adhesion.assign(bad_adh)
+    with test.assertRaisesRegex(ValueError, "steel:adhesion"):
+        solver_default.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+    pos_adh = orig_adh.copy()
+    pos_adh[0] = 1.0
+    model.steel.adhesion.assign(pos_adh)
+    with test.assertWarns(newton.NewtonWarning):
+        solver_default.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    model.steel.adhesion.assign(orig_adh)
+
+
+class TestSteelNotifyGpuValidation(unittest.TestCase):
+    """Eager shape notifications validate on device with a single compact status readback."""
+
+
+add_function_test(
+    TestSteelNotifyGpuValidation,
+    "test_eager_shape_notify_single_status_readback",
+    test_eager_shape_notify_single_status_readback,
     devices=get_test_devices(),
 )
 

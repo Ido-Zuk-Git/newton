@@ -241,6 +241,11 @@ While :meth:`~newton.ModelBuilder.begin_world` and :meth:`~newton.ModelBuilder.e
    offsets (e.g. ``viewer.set_world_offsets()``) while keeping ``spacing=(0, 0, 0)`` so that all
    worlds remain at the origin in the physics simulation.
 
+Add global entities, such as the ground plane below, before calling :meth:`~newton.ModelBuilder.replicate`, and set
+attribute values shared by all copies on the source builder (``arm``). Adding entities or accessing per-entity
+attributes afterward converts each attribute it touches to a Python list, which slows down model building. Values that
+differ between copies must still be set on ``scene`` after replication.
+
 .. testcode::
 
    import newton
@@ -375,6 +380,29 @@ objects accept the final entry as a no-op.
    deprecation period. It selects local worlds only and leaves global entities
    unselected.
 
+.. _Per-world attributes:
+
+Per-World Attributes
+--------------------
+
+Arrays with :attr:`Model.AttributeFrequency.WORLD <newton.Model.AttributeFrequency.WORLD>`
+frequency, such as per-world custom attributes and solver observables, use the
+same layout as reset masks: shape ``(world_count + 1,)``, with entries
+``[0, world_count)`` for local worlds and the final entry for global world
+``-1``. Global world ``-1`` is never an alias of world ``0``, so kernels can
+index these arrays directly with an entity's world index: Warp wraps ``-1`` to
+the final entry. Builder values use the same keys: values authored or imported
+outside a world context belong to key ``-1``. Like the builder's gravity, the
+global value is also the default of local worlds without their own value, unless
+the attribute stores references; other unset entries hold the attribute default.
+Merging a builder with :meth:`~newton.ModelBuilder.add_builder`,
+:meth:`~newton.ModelBuilder.add_world`, or :meth:`~newton.ModelBuilder.replicate`
+places all its entities in one world, so the source's explicit values must agree;
+different values raise :class:`ValueError`. The destination entry takes the agreed
+value, or else the attribute default. Consumers without global entities may ignore the final
+entry; a single :class:`~newton.solvers.SolverMuJoCo` world reads world ``0``
+options when that world owns bodies or flex particles and global options otherwise.
+
 .. _Per-world gravity:
 
 Per-World Gravity
@@ -388,9 +416,10 @@ or modified at runtime via :meth:`~newton.Model.set_gravity`:
 The builder's :attr:`~newton.ModelBuilder.gravity` is the default for new local worlds and the
 dedicated gravity for global entities (world index ``-1``). The final element of
 :attr:`~newton.Model.gravity` stores this global gravity, so the array has shape
-``(world_count + 1,)`` and ``vec3`` elements when the builder contains explicit local
-worlds. Legacy implicit single-world models retain one shared entry with shape ``(1,)``;
-updates for world ``0`` therefore continue to affect their global entities.
+``(world_count + 1,)`` and ``vec3`` elements. Global world ``-1`` is distinct from world
+``0``, also in models built without :meth:`~newton.ModelBuilder.begin_world`, whose
+entities all belong to the global world: change their gravity with ``world=-1`` or by
+passing a single vector for every world.
 
 .. testcode::
 
@@ -473,8 +502,9 @@ model memory grows with the catalog size plus the rows of all worlds, not with t
 
 A row takes everything authored on the variant shape it holds: geometry, the collision data derived
 from it, flags, color, opacity, materials, and model-assigned shape custom attributes. Apply domain
-randomization after selecting. A row keeps its label, world, collision group, and filter pairs, so
-the i-th colliders of all variants must share a collision group. Empty rows have
+randomization after selecting. A row keeps its label, world, collision group, friction mode, and
+filter pairs, so the i-th colliders of all variants must share a collision group and a
+:attr:`~newton.ModelBuilder.ShapeConfig.friction_mode`. Empty rows have
 their collision and visibility flags cleared. Shapes added to the body directly stay in place for
 every variant.
 
@@ -485,13 +515,12 @@ select. Current limitations:
   ``SolverMuJoCo`` requires ``use_mujoco_contacts=False``, ``SolverKamino`` requires
   ``use_collision_detector=False``, and ``SolverImplicitMPM`` is unsupported. ``SolverMuJoCo``
   compiles one geom layout for all worlds, so construct it before selecting different variants per
-  world. It follows per-world ``solref``, ``solimp``, ``solmix``, and friction after a selection, but
+  world. It follows per-world ``solref``, ``solimp``, and friction after a selection, but
   ``condim`` and ``priority`` stay as compiled, all worlds use world 0's site sizes, spatial tendons
-  cannot wrap around variant shapes, and its MuJoCo viewer is unavailable.
+  cannot wrap around variant shapes, and MuJoCo's viewer does not follow selections.
 - Variant shapes cannot be planes, heightfields, Gaussians, or hydroelastic shapes.
 - :class:`~newton.sensors.SensorCamera` and :func:`~newton.intersect_ray` follow selections after
-  the next :meth:`~newton.Model.bvh_refit_shapes`. The deprecated ``SensorTiledCamera`` raises for
-  models with variants.
+  the next :meth:`~newton.Model.bvh_refit_shapes`.
 - ``ViewerGL``, ``ViewerViser``, and ``ViewerNull`` follow selections through
   :meth:`~newton.viewer.ViewerBase.notify_model_changed`; ``ViewerUSD``, ``ViewerRerun``,
   ``ViewerFile``, and ``ViewerRTX`` raise :class:`NotImplementedError` when notified of one.

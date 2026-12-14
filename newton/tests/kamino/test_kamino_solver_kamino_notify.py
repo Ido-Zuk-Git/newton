@@ -15,7 +15,8 @@ import warp as wp
 import newton
 from newton._src.solvers.kamino._src.core.materials import DEFAULT_FRICTION, DEFAULT_RESTITUTION
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
+from newton.tests.unittest_utils import NewtonTestCase
 
 
 def _build_revolute(
@@ -165,7 +166,7 @@ def _assert_model_arrays_unchanged(
         np.testing.assert_array_equal(after, before, err_msg=f"notify_model_changed mutated model.{name}")
 
 
-class TestKaminoNotifyModelChanged(unittest.TestCase):
+class TestKaminoNotifyModelChanged(NewtonTestCase):
     def test_joint_transforms_remain_capture_safe_without_host_validation(self):
         """Publish joint transforms eagerly and during capture without host structural checks."""
         if not wp.get_cuda_device_count():
@@ -191,6 +192,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
                 )
 
     def setUp(self):
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.device = wp.get_device(test_context.device)
@@ -211,6 +213,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
             newton.ModelFlags.ACTUATOR_PROPERTIES,
             newton.ModelFlags.CONSTRAINT_PROPERTIES,
             newton.ModelFlags.TENDON_PROPERTIES,
+            newton.ModelFlags.PARTICLE_PROPERTIES,
         )
 
         for flag in noop_flags:
@@ -331,6 +334,52 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
             atol=1e-6,
             err_msg="X_Fj first column must equal R(q_cj) * joint axis",
         )
+
+    def test_joint_transform_update_redetects_redundant_kinematics(self):
+        """Joint-property notifications detect again the redundant kinematic joint rows detected once."""
+        builder = newton.ModelBuilder()
+        builder.begin_world()
+        bid = builder.add_link(label="link", mass=1.0, inertia=[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        builder.add_joint_ball(parent=-1, child=bid, label="ball_0")
+        anchor = wp.transformf(wp.vec3f(0.5, 0.0, 0.0), wp.quat_identity(dtype=wp.float32))
+        with self.assertWarnsRegex(newton.NewtonWarning, "another joint already connects these bodies"):
+            builder.add_joint_ball(parent=-1, child=bid, parent_xform=anchor, child_xform=anchor, label="ball_1")
+        builder.end_world()
+
+        for dynamics_solver, sparse in (("padmm", False), ("scc", False), ("scc", True)):
+            with self.subTest(dynamics_solver=dynamics_solver, sparse=sparse):
+                model = builder.finalize(device=self.device, skip_validation_joints=True)
+                config = SolverKamino.Config(
+                    dynamics_solver=dynamics_solver, sparse_dynamics=sparse, sparse_jacobian=sparse
+                )
+                config.scc.detect_redundant_kinematics = True
+                config.padmm.redundant_kinematics_update = "once"
+                solver = SolverKamino(model, config=config)
+                solver_fd = solver._solver_kamino.solver_fd
+
+                def shifted_rows(solver_fd=solver_fd, padmm=dynamics_solver == "padmm"):
+                    if padmm:
+                        return np.flatnonzero(solver_fd._redundant_joints.shifted.numpy()[0])
+                    return np.flatnonzero(solver_fd.data.state.redundant_shifts.numpy()[0])
+
+                # Anchors along X duplicate the X rows of the two ball joints
+                np.testing.assert_array_equal(shifted_rows() % 3, [0])
+
+                # Check that the detection again makes joint-property notifications not graphable
+                self.assertFalse(solver.is_notify_model_changed_graphable(newton.ModelFlags.JOINT_PROPERTIES))
+
+                # Step with joint efforts, which the solver aliases and the detection must keep
+                state_in, state_out, control = model.state(), model.state(), model.control()
+                control.joint_f.fill_(1.0)
+                solver.step(state_in, state_out, control, contacts=None, dt=1e-3)
+
+                # Anchors along Y duplicate their Y rows instead, while both X rows prevent rotations about Z
+                anchor = wp.transformf(wp.vec3f(0.0, 0.5, 0.0), wp.quat_identity(dtype=wp.float32))
+                model.joint_X_p.assign([model.joint_X_p.numpy()[0], anchor])
+                model.joint_X_c.assign([model.joint_X_c.numpy()[0], anchor])
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                np.testing.assert_array_equal(shifted_rows() % 3, [1])
+                np.testing.assert_array_equal(control.joint_f.numpy(), 1.0)
 
     def test_shape_transform_propagates(self):
         """Shape-property notifications refresh CoM-relative geometry offsets."""
@@ -524,7 +573,9 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         pointers = tuple(array.ptr for array in arrays)
         pair_values = tuple(array.numpy().copy() for array in arrays[3:])
 
+        # mu_static holds its own value after finalize, so a single-coefficient update edits the pair.
         model.shape_material_mu.assign(np.array([0.4, 0.4], dtype=np.float32))
+        model.shape_material_mu_static.assign(np.array([0.4, 0.4], dtype=np.float32))
         model.shape_material_restitution.assign(np.array([0.3, 0.3], dtype=np.float32))
         solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
 
@@ -535,6 +586,24 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         for actual, expected in zip(arrays[3:], pair_values, strict=True):
             np.testing.assert_array_equal(actual.numpy(), expected)
 
+    def test_static_friction_update_propagates_on_its_own(self):
+        """mu_static resolves to mu at finalize and is then updated independently of it."""
+        model = _build_revolute(shape_materials=((0.2, 0.1), (0.2, 0.1)))
+        np.testing.assert_allclose(model.shape_material_mu_static.numpy(), [0.2, 0.2])
+        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=True))
+        materials = solver._model_kamino.materials
+        self.assertEqual(len(set(solver._model_kamino.geoms.material.numpy().tolist())), 1)
+        np.testing.assert_allclose(materials.static_friction.numpy(), [DEFAULT_FRICTION, 0.2])
+
+        model.shape_material_mu_static.assign(np.array([0.5, 0.5], dtype=np.float32))
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        np.testing.assert_allclose(materials.static_friction.numpy(), [DEFAULT_FRICTION, 0.5])
+        np.testing.assert_allclose(materials.dynamic_friction.numpy(), [DEFAULT_FRICTION, 0.2])
+
+        model.shape_material_mu_static.assign(np.array([0.5, 0.6], dtype=np.float32))
+        with self.assertRaisesRegex(RuntimeError, "different friction or restitution values"):
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
     def test_default_material_update_propagates_to_default_pair(self):
         """Updating material zero keeps its explicit self-pair synchronized."""
         model = _build_revolute(shape_materials=((DEFAULT_FRICTION, DEFAULT_RESTITUTION),))
@@ -544,6 +613,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         np.testing.assert_array_equal(solver._model_kamino.geoms.material.numpy(), [0])
 
         model.shape_material_mu.assign([0.4])
+        model.shape_material_mu_static.assign([0.4])
         model.shape_material_restitution.assign([0.3])
         solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
 
@@ -563,6 +633,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         material_mapping = geoms.material.numpy().copy()
 
         model.shape_material_mu.assign(np.array([0.4, 0.4], dtype=np.float32))
+        model.shape_material_mu_static.assign(np.array([0.4, 0.4], dtype=np.float32))
         model.shape_material_restitution.assign(np.array([0.3, 0.3], dtype=np.float32))
         solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
 
@@ -1146,4 +1217,6 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    newton.utils.setup_console_logging()
+    setup_tests()
     unittest.main()

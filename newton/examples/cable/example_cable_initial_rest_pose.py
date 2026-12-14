@@ -29,6 +29,7 @@ import warp as wp
 
 import newton
 import newton.examples
+from newton.examples.cable import solver as cable_solver
 
 
 def _create_helix_points(
@@ -54,11 +55,16 @@ class Example:
     def __init__(self, viewer, args):
         self.viewer = viewer
         self.args = args
+        self.solver_type = getattr(args, "solver", "vbd") if args is not None else "vbd"
+        self.kamino_backend = getattr(args, "kamino_backend", "lox") if args is not None else "lox"
 
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
-        self.sim_substeps = 5
-        self.sim_iterations = 5
+        if self.solver_type == "kamino":
+            self.sim_substeps, self.sim_iterations = 2, 5
+        else:
+            # Native Steel: two substeps of eight sweeps relax both cables to the same shapes as four of eight.
+            self.sim_substeps, self.sim_iterations = cable_solver.budget(args, 5, 5, propagation=(2, 8))
         self.sim_dt = self.frame_dt / self.sim_substeps
         self.sim_time = 0.0
 
@@ -72,6 +78,8 @@ class Example:
         bend_damping = 1.0e0
 
         builder = newton.ModelBuilder()
+        if self.solver_type == "kamino":
+            newton.solvers.SolverKamino.register_custom_attributes(builder)
         cable_cfg = builder.default_shape_cfg.copy()
         cable_cfg.density = 800.0
         cable_cfg.ke = 5.0e4
@@ -132,17 +140,61 @@ class Example:
         self.cable_bodies = [left_bodies, right_bodies]
 
         builder.add_ground_plane()
-        builder.color(balance_colors=False)
+        if getattr(args, "solver", "vbd") == "vbd":
+            builder.color(balance_colors=False)
         self.model = builder.finalize(device=args.device)
 
-        self.collision_pipeline = newton.CollisionPipeline(self.model, contact_matching="latest")
+        # Contacts per world: the task's peak, 704 contacts, under Steel and VBD, with a quarter on top.
+        self.contacts_per_world = cable_solver.contact_budget(self.model, 7.5)
+        # VBD's contact history reads latest matching (sorted contacts); native Steel's warm start needs only the
+        # key-sorted match (cable_solver.pipeline_options).
+        matching = (
+            cable_solver.pipeline_options(args)
+            if getattr(args, "solver", "vbd") == "steel"
+            else {"contact_matching": "latest"}
+        )
+        self.collision_pipeline = newton.CollisionPipeline(
+            self.model, rigid_contact_max=self.contacts_per_world * self.model.world_count, **matching
+        )
         self.contacts = self.collision_pipeline.contacts()
-        self.solver = newton.solvers.SolverVBD(
-            self.model,
-            iterations=self.sim_iterations,
+        if self.solver_type == "kamino":
+            use_scc = self.kamino_backend == "scc"
+            config = newton.solvers.SolverKamino.Config.from_model(
+                self.model, dynamics_solver=self.kamino_backend, sparse_dynamics=use_scc
+            )
+            config.use_collision_detector = False
+            if use_scc:
+                config.dynamics.preconditioning = False
+                config.dynamics.linear_solver_type = "CR"
+                config.dynamics.linear_solver_kwargs = {"maxiter": 9}
+                config.scc.bilateral_solver_type = "LLTBRCM"
+                config.scc.bilateral_solver_kwargs = {"parallel_factorization": True}
+                config.scc.tolerance = 1e-5
+                config.scc.regularization = 1e-8
+                config.scc.max_alternating_iterations = 4
+                config.scc.inequality_sweeps_per_iteration = 3
+                config.scc.bilateral_solve_interval = 1
+            self.solver = newton.solvers.SolverKamino(self.model, config=config)
+        else:
+            self.solver = cable_solver.make_solver(
+                self.model,
+                args,
+                self.sim_iterations,
+                contacts=self.contacts_per_world,
+                contact_rows=3 * self.contacts_per_world,
+                # A cable touching itself: the task's peak, 606 contacts, with a quarter on top.
+                same_articulation_contacts=768,
+            )
+        self.solver_observables = self.solver.observables(
+            contacts=self.contacts, kinds={self.solver.ObservableKind.CONTACT_F}
         )
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
+        # Contacts belong to the collision input poses, before the solver's
+        # positional corrections. Keep those poses for accurate witness points.
+        self.contact_state = newton.State()
+        self.contact_state.body_q = wp.clone(self.state_0.body_q)
+        self.contact_state.body_qd = wp.clone(self.state_0.body_qd)
         self.control = self.model.control()
 
         self.viewer.set_model(self.model)
@@ -170,12 +222,17 @@ class Example:
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
             self.collision_pipeline.collide(self.state_0, self.contacts)
+            last_substep = substep == self.sim_substeps - 1
+            if last_substep:
+                wp.copy(self.contact_state.body_q, self.state_0.body_q)
+                wp.copy(self.contact_state.body_qd, self.state_0.body_qd)
             self.solver.step(
                 self.state_0,
                 self.state_1,
                 self.control,
                 self.contacts,
                 self.sim_dt,
+                observables=self.solver_observables if last_substep else None,
             )
             # With an odd substep count, copy instead of swapping on the last
             # substep so every CUDA graph replay starts from state_0.
@@ -196,10 +253,12 @@ class Example:
         """Render the current simulation state."""
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
+        self.viewer.log_contacts(self.contacts, self.contact_state, observables=self.solver_observables)
         self.viewer.end_frame()
 
     def test_final(self):
         """Verify both cable simulations remain finite and bounded."""
+        cable_solver.check_capacity(self.solver)
         body_q = self.state_0.body_q.numpy()
         body_qd = self.state_0.body_qd.numpy()
         body_indices = [body for cable_bodies in self.cable_bodies for body in cable_bodies]
@@ -207,9 +266,15 @@ class Example:
             raise ValueError("Cable state contains non-finite values.")
         if np.max(np.abs(body_q[body_indices, :3])) >= 10.0:
             raise ValueError("Cable body positions exceeded the example bounds.")
+        if not np.isfinite(self.solver_observables.contact_f.numpy()).all():
+            raise ValueError("Cable contact forces contain non-finite values.")
 
 
 if __name__ == "__main__":
-    viewer, args = newton.examples.init()
+    parser = cable_solver.create_parser(extra_solvers=("kamino",), solve_mode="colored")
+    parser.add_argument(
+        "--kamino-backend", choices=["lox", "scc", "padmm"], default="lox", help="Kamino dynamics solver backend."
+    )
+    viewer, args = newton.examples.init(parser)
     example = Example(viewer, args)
     newton.examples.run(example, args)

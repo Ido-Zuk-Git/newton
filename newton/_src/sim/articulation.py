@@ -248,6 +248,17 @@ def eval_angular_coordinates(
 
 
 @wp.func
+def rod_as_ball(type: int, lin_axis_count: int):
+    """The joint type that governs a joint's kinematics: an inextensible ROD (no linear axes) moves as a BALL.
+
+    Its coordinates are the rest-relative-free quaternion of a ball joint at the shared junction; only its
+    material (bend and twist) differs, and solvers that model rod material read it from the ROD type."""
+    if type == JointType.ROD and lin_axis_count == 0:
+        return int(JointType.BALL)
+    return type
+
+
+@wp.func
 def eval_joint_motion(
     type: int,
     q_start: int,
@@ -449,6 +460,7 @@ def eval_single_articulation_fk(
         qd_start = joint_qd_start[i]
         lin_axis_count = joint_dof_dim[i, 0]
         ang_axis_count = joint_dof_dim[i, 1]
+        type = rod_as_ball(type, lin_axis_count)
 
         X_j, v_j = eval_joint_motion(
             type,
@@ -732,47 +744,6 @@ def eval_fk(
     )
 
 
-@wp.kernel
-def compute_shape_world_transforms(
-    shape_transform: wp.array[wp.transform],
-    shape_body: wp.array[int],
-    body_q: wp.array[wp.transform],
-    # outputs
-    shape_world_transform: wp.array[wp.transform],
-):
-    """Compute world-space transforms for shapes by concatenating local shape
-    transforms with body transforms.
-
-    Args:
-        shape_transform: Local shape transforms in body frame,
-            shape [shape_count, 7]
-        shape_body: Body index for each shape, shape [shape_count]
-        body_q: Body transforms in world frame, shape [body_count, 7]
-        shape_world_transform: Output world transforms for shapes,
-            shape [shape_count, 7]
-    """
-    shape_idx = wp.tid()
-
-    # Get the local shape transform
-    X_bs = shape_transform[shape_idx]
-
-    # Get the body index for this shape
-    body_idx = shape_body[shape_idx]
-
-    # If shape is attached to a body (body_idx >= 0), concatenate transforms
-    if body_idx >= 0:
-        # Get the body transform in world space
-        X_wb = body_q[body_idx]
-
-        # Concatenate: world_transform = body_transform * shape_transform
-        X_ws = wp.transform_multiply(X_wb, X_bs)
-        shape_world_transform[shape_idx] = X_ws
-    else:
-        # Shape is not attached to a body (static shape), use local
-        # transform as world transform
-        shape_world_transform[shape_idx] = X_bs
-
-
 @wp.func
 def reconstruct_angular_q_qd(q_pc: wp.quat, w_err: wp.vec3, X_wp: wp.transform, axis: wp.vec3):
     """
@@ -894,6 +865,7 @@ def eval_articulation_ik(
     qd_start = joint_qd_start[joint_idx]
     lin_axis_count = joint_dof_dim[joint_idx, 0]
     ang_axis_count = joint_dof_dim[joint_idx, 1]
+    type = rod_as_ball(type, lin_axis_count)
 
     if type == JointType.PRISMATIC:
         axis = joint_axis[qd_start]
@@ -971,7 +943,7 @@ def eval_articulation_ik(
 
     if type == JointType.D6:
         x_err_c = wp.quat_rotate_inv(q_p, x_err)
-        v_err_c = wp.quat_rotate_inv(q_p, v_err)
+        v_err_c = wp.quat_rotate_inv(q_p, v_err - wp.cross(w_p, x_err))
         if lin_axis_count > 0:
             axis = joint_axis[qd_start + 0]
             joint_q[q_start + 0] = wp.dot(x_err_c, axis)
@@ -1257,7 +1229,7 @@ def eval_joint_motion_subspace(
         X_wpj = body_q[parent] * X_wpj
 
     jcalc_motion_subspace(
-        joint_type[j],
+        rod_as_ball(joint_type[j], joint_dof_dim[j, 0]),
         joint_axis,
         joint_q,
         joint_dof_dim[j, 0],
@@ -1434,38 +1406,6 @@ def eval_jacobian(
     )
 
     return J
-
-
-@wp.func
-def transform_spatial_inertia(t: wp.transform, I: wp.spatial_matrix):
-    """Transform a spatial inertia tensor to a new coordinate frame.
-
-    Note: This is duplicated from featherstone/kernels.py to avoid circular imports.
-    """
-    t_inv = wp.transform_inverse(t)
-
-    q = wp.transform_get_rotation(t_inv)
-    p = wp.transform_get_translation(t_inv)
-
-    r1 = wp.quat_rotate(q, wp.vec3(1.0, 0.0, 0.0))
-    r2 = wp.quat_rotate(q, wp.vec3(0.0, 1.0, 0.0))
-    r3 = wp.quat_rotate(q, wp.vec3(0.0, 0.0, 1.0))
-
-    R = wp.matrix_from_cols(r1, r2, r3)
-    S = wp.skew(p) @ R
-
-    # fmt: off
-    T = wp.spatial_matrix(
-        R[0, 0], R[0, 1], R[0, 2], S[0, 0], S[0, 1], S[0, 2],
-        R[1, 0], R[1, 1], R[1, 2], S[1, 0], S[1, 1], S[1, 2],
-        R[2, 0], R[2, 1], R[2, 2], S[2, 0], S[2, 1], S[2, 2],
-        0.0, 0.0, 0.0, R[0, 0], R[0, 1], R[0, 2],
-        0.0, 0.0, 0.0, R[1, 0], R[1, 1], R[1, 2],
-        0.0, 0.0, 0.0, R[2, 0], R[2, 1], R[2, 2],
-    )
-    # fmt: on
-
-    return wp.mul(wp.mul(wp.transpose(T), I), T)
 
 
 @wp.kernel

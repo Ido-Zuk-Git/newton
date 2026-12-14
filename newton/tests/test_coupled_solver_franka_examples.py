@@ -19,7 +19,7 @@ from newton.examples.multiphysics import (
     example_franka_shirt_fold_stack,
     example_mujoco_franka_vbd_cable_admm_solver,
 )
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_cuda_test_devices
 
 FRAME_GRAPH_EXAMPLES = {
     "franka_cable_ik_pick_place": example_franka_cable_ik_pick_place,
@@ -119,6 +119,7 @@ add_function_test(
     "test_shirt_finger_friction_reaches_coupled_entries",
     test_shirt_finger_friction_reaches_coupled_entries,
     devices=devices,
+    requires=("pxr.Usd", *MUJOCO_MODULES),
 )
 
 
@@ -162,6 +163,7 @@ def _counting_example(module, substeps: int, *, use_graph: bool, recorder: _Reco
     """An example whose simulate() runs against counting states and a counting solver on the CPU."""
     example = module.Example.__new__(module.Example)
     coords = 9
+    example.native_cable = False
     example.sim_substeps = substeps
     example.sim_dt = 1.0 / (60.0 * substeps)
     example.use_graph = use_graph

@@ -36,12 +36,6 @@ _vec8f = wp.types.vector(8, wp.float32)
 _mat23f = wp.types.matrix((2, 3), wp.float32)
 _mat43f = wp.types.matrix((4, 3), wp.float32)
 _mat83f = wp.types.matrix((8, 3), wp.float32)
-_vec8i = wp.types.vector(8, wp.int32)
-# Face clipping emits at most 16 edge clips plus 4 reference and 4 incident corners.
-_BOX_BOX_CANDIDATES = 24
-_vec24f = wp.types.vector(_BOX_BOX_CANDIDATES, wp.float32)
-_vec24i = wp.types.vector(_BOX_BOX_CANDIDATES, wp.int32)
-_mat243f = wp.types.matrix((_BOX_BOX_CANDIDATES, 3), wp.float32)
 
 MINVAL = 1e-15
 
@@ -105,49 +99,6 @@ def _collide_capsule_cylinder_barrel(
     capsule_surface = capsule_pos + along * capsule_axis + capsule_radius * normal
     cylinder_surface = cylinder_pos + axial * cylinder_axis - cylinder_radius * normal
     return True, separation, 0.5 * (capsule_surface + cylinder_surface), normal
-
-
-@wp.func
-def closest_segment_point_and_dist(a: wp.vec3, b: wp.vec3, pt: wp.vec3) -> tuple[wp.vec3, float]:
-    """Returns closest point on the line segment and the distance squared."""
-    closest = closest_segment_point(a, b, pt)
-    dist = wp.dot((pt - closest), (pt - closest))
-    return closest, dist
-
-
-@wp.func
-def closest_segment_to_segment_points(a0: wp.vec3, a1: wp.vec3, b0: wp.vec3, b1: wp.vec3) -> tuple[wp.vec3, wp.vec3]:
-    """Returns closest points between two line segments."""
-
-    dir_a, len_a = normalize_with_norm(a1 - a0)
-    dir_b, len_b = normalize_with_norm(b1 - b0)
-
-    half_len_a = len_a * 0.5
-    half_len_b = len_b * 0.5
-    a_mid = a0 + dir_a * half_len_a
-    b_mid = b0 + dir_b * half_len_b
-
-    trans = a_mid - b_mid
-
-    dira_dot_dirb = wp.dot(dir_a, dir_b)
-    dira_dot_trans = wp.dot(dir_a, trans)
-    dirb_dot_trans = wp.dot(dir_b, trans)
-    denom = 1.0 - dira_dot_dirb * dira_dot_dirb
-
-    orig_t_a = (-dira_dot_trans + dira_dot_dirb * dirb_dot_trans) / (denom + 1e-6)
-    orig_t_b = dirb_dot_trans + orig_t_a * dira_dot_dirb
-    t_a = wp.clamp(orig_t_a, -half_len_a, half_len_a)
-    t_b = wp.clamp(orig_t_b, -half_len_b, half_len_b)
-
-    best_a = a_mid + dir_a * t_a
-    best_b = b_mid + dir_b * t_b
-
-    new_a, d1 = closest_segment_point_and_dist(a0, a1, best_b)
-    new_b, d2 = closest_segment_point_and_dist(b0, b1, best_a)
-    if d1 < d2:
-        return new_a, best_b
-
-    return best_a, new_b
 
 
 # core
@@ -447,6 +398,11 @@ def collide_plane_box(
 ) -> tuple[wp.vec4, wp.types.matrix((4, 3), wp.float32), wp.vec3]:
     """Core contact geometry calculation for plane-box collision.
 
+    Report corners of the box face whose outward normal is most opposed to
+    ``plane_normal``, provided their signed plane distance is at most ``margin``.
+    Fill remaining slots with the deepest eligible opposite-face corners,
+    for at most four contacts.
+
     Args:
       plane_normal: Normal vector of the plane
       plane_pos: Position point on the plane
@@ -462,52 +418,56 @@ def collide_plane_box(
         contact_normal: contact normal vector
     """
 
-    corner = wp.vec3()
     center_dist = wp.dot(box_pos - plane_pos, plane_normal)
 
+    # Ranking all corners by depth loses the opposite support edge of a thin
+    # plate once its tilt exceeds atan(thickness / width).
+    alignment = wp.transpose(box_rot) @ plane_normal
+    face_axis = wp.int32(0)
+    if wp.abs(alignment[1]) > wp.abs(alignment[face_axis]):
+        face_axis = 1
+    if wp.abs(alignment[2]) > wp.abs(alignment[face_axis]):
+        face_axis = 2
+    face_side = wp.where(alignment[face_axis] > 0.0, -1.0, 1.0)
+
+    axis1 = (face_axis + 1) % 3
+    axis2 = (face_axis + 2) % 3
     dist = wp.vec4(MAXVAL)
     pos = _mat43f()
-
-    # Test all corners and keep up to 4 deepest (most negative) contacts.
-    # Track the current worst kept contact by index for O(1) replacement checks.
     ncontact = wp.int32(0)
+    nface = wp.int32(0)
     worst_idx = wp.int32(0)
     for i in range(8):
-        # get corner in local coordinates
-        corner.x = wp.where((i & 1) != 0, box_size.x, -box_size.x)
-        corner.y = wp.where((i & 2) != 0, box_size.y, -box_size.y)
-        corner.z = wp.where((i & 4) != 0, box_size.z, -box_size.z)
-
-        # get corner in global coordinates relative to box center
+        # Incident-face corners first (i < 4), then the opposite face.
+        corner = wp.vec3()
+        side = wp.where(i < 4, face_side, -face_side)
+        corner[face_axis] = side * box_size[face_axis]
+        corner[axis1] = wp.where((i & 1) != 0, box_size[axis1], -box_size[axis1])
+        corner[axis2] = wp.where((i & 2) != 0, box_size[axis2], -box_size[axis2])
         corner = box_rot @ corner
 
-        # Compute distance to plane and skip corners beyond margin.
-        ldist = wp.dot(plane_normal, corner)
-        cdist = center_dist + ldist
+        # Skip corners beyond the margin.
+        cdist = center_dist + wp.dot(plane_normal, corner)
         if cdist > margin:
             continue
-
         cpos = corner + box_pos - 0.5 * plane_normal * cdist
 
         if ncontact < 4:
             dist[ncontact] = cdist
             pos[ncontact] = cpos
-            if ncontact == 0 or cdist > dist[worst_idx]:
+            if i < 4:
+                nface += 1
+            elif ncontact == nface or cdist > dist[worst_idx]:
                 worst_idx = ncontact
             ncontact += 1
-        else:
-            if cdist < dist[worst_idx]:
-                dist[worst_idx] = cdist
-                pos[worst_idx] = cpos
-
-                # Recompute worst index (largest distance among kept contacts).
-                worst_idx = 0
-                if dist[1] > dist[worst_idx]:
-                    worst_idx = 1
-                if dist[2] > dist[worst_idx]:
-                    worst_idx = 2
-                if dist[3] > dist[worst_idx]:
-                    worst_idx = 3
+        elif nface < 4 and cdist < dist[worst_idx]:
+            # Replace the shallowest opposite corner kept so far.
+            dist[worst_idx] = cdist
+            pos[worst_idx] = cpos
+            worst_idx = nface
+            for j in range(4):
+                if j > nface and dist[j] > dist[worst_idx]:
+                    worst_idx = j
 
     return dist, pos, plane_normal
 
@@ -767,510 +727,6 @@ def _compute_rotmore(face_idx: int) -> wp.mat33:
         rotmore[2, 2] = -1.0
 
     return rotmore
-
-
-@wp.func
-def collide_box_box_features(
-    # In:
-    box1_pos: wp.vec3,
-    box1_rot: wp.mat33,
-    box1_size: wp.vec3,
-    box2_pos: wp.vec3,
-    box2_rot: wp.mat33,
-    box2_size: wp.vec3,
-    margin: float = 0.0,
-):
-    """Core contact geometry calculation for box-box collision, with a
-    stable per-contact feature id.
-
-    Args:
-      box1_pos: Center position of the first box
-      box1_rot: Rotation matrix of the first box
-      box1_size: Half-extents of the first box along each axis
-      box2_pos: Center position of the second box
-      box2_rot: Rotation matrix of the second box
-      box2_size: Half-extents of the second box along each axis
-      margin: Distance threshold for early contact generation (default: 0.0).
-              When positive, contacts are generated before boxes overlap.
-
-    Returns:
-      Tuple containing:
-        contact_dist: Vector of contact distances (MAXVAL for unpopulated contacts)
-        contact_pos: Matrix of contact positions (one per row)
-        contact_normals: Matrix of contact normal vectors (one per row)
-        contact_features: Vector of feature ids (-1 for unpopulated contacts):
-            ``axis_code * 64 + family * 16 + index``, assigned at candidate
-            generation in the SAT reference frame, so an id names the same
-            geometric feature every frame regardless of how the output slots
-            compact. ``axis_code`` is the separating-axis identity (0..11 =
-            face of box 1/2 incl. sign, 12..20 = edge pair); family 0 = an
-            incident edge clipped against a reference-face boundary (index =
-            line * 4 + boundary axis * 2 + side), family 1 = reference-face
-            corner inside the incident face (index = corner), family 2 =
-            incident-face corner inside the reference face (index = corner).
-    """
-
-    # Initialize output matrices
-    contact_dist = _vec8f()
-    contact_features = _vec8i()
-    for i in range(8):
-        contact_dist[i] = MAXVAL
-        contact_features[i] = -1
-    contact_pos = _mat83f()
-    contact_normals = _mat83f()
-    feats = _vec24i()
-
-    # Compute transforms between box's frames
-    pos21 = wp.transpose(box1_rot) @ (box2_pos - box1_pos)
-    pos12 = wp.transpose(box2_rot) @ (box1_pos - box2_pos)
-
-    rot21 = wp.transpose(box1_rot) @ box2_rot
-    rot12 = wp.transpose(rot21)
-
-    rot21abs = wp.matrix_from_rows(wp.abs(rot21[0]), wp.abs(rot21[1]), wp.abs(rot21[2]))
-    rot12abs = wp.transpose(rot21abs)
-
-    plen2 = rot21abs @ box2_size
-    plen1 = rot12abs @ box1_size
-
-    # Compute axis of maximum separation
-    s_sum_3 = 3.0 * (box1_size + box2_size)
-    separation = wp.float32(margin + s_sum_3[0] + s_sum_3[1] + s_sum_3[2])
-    axis_code = wp.int32(-1)
-    # An edge axis must beat the best face axis by more than float32 rounding at box scale.
-    edge_bias = 1.0e-5 * (s_sum_3[0] + s_sum_3[1] + s_sum_3[2]) / 3.0
-
-    # First test: consider boxes' face normals
-    for i in range(3):
-        c1 = -wp.abs(pos21[i]) + box1_size[i] + plen2[i]
-
-        c2 = -wp.abs(pos12[i]) + box2_size[i] + plen1[i]
-
-        if c1 < -margin or c2 < -margin:
-            return contact_dist, contact_pos, contact_normals, contact_features
-
-        if c1 < separation:
-            separation = c1
-            axis_code = i + 3 * wp.int32(pos21[i] < 0) + 0  # Face of box1
-        if c2 < separation:
-            separation = c2
-            axis_code = i + 3 * wp.int32(pos12[i] < 0) + 6  # Face of box2
-
-    clnorm = wp.vec3(0.0)
-    inv = wp.bool(False)
-    cle1 = wp.int32(0)
-    cle2 = wp.int32(0)
-
-    # Second test: consider cross products of boxes' edges
-    for i in range(3):
-        for j in range(3):
-            # Compute cross product of box edges (potential separating axis)
-            if i == 0:
-                cross_axis = wp.vec3(0.0, -rot12[j, 2], rot12[j, 1])
-            elif i == 1:
-                cross_axis = wp.vec3(rot12[j, 2], 0.0, -rot12[j, 0])
-            else:
-                cross_axis = wp.vec3(-rot12[j, 1], rot12[j, 0], 0.0)
-
-            cross_length = wp.length(cross_axis)
-            if cross_length < MINVAL:
-                continue
-
-            cross_axis /= cross_length
-
-            box_dist = wp.dot(pos21, cross_axis)
-            c3 = wp.float32(0.0)
-
-            # Project box half-sizes onto the potential separating axis
-            for k in range(3):
-                if k != i:
-                    c3 += box1_size[k] * wp.abs(cross_axis[k])
-                if k != j:
-                    c3 += box2_size[k] * rot21abs[i, 3 - k - j] / cross_length
-
-            c3 -= wp.abs(box_dist)
-
-            # Early exit: no collision if separated along this axis
-            if c3 < -margin:
-                return contact_dist, contact_pos, contact_normals, contact_features
-
-            # Track minimum separation and which edge-edge pair it occurs on
-            if c3 < separation - edge_bias:
-                separation = c3
-                # Determine which corners/edges are closest
-                cle1 = 0
-                cle2 = 0
-
-                for k in range(3):
-                    if k != i and (int(cross_axis[k] > 0) ^ int(box_dist < 0)):
-                        cle1 += 1 << k
-                    if k != j:
-                        if int(rot21[i, 3 - k - j] > 0) ^ int(box_dist < 0) ^ int((k - j + 3) % 3 == 1):
-                            cle2 += 1 << k
-
-                axis_code = 12 + i * 3 + j
-                clnorm = cross_axis
-                inv = box_dist < 0
-
-    # No axis with separation < margin found
-    if axis_code == -1:
-        return contact_dist, contact_pos, contact_normals, contact_features
-
-    points = _mat243f()
-    depth = _vec24f()
-    max_con_pair = 8
-    # 8 contacts should suffice for most configurations
-
-    if axis_code < 12:
-        # Handle face-vertex collision
-        face_idx = axis_code % 6
-        box_idx = axis_code // 6
-        rotmore = _compute_rotmore(face_idx)
-
-        r = rotmore @ wp.where(box_idx, rot12, rot21)
-        p = rotmore @ wp.where(box_idx, pos12, pos21)
-        ss = wp.abs(rotmore @ wp.where(box_idx, box2_size, box1_size))
-        s = wp.where(box_idx, box1_size, box2_size)
-        rt = wp.transpose(r)
-
-        lx, ly, hz = ss[0], ss[1], ss[2]
-        p[2] -= hz
-        # Corners within rounding of the reference face boundary still support the face.
-        corner_tol = 1.0e-5
-
-        clcorner = wp.int32(0)  # corner of non-face box with least axis separation
-
-        for i in range(3):
-            if r[2, i] < 0:
-                clcorner += 1 << i
-
-        lp = p
-        for i in range(wp.static(3)):
-            lp += rt[i] * s[i] * wp.where(clcorner & 1 << i, 1.0, -1.0)
-
-        m = wp.int32(1)
-        dirs = wp.int32(0)
-
-        cn1 = wp.vec3(0.0)
-        cn2 = wp.vec3(0.0)
-
-        for i in range(3):
-            if wp.abs(r[2, i]) < 0.5:
-                if not dirs:
-                    cn1 = rt[i] * s[i] * wp.where(clcorner & (1 << i), -2.0, 2.0)
-                else:
-                    cn2 = rt[i] * s[i] * wp.where(clcorner & (1 << i), -2.0, 2.0)
-
-                dirs += 1
-
-        k = dirs * dirs
-
-        # Find potential contact points
-
-        n = wp.int32(0)
-
-        for i in range(k):
-            for q in range(2):
-                # lines_a and lines_b (lines between corners) computed on the fly
-                lav = lp + wp.where(i < 2, wp.vec3(0.0), wp.where(i == 2, cn1, cn2))
-                lbv = wp.where(i == 0 or i == 3, cn1, cn2)
-
-                if wp.abs(lbv[q]) > MINVAL:
-                    br = 1.0 / lbv[q]
-                    for j in range(-1, 2, 2):
-                        l = ss[q] * wp.float32(j)
-                        c1 = (l - lav[q]) * br
-                        if c1 < 0 or c1 > 1:
-                            continue
-                        c2 = lav[1 - q] + lbv[1 - q] * c1
-                        if wp.abs(c2) > ss[1 - q]:
-                            continue
-
-                        points[n] = lav + c1 * lbv
-                        feats[n] = i * 4 + q * 2 + wp.where(j > 0, 1, 0)  # family 0
-                        n += 1
-
-        if dirs == 2:
-            ax = cn1[0]
-            bx = cn2[0]
-            ay = cn1[1]
-            by = cn2[1]
-            C = safe_div(1.0, ax * by - bx * ay)
-
-            for i in range(4):
-                llx = wp.where(i // 2, lx, -lx)
-                lly = wp.where(i % 2, ly, -ly)
-
-                x = llx - lp[0]
-                y = lly - lp[1]
-
-                u = (x * by - y * bx) * C
-                v = (y * ax - x * ay) * C
-
-                if u > -corner_tol and v > -corner_tol and u < 1.0 + corner_tol and v < 1.0 + corner_tol:
-                    points[n] = wp.vec3(llx, lly, lp[2] + u * cn1[2] + v * cn2[2])
-                    feats[n] = 16 + i  # family 1
-                    n += 1
-
-        for i in range(1 << dirs):
-            tmpv = lp + wp.float32(i & 1) * cn1 + wp.float32((i & 2) != 0) * cn2
-            if wp.abs(tmpv[0]) < lx * (1.0 + corner_tol) and wp.abs(tmpv[1]) < ly * (1.0 + corner_tol):
-                points[n] = tmpv
-                feats[n] = 32 + i  # family 2
-                n += 1
-
-        m = n
-        n = wp.int32(0)
-
-        for i in range(m):
-            if points[i][2] > margin:
-                continue
-            if i != n:
-                points[n] = points[i]
-                feats[n] = feats[i]
-
-            points[n, 2] *= 0.5
-            depth[n] = points[n, 2] * 2.0
-            n += 1
-
-        # Set up contact frame
-        rw = wp.where(box_idx, box2_rot, box1_rot) @ wp.transpose(rotmore)
-        pw = wp.where(box_idx, box2_pos, box1_pos)
-        normal = wp.where(box_idx, -1.0, 1.0) * wp.transpose(rw)[2]
-
-    else:
-        # Handle edge-edge collision
-        edge1 = (axis_code - 12) // 3
-        edge2 = (axis_code - 12) % 3
-
-        # Set up non-contacting edges ax1, ax2 for box2 and pax1, pax2 for box 1
-        ax1 = wp.int32(1 - (edge2 & 1))
-        ax2 = wp.int32(2 - (edge2 & 2))
-
-        pax1 = wp.int32(1 - (edge1 & 1))
-        pax2 = wp.int32(2 - (edge1 & 2))
-
-        if rot21abs[edge1, ax1] < rot21abs[edge1, ax2]:
-            ax1, ax2 = ax2, ax1
-
-        if rot12abs[edge2, pax1] < rot12abs[edge2, pax2]:
-            pax1, pax2 = pax2, pax1
-
-        rotmore = _compute_rotmore(wp.where(cle1 & (1 << pax2), pax2, pax2 + 3))
-
-        # Transform coordinates for edge-edge contact calculation
-        p = rotmore @ pos21
-        rnorm = rotmore @ clnorm
-        r = rotmore @ rot21
-        rt = wp.transpose(r)
-        s = wp.abs(wp.transpose(rotmore) @ box1_size)
-
-        lx, ly, hz = s[0], s[1], s[2]
-        p[2] -= hz
-
-        # Calculate closest box2 face
-
-        points[0] = (
-            p
-            + rt[ax1] * box2_size[ax1] * wp.where(cle2 & (1 << ax1), 1.0, -1.0)
-            + rt[ax2] * box2_size[ax2] * wp.where(cle2 & (1 << ax2), 1.0, -1.0)
-        )
-        points[1] = points[0] - rt[edge2] * box2_size[edge2]
-        points[0] += rt[edge2] * box2_size[edge2]
-
-        points[2] = (
-            p
-            + rt[ax1] * box2_size[ax1] * wp.where(cle2 & (1 << ax1), -1.0, 1.0)
-            + rt[ax2] * box2_size[ax2] * wp.where(cle2 & (1 << ax2), 1.0, -1.0)
-        )
-
-        points[3] = points[2] - rt[edge2] * box2_size[edge2]
-        points[2] += rt[edge2] * box2_size[edge2]
-
-        n = 4
-
-        # Set up coordinate axes for contact face of box2
-        axi_lp = points[0]
-        axi_cn1 = points[1] - points[0]
-        axi_cn2 = points[2] - points[0]
-
-        # Check if contact normal is valid
-        if wp.abs(rnorm[2]) < MINVAL:
-            return contact_dist, contact_pos, contact_normals, contact_features  # Shouldn't happen
-
-        # Calculate inverse normal for projection
-        innorm = wp.where(inv, -1.0, 1.0) / rnorm[2]
-
-        pu = _mat43f()
-
-        # Project points onto contact plane
-        for i in range(4):
-            pu[i] = points[i]
-            c_scl = points[i, 2] * wp.where(inv, -1.0, 1.0) * innorm
-            points[i] -= rnorm * c_scl
-
-        pts_lp = points[0]
-        pts_cn1 = points[1] - points[0]
-        pts_cn2 = points[2] - points[0]
-
-        n = wp.int32(0)
-
-        for i in range(4):
-            for q in range(2):
-                la = pts_lp[q] + wp.where(i < 2, 0.0, wp.where(i == 2, pts_cn1[q], pts_cn2[q]))
-                lb = wp.where(i == 0 or i == 3, pts_cn1[q], pts_cn2[q])
-                lc = pts_lp[1 - q] + wp.where(i < 2, 0.0, wp.where(i == 2, pts_cn1[1 - q], pts_cn2[1 - q]))
-                ld = wp.where(i == 0 or i == 3, pts_cn1[1 - q], pts_cn2[1 - q])
-
-                # linesu_a and linesu_b (lines between corners) computed on the fly
-                lua = axi_lp + wp.where(i < 2, wp.vec3(0.0), wp.where(i == 2, axi_cn1, axi_cn2))
-                lub = wp.where(i == 0 or i == 3, axi_cn1, axi_cn2)
-
-                if wp.abs(lb) > MINVAL:
-                    br = 1.0 / lb
-                    for j in range(-1, 2, 2):
-                        if n == max_con_pair:
-                            break
-                        l = s[q] * wp.float32(j)
-                        c1 = (l - la) * br
-                        if c1 < 0 or c1 > 1:
-                            continue
-                        c2 = lc + ld * c1
-                        if wp.abs(c2) > s[1 - q]:
-                            continue
-                        if (lua[2] + lub[2] * c1) * innorm > margin:
-                            continue
-
-                        points[n] = lua * 0.5 + c1 * lub * 0.5
-                        points[n, q] += 0.5 * l
-                        points[n, 1 - q] += 0.5 * c2
-                        depth[n] = points[n, 2] * innorm * 2.0
-                        feats[n] = i * 4 + q * 2 + wp.where(j > 0, 1, 0)  # family 0
-                        n += 1
-
-        nl = n
-
-        ax = pts_cn1[0]
-        bx = pts_cn2[0]
-        ay = pts_cn1[1]
-        by = pts_cn2[1]
-        C = safe_div(1.0, ax * by - bx * ay)
-
-        for i in range(4):
-            if n == max_con_pair:
-                break
-            llx = wp.where(i // 2, lx, -lx)
-            lly = wp.where(i % 2, ly, -ly)
-
-            x = llx - pts_lp[0]
-            y = lly - pts_lp[1]
-
-            u = (x * by - y * bx) * C
-            v = (y * ax - x * ay) * C
-
-            if nl == 0:
-                if (u < 0 or u > 1) and (v < 0 or v > 1):
-                    continue
-            elif u < 0 or v < 0 or u > 1 or v > 1:
-                continue
-
-            u = wp.clamp(u, 0.0, 1.0)
-            v = wp.clamp(v, 0.0, 1.0)
-            w = 1.0 - u - v
-            vtmp = pu[0] * w + pu[1] * u + pu[2] * v
-
-            points[n] = wp.vec3(llx, lly, 0.0)
-
-            vtmp2 = points[n] - vtmp
-            tc1 = wp.length_sq(vtmp2)
-            if vtmp[2] > 0 and tc1 > margin * margin:
-                continue
-
-            points[n] = 0.5 * (points[n] + vtmp)
-
-            depth[n] = wp.sqrt(tc1) * wp.where(vtmp[2] < 0, -1.0, 1.0)
-            feats[n] = 16 + i  # family 1
-            n += 1
-
-        nf = n
-
-        for i in range(4):
-            if n >= max_con_pair:
-                break
-            x = pu[i, 0]
-            y = pu[i, 1]
-            if nl == 0 and nf != 0:
-                if (x < -lx or x > lx) and (y < -ly or y > ly):
-                    continue
-            elif x < -lx or x > lx or y < -ly or y > ly:
-                continue
-
-            c1 = wp.float32(0)
-
-            for j in range(2):
-                if pu[i, j] < -s[j]:
-                    c1 += (pu[i, j] + s[j]) * (pu[i, j] + s[j])
-                elif pu[i, j] > s[j]:
-                    c1 += (pu[i, j] - s[j]) * (pu[i, j] - s[j])
-
-            c1 += pu[i, 2] * innorm * pu[i, 2] * innorm
-
-            if pu[i, 2] > 0 and c1 > margin * margin:
-                continue
-
-            tmp_p = wp.vec3(pu[i, 0], pu[i, 1], 0.0)
-
-            for j in range(2):
-                if pu[i, j] < -s[j]:
-                    tmp_p[j] = -s[j] * 0.5
-                elif pu[i, j] > s[j]:
-                    tmp_p[j] = +s[j] * 0.5
-
-            tmp_p += pu[i]
-            points[n] = tmp_p * 0.5
-
-            depth[n] = wp.sqrt(c1) * wp.where(pu[i, 2] < 0, -1.0, 1.0)
-            feats[n] = 32 + i  # family 2
-            n += 1
-
-        # Set up contact data for all points
-        rw = box1_rot @ wp.transpose(rotmore)
-        pw = box1_pos
-        normal = wp.where(inv, -1.0, 1.0) * rw @ rnorm
-
-    # Past eight candidates, keep distinct incident corners, then reference corners, then edge clips.
-    # Candidates of one corner differ by float32 rounding of box-scale coordinates; the tolerance stays at that scale.
-    order = _vec8i()
-    contact_count = int(n)
-    if n > 8:
-        dedup_tol = 1.0e-6 * wp.length(box1_size + box2_size)
-        contact_count = int(0)
-        for family in range(2, -1, -1):
-            for i in range(n):
-                if contact_count < 8 and (feats[i] >> 4) == family:
-                    distinct = bool(True)
-                    for kept in range(contact_count):
-                        offset = points[i] - points[order[kept]]
-                        if wp.abs(offset[0]) < dedup_tol and wp.abs(offset[1]) < dedup_tol:
-                            distinct = False
-                    if distinct:
-                        order[contact_count] = i
-                        contact_count += 1
-    else:
-        for i in range(n):
-            order[i] = i
-
-    # Copy contact data to output matrices
-    for i in range(contact_count):
-        src = order[i]
-        point = points[src]
-        point[2] += hz
-        contact_dist[i] = depth[src]
-        contact_pos[i] = rw @ point + pw
-        contact_normals[i] = normal
-        contact_features[i] = axis_code * 64 + feats[src]
-
-    return contact_dist, contact_pos, contact_normals, contact_features
 
 
 @wp.func

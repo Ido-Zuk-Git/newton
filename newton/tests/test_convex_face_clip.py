@@ -125,7 +125,9 @@ def _build(device, support, vertices, indices, rotation, penetration, offset_xy=
 def _world_contacts(model, convex_face_clip):
     """Return world contact points on the hull, normals and signed distances, sorted by position."""
     state = model.state()
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True, convex_face_clip=convex_face_clip)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN, convex_face_clip=convex_face_clip
+    )
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
     count = int(contacts.rigid_contact_count.numpy()[0])
@@ -153,7 +155,9 @@ def _world_contacts(model, convex_face_clip):
 
 def _raw_contacts(model, convex_face_clip):
     state = model.state()
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True, convex_face_clip=convex_face_clip)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN, convex_face_clip=convex_face_clip
+    )
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
     return _contact_arrays(contacts)
@@ -326,7 +330,9 @@ def test_face_clip_deterministic(test, device):
     model = _build(device, "box", vertices, indices, _quat_from_euler_deg(20.0, 0.0, 10.0), penetration=2.0e-4)
     fresh = _raw_contacts(model, True)
     state = model.state()
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True, convex_face_clip=True)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN, convex_face_clip=True
+    )
     contacts = pipeline.contacts()
     for _ in range(3):
         pipeline.collide(state, contacts)
@@ -370,7 +376,9 @@ def test_rounded_hull_settles(test, device):
             cfg=newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.5, gap=0.002),
         )
         model = builder.finalize(device=device)
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True, convex_face_clip=True)
+        pipeline = newton.CollisionPipeline(
+            model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN, convex_face_clip=True
+        )
         contacts = pipeline.contacts()
         solver = newton.solvers.SolverSteel(model, iterations=32, contact_regularization=0.01)
         state_0, state_1, control = model.state(), model.state(), model.control()
@@ -392,42 +400,74 @@ class TestConvexFaceClip(unittest.TestCase):
 devices = get_test_devices()
 cuda_devices = get_selected_cuda_test_devices()
 add_function_test(
-    TestConvexFaceClip, "test_rounded_hull_rests_on_face", test_rounded_hull_rests_on_face, devices=devices
+    TestConvexFaceClip,
+    "test_rounded_hull_rests_on_face",
+    test_rounded_hull_rests_on_face,
+    devices=devices,
+    requires=("scipy",),
 )
-add_function_test(TestConvexFaceClip, "test_hull_clipped_to_box_face", test_hull_clipped_to_box_face, devices=devices)
 add_function_test(
-    TestConvexFaceClip, "test_cube_hull_matches_legacy_corners", test_cube_hull_matches_legacy_corners, devices=devices
+    TestConvexFaceClip,
+    "test_hull_clipped_to_box_face",
+    test_hull_clipped_to_box_face,
+    devices=devices,
+    requires=("scipy",),
+)
+add_function_test(
+    TestConvexFaceClip,
+    "test_cube_hull_matches_legacy_corners",
+    test_cube_hull_matches_legacy_corners,
+    devices=devices,
+    requires=("scipy",),
 )
 add_function_test(
     TestConvexFaceClip, "test_many_sided_face_spans_footprint", test_many_sided_face_spans_footprint, devices=devices
 )
-add_function_test(TestConvexFaceClip, "test_cube_hull_on_edge", test_cube_hull_on_edge, devices=devices)
+add_function_test(
+    TestConvexFaceClip, "test_cube_hull_on_edge", test_cube_hull_on_edge, devices=devices, requires=("scipy",)
+)
 add_function_test(
     TestConvexFaceClip,
     "test_face_clip_leaves_other_pairs_unchanged",
     test_face_clip_leaves_other_pairs_unchanged,
     devices=devices,
+    requires=("scipy",),
 )
 add_function_test(
     TestConvexFaceClip,
     "test_runtime_scale_matches_baked_vertices",
     test_runtime_scale_matches_baked_vertices,
     devices=devices,
+    requires=("scipy",),
 )
-add_function_test(TestConvexFaceClip, "test_face_clip_deterministic", test_face_clip_deterministic, devices=devices)
+add_function_test(
+    TestConvexFaceClip,
+    "test_face_clip_deterministic",
+    test_face_clip_deterministic,
+    devices=devices,
+    requires=("scipy",),
+)
 add_function_test(
     TestConvexFaceClip,
     "test_non_planar_face_stays_within_capacity",
     test_non_planar_face_stays_within_capacity,
     devices=devices,
+    requires=("scipy",),
 )
 add_function_test(
     TestConvexFaceClip,
     "test_non_planar_face_clip_is_bounds_checked",
     test_non_planar_face_clip_is_bounds_checked,
     devices=["cpu"],
+    requires=("scipy",),
 )
-add_function_test(TestConvexFaceClip, "test_rounded_hull_settles", test_rounded_hull_settles, devices=cuda_devices)
+add_function_test(
+    TestConvexFaceClip,
+    "test_rounded_hull_settles",
+    test_rounded_hull_settles,
+    devices=cuda_devices,
+    requires=("scipy",),
+)
 
 
 if __name__ == "__main__":

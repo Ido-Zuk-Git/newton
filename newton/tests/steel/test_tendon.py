@@ -82,7 +82,7 @@ class _Run:
         with warnings.catch_warnings():
             # solve_mode="colored" on CPU warns that it runs the serial sweep; the CPU cases cover exactly that.
             warnings.filterwarnings(
-                "ignore", message="SolverSteel: solve_mode='colored' runs", category=newton.exceptions.NewtonWarning
+                "ignore", message="SolverSteel: solve_mode='colored' runs", category=newton.NewtonWarning
             )
             self.solver = SolverSteel(self.model, solve_mode=solve_mode, **solver_kwargs)
         self.state_0, self.state_1 = self.model.state(), self.model.state()
@@ -237,10 +237,7 @@ def test_tendon_across_articulations_is_ignored(test, device):
         warnings.simplefilter("always")
         run = _Run(mjcf, device, iterations=8)
     test.assertTrue(
-        any(
-            "cross-articulation" in str(w.message) and issubclass(w.category, newton.exceptions.NewtonWarning)
-            for w in caught
-        )
+        any("cross-articulation" in str(w.message) and issubclass(w.category, newton.NewtonWarning) for w in caught)
     )
     test.assertIsNone(run.solver.tendon_lengths())
     run.step(1.0e-3, 100)
@@ -545,12 +542,12 @@ def test_tendon_margin_and_routed_tendons_warn(test, device):
     mjcf = f"""<mujoco>{_HEAD}<worldbody>{_frame(_slider("m", "0 0 1", axis="1 0 0"))}</worldbody>
     <tendon><fixed name="t" limited="true" range="-1 1" margin="0.1"><joint joint="m" coef="1"/></fixed></tendon>
     </mujoco>"""
-    with test.assertWarnsRegex(newton.exceptions.NewtonWarning, "margin is not supported.*'t'"):
+    with test.assertWarnsRegex(newton.NewtonWarning, "margin is not supported.*'t'"):
         _Run(mjcf, device, iterations=4)
     builder = newton.ModelBuilder()
     body = builder.add_body(xform=wp.transform(p=(0.0, 0.0, 0.5)), mass=1.0)
     builder.add_tendon([newton.TendonGuide(body=-1, offset=(0.0, 0.0, 1.0)), newton.TendonGuide(body=body)])
-    with test.assertWarnsRegex(newton.exceptions.NewtonWarning, "1 routed tendons"):
+    with test.assertWarnsRegex(newton.NewtonWarning, "1 routed tendons"):
         SolverSteel(builder.finalize(device=device))
 
 
@@ -819,7 +816,7 @@ def _fresh_copy(run, mode, **solver_kwargs):
         solver_kwargs.setdefault("articulated_contact_response", "propagation")
     with warnings.catch_warnings():
         warnings.filterwarnings(
-            "ignore", message="SolverSteel: solve_mode='colored' runs", category=newton.exceptions.NewtonWarning
+            "ignore", message="SolverSteel: solve_mode='colored' runs", category=newton.NewtonWarning
         )
         solver = SolverSteel(run.model, solve_mode=mode, **solver_kwargs)
     state_0, state_1 = run.model.state(), run.model.state()
