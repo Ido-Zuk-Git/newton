@@ -9871,7 +9871,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             "a CPU device": not model.device.is_cuda,
             "row phases (row_schedule or propagation)": row_phases,
             "the paired factor-coordinate solve": self._paired_factor_coordinates,
-            "the articulation-local solve fast path": self._local_internal_fast_path,
+            # The world mask (articulation-local fast path, pinch blocks) hands worlds to other solves.
+            "the articulation-local solve fast path or pinch blocks": self._mf_gs_world_mask,
+            "articulated rolling friction": self._articulated_rolling,
             f"friction_mode={self._friction_mode!r}": self._friction_mode in ("bisection", "bisection_desaxce"),
         }
         reasons = [name for name, on in blocked.items() if on]
@@ -22269,6 +22271,7 @@ def _get_pgs_solve_mf_gs_kernel(
             "factor_coordinates": factor_coordinates,
             "skip_local_internal_worlds": skip_local_internal_worlds,
             "split_phases_only": split_phases_only,
+            "articulated_rolling": articulated_rolling,
             # The dense block solve (lane 0) rounds differently once the compiler contracts its products into FMAs
             # differently in the packed kernel (bitwise with fuse_fp off), so it keeps one world per warp.
             f"friction_mode={friction_mode!r}": friction_mode in ("bisection", "bisection_desaxce"),
