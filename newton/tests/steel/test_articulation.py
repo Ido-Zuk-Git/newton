@@ -7286,13 +7286,15 @@ def test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor(test, device
     tree, other closures or other mimic rows is rejected at construction, also when it lies outside the 64
     articulations and the worlds 1, W / 2 and W - 1 the checks used to sample (world 2 of 200 ran on world 0's plan
     and landed 0.4 m off the serial sweep). Here world 2 of 100 differs. A world that only declares fixed siblings in
-    another order has the same plan and is accepted."""
+    another order has the same plan and is accepted. The sweep mode also names its layout limits: one loop-closed
+    articulation per world, alone in its size group (a free rigid body is a 6-DOF articulation)."""
 
-    def four_bar(builder, tree="std", closure="std", mimic="std", pads=None):
+    def four_bar(builder, tree="std", closure="std", mimic="std", pads=None, root="free", y=0.0):
         # The landing four-bar's links; tree "alt" hangs crank 1 from the coupler and closes it to the base (same
         # 9 DOFs), closure "alt" closes the coupler to the base (same 3 rows), mimic "alt" swaps the mimic row's
         # follower and leader (same row count); mimic None adds no mimic row. pads "std" or "swapped" welds two pads
-        # to crank 1, declared in that order, and closes the coupler to the first pad, at crank 1's tip.
+        # to crank 1, declared in that order, and closes the coupler to the first pad, at crank 1's tip. root "ball"
+        # hangs the base from the world (a fixed-base 6-DOF mechanism); y [m] shifts the mechanism sideways.
         def at(x, z):
             return wp.transform(wp.vec3(x, 0.0, z), wp.quat_identity())
 
@@ -7301,8 +7303,11 @@ def test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor(test, device
         crank1 = builder.add_link(mass=0.2, inertia=wp.mat33(np.eye(3) * 1.0e-3))
         coupler = builder.add_link(mass=0.3, inertia=wp.mat33(np.eye(3) * 2.0e-3))
         hinge = {"axis": wp.vec3(0.0, 1.0, 0.0)}
+        anchor = wp.transform(wp.vec3(0.0, y, 0.3), wp.quat_identity())
         joints = [
-            builder.add_joint_free(base, parent_xform=at(0.0, 0.3)),
+            builder.add_joint_free(base, parent_xform=anchor)
+            if root == "free"
+            else builder.add_joint_ball(-1, base, parent_xform=anchor),
             builder.add_joint_revolute(base, crank0, parent_xform=at(-0.15, 0.0), child_xform=at(0.0, 0.1), **hinge),
             builder.add_joint_revolute(
                 crank0, coupler, parent_xform=at(0.0, -0.1), child_xform=at(-0.15, 0.0), **hinge
@@ -7336,6 +7341,10 @@ def test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor(test, device
             follower, leader = (joints[3], joints[1]) if mimic == "std" else (joints[1], joints[3])
             builder.set_joint_mimic(follower, leader)
 
+    def free_box(builder):
+        box = builder.add_body(xform=wp.transform(wp.vec3(0.6, 0.0, 0.1), wp.quat_identity()), mass=0.2)
+        builder.add_shape_box(box, hx=0.03, hy=0.03, hz=0.03)
+
     def build(worlds, fill):
         builder = newton.ModelBuilder()
         for w in range(worlds):
@@ -7344,14 +7353,24 @@ def test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor(test, device
             builder.add_world(world, xform=wp.transform(wp.vec3(2.0 * w, 0.0, 0.0), wp.quat_identity()))
         return builder.finalize(device=device)
 
-    plain, elim = _SPARSE_DIRECT, _SPARSE_ELIM
+    plain, elim, sweep = _SPARSE_DIRECT, _SPARSE_ELIM, _SPARSE_SWEEP
     factored = {"closure_direct_mimic": "factor"}
-    no_mimic = ((plain, "off"), (elim, "elim"))
-    with_mimic = ((elim, "elim"), ({**elim, **factored}, "elim, mimic factor"), ({**plain, **factored}, "mimic factor"))
+    no_mimic = ((plain, "off"), (elim, "elim"), (sweep, "sweep"))
+    with_mimic = (
+        (elim, "elim"),
+        ({**elim, **factored}, "elim, mimic factor"),
+        ({**plain, **factored}, "mimic factor"),
+        (sweep, "sweep"),
+        ({**sweep, **factored}, "sweep, mimic factor"),
+    )
+    sweep_only = ((sweep, "sweep"),)
     cases = (
         ("tree", lambda b, w: four_bar(b, tree="alt" if w == 2 else "std", mimic=None), no_mimic, "identical"),
         ("closures", lambda b, w: four_bar(b, closure="alt" if w == 2 else "std", mimic=None), no_mimic, "closures"),
         ("mimic rows", lambda b, w: four_bar(b, mimic="alt" if w == 2 else "std"), with_mimic, "mimic rows differ"),
+        ("sizes", lambda b, w: four_bar(b, root="ball" if w == 2 else "free", mimic=None), sweep_only, "DOF count"),
+        ("two mechanisms", lambda b, w: (four_bar(b, mimic=None), four_bar(b, y=0.5, mimic=None)), sweep_only, "one"),
+        ("free body", lambda b, w: (four_bar(b, root="ball", mimic=None), free_box(b)), sweep_only, "free rigid body"),
     )
     for name, fill, modes, message in cases:
         model = build(100, fill)

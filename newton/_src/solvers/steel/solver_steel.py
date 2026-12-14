@@ -8960,7 +8960,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         sizes = np.unique(response[mech])
         if len(sizes) != 1:
             raise NotImplementedError(
-                "closure_direct_contacts='sweep' needs every loop-closed articulation to have the same DOF count"
+                "closure_direct_contacts='sweep' needs every loop-closed articulation to have the same DOF count "
+                "(one identical mechanism per world)"
             )
         size = int(sizes[0])
         group = self._group_to_art[size].numpy()
@@ -8968,6 +8969,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise NotImplementedError(
                 "closure_direct_contacts='sweep' needs one loop-closed articulation per world, and no other "
                 f"articulation of its size ({size} DOFs) in the model"
+                + (" (a free rigid body counts as a 6-DOF articulation)" if size == 6 else "")
             )
         if not np.array_equal(plan.articulation_world[group], np.arange(self._world_count)):
             raise NotImplementedError(
