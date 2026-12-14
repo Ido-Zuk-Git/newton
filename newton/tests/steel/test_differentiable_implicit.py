@@ -337,7 +337,8 @@ class _PatchScene:
                 **options,
             )
         solver._differentiable_step._patch_history_chain = chain
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * self.worlds, deterministic=deterministic)
+        mode = wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * self.worlds, deterministic=mode)
         states = [model.state(requires_grad=True) for _ in range(self.settle + self.steps + 1)]
         newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
         settling, control = model.control(), model.control()

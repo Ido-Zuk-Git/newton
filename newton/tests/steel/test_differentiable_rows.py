@@ -208,6 +208,7 @@ def test_stuck_velocity_limit_rows_are_unsupported(test, device):
     options = {
         "iterations": 48,
         "friction_anchor_beta": 0.0,
+        "enable_joint_limits": False,
         "enable_joint_velocity_limits": True,
         "velocity_limit_activation_fraction": 0.7,
     }

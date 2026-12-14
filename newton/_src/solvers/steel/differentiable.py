@@ -41,7 +41,6 @@ from .differentiable_implicit import (
     cholesky_adjoint_right,
     cholesky_adjoint_scatter,
     pgs_implicit_adjoint,
-    pgs_implicit_adjoint_tiled,
 )
 from .friction import contact_tangent_basis
 from .friction_patches import (
@@ -52,12 +51,12 @@ from .friction_patches import (
     link_patch_rows,
 )
 from .kernels import (
+    PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
-    PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     PGS_CONSTRAINT_TYPE_MIMIC,
@@ -164,6 +163,7 @@ def validate_differentiable_options(model: Model, production_forward: bool, opti
     checks = (
         (not model.requires_grad, "a model finalized with requires_grad=True"),
         (model.particle_count > 0, "no particles"),
+        (getattr(model, "_has_rod_joints", False), "no rod joints"),
         (mirrored and options["solve_mode"] != "serial", 'solve_mode="serial"'),
         (mirrored and options["contact_warmstart"], "contact_warmstart=False"),
         (options["contact_compliance"], "contact_compliance=False"),
@@ -200,8 +200,7 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         (solver._preelim_active, "enable_bilateral_preelimination=False"),
         (solver._adhesion_enabled, "no steel:adhesion"),
         (solver._distance_limit_count, "no DISTANCE joint limits"),
-        (getattr(solver.model, "_has_rod_joints", False), "no rod joints"),
-        (solver._articulated_rolling, "articulated_rolling_friction=False"),
+        (solver._articulated_rolling_friction, "articulated_rolling_friction=False"),
     )
     for unsupported, requirement in checks:
         if unsupported:
@@ -2254,8 +2253,14 @@ class DifferentiableStep:
         device = solver.model.device
         worlds = solver._world_count
         compact_m = min(rows, int(implicit_mf.COMPACT_MAX))
-        art_vec = {size: wp.zeros((solver._n_arts_by_size[size], size), dtype=wp.float32, device=device) for size in solver._size_groups}
-        art_vec2 = {size: wp.zeros((solver._n_arts_by_size[size], size), dtype=wp.float32, device=device) for size in solver._size_groups}
+        art_vec = {
+            size: wp.zeros((solver._n_arts_by_size[size], size), dtype=wp.float32, device=device)
+            for size in solver._size_groups
+        }
+        art_vec2 = {
+            size: wp.zeros((solver._n_arts_by_size[size], size), dtype=wp.float32, device=device)
+            for size in solver._size_groups
+        }
         scratch = {
             "rows": rows,
             "compact_m": compact_m,
@@ -2313,7 +2318,9 @@ class DifferentiableStep:
         self._mf_implicit_scratch = scratch
         return scratch
 
-    def _mf_matvec_C_add(self, c: _ContactBuffers, all_rows: wp.array, vec: wp.array, out_row: wp.array, scratch: dict) -> None:
+    def _mf_matvec_C_add(
+        self, c: _ContactBuffers, all_rows: wp.array, vec: wp.array, out_row: wp.array, scratch: dict
+    ) -> None:
         """out_row += C vec = sum_g J_g (Y_g^T vec), matrix-free in O(m * n_dofs)."""
         solver = self.solver
         device = solver.model.device
@@ -2325,7 +2332,15 @@ class DifferentiableStep:
             wp.launch(
                 implicit_mf.mf_art_dot_rows,
                 dim=(n_arts, size),
-                inputs=[c.Y[size], vec, solver._group_to_art[size], solver._art_to_world, all_rows, 0, scratch["active_count"]],
+                inputs=[
+                    c.Y[size],
+                    vec,
+                    solver._group_to_art[size],
+                    solver._art_to_world,
+                    all_rows,
+                    0,
+                    scratch["active_count"],
+                ],
                 outputs=[art_vec],
                 device=device,
                 record_tape=False,
@@ -5324,14 +5339,22 @@ class _ContactBuffers:
         diag_chain_groups = len(solver._size_groups) - 1 if (ordered or skip_dense_C) else 0
         self.rhs_bias = zeros((worlds, rows) if ordered else (1, 1))
         self.rhs_chain = [zeros((worlds, rows)) for _ in range(partial_groups)]
-        self.C_chain = [] if skip_dense_C else [zeros((worlds, rows, rows), requires_grad=c_requires_grad) for _ in range(partial_groups)]
+        self.C_chain = (
+            []
+            if skip_dense_C
+            else [zeros((worlds, rows, rows), requires_grad=c_requires_grad) for _ in range(partial_groups)]
+        )
         self.diag_chain = [zeros((worlds, rows)) for _ in range(diag_chain_groups)]
         self.rhs_restituted = zeros((worlds, rows))
         self.row_rebound_velocity = zeros((worlds, rows))
         self.row_max_depenetration = zeros((worlds, rows))
         self.diag = zeros((worlds, rows))
         self.diag_raw = zeros((worlds, rows), wp.float32, False)
-        self.C = zeros((1, 1, 1), wp.float32, False) if skip_dense_C else zeros((worlds, rows, rows), requires_grad=c_requires_grad)
+        self.C = (
+            zeros((1, 1, 1), wp.float32, False)
+            if skip_dense_C
+            else zeros((worlds, rows, rows), requires_grad=c_requires_grad)
+        )
         self.impulses = [zeros((worlds, rows)) for _ in range(sweeps + 1)]
         # Contact torsion: the spin rows of each sweep read the contact rows' impulses after their own sweep.
         torsion_iterations = sweeps if solver._contact_torsion_enabled else 0

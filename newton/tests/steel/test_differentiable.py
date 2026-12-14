@@ -204,6 +204,14 @@ def test_rejects_unsupported_configs(test, device):
             SolverSteel(model, differentiable=True, **kwargs)
     with test.assertRaisesRegex(ValueError, "requires_grad=True"):
         SolverSteel(_build_chain(device, requires_grad=False), differentiable=True)
+    rods = newton.ModelBuilder()
+    rods.add_rod(
+        rod=newton.Rod.create_straight(
+            start=(0.0, 0.0, 0.1), direction=(1.0, 0.0, 0.0), length=0.4, segment_count=4, radius=0.02
+        )
+    )
+    with test.assertRaisesRegex(ValueError, "no rod joints"):
+        SolverSteel(rods.finalize(device=device, requires_grad=True), differentiable=True)
     if wp.get_device(device).is_cuda:
         with test.assertRaisesRegex(ValueError, "fuse_joint_velocity_limits=False"):
             SolverSteel(
@@ -212,6 +220,8 @@ def test_rejects_unsupported_configs(test, device):
                 drive_mode="rows",
                 enable_joint_velocity_limits=True,
             )
+        with test.assertRaisesRegex(ValueError, "articulated_rolling_friction=False"):
+            SolverSteel(model, differentiable=True, articulated_rolling_friction=True)
 
     # The CUDA default turns momentum on; the mirrored forward resolves it to plain sweeps, the default
     # (production) forward keeps the default step's choice.
@@ -2079,7 +2089,10 @@ _LIMIT_FORCE = np.array([5.0, -3.0, 2.0], np.float32)
 _LIMIT_CASES = (
     ({"enable_joint_limits": True, "joint_limit_activation_gap": 0.2}, 1.0e6),
     ({"enable_joint_limits": True}, 1.0e6),
-    ({"enable_joint_velocity_limits": True, "velocity_limit_activation_fraction": 0.7}, 1.5),
+    (
+        {"enable_joint_limits": False, "enable_joint_velocity_limits": True, "velocity_limit_activation_fraction": 0.7},
+        1.5,
+    ),
     (
         {
             "enable_joint_limits": True,
@@ -2116,7 +2129,8 @@ def test_joint_limits_match_default(test, device):
         model = _build_limited_chain(device, requires_grad=False, velocity_limit=velocity_limit)
         reference = _limited_rollout(model, SolverSteel(model, **options), _LIMIT_FORCE, 40)[0][-1]
         model = _build_limited_chain(device, requires_grad=False, velocity_limit=velocity_limit)
-        free = _limited_rollout(model, SolverSteel(model, iterations=12), _LIMIT_FORCE, 40)[0][-1]
+        free_solver = SolverSteel(model, iterations=12, enable_joint_limits=False)
+        free = _limited_rollout(model, free_solver, _LIMIT_FORCE, 40)[0][-1]
         model = _build_limited_chain(device, velocity_limit=velocity_limit)
         result = _limited_rollout(model, SolverSteel(model, differentiable=True, **options), _LIMIT_FORCE, 40)[0][-1]
         with test.subTest(**options):
@@ -2541,7 +2555,7 @@ def _production_pipeline(model):
     return newton.CollisionPipeline(
         model,
         rigid_contact_max=128,
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         convex_face_clip=True,
         contact_matching="sticky",
         reduce_contacts=False,
@@ -2924,7 +2938,7 @@ def test_surface_velocity_matches_default(test, device):
         model, twin = _build_surface_belt(device, requires_grad=False), _build_surface_belt(device)
         reference_solver = SolverSteel(model, **options)
         solver = SolverSteel(twin, differentiable=True, **options)
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         states = [model.state() for _ in range(61)]
         newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])

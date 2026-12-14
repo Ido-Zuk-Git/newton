@@ -6,11 +6,19 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
-import newton
 import numpy as np
 import warp as wp
-from newton._src.solvers.steel.differentiable import DifferentiableOptions
+
+import newton
+from newton._src.solvers.steel import differentiable_implicit_mf as imf
+from newton._src.solvers.steel.differentiable import (
+    DifferentiableDiagnostics,
+    DifferentiableOptions,
+    DifferentiableStep,
+)
+from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT, PGS_CONSTRAINT_TYPE_MIMIC
 from newton.solvers import SolverSteel
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -103,7 +111,7 @@ def test_matrix_free_implicit_cuda_graph_capture(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=4096, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=4096, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = SolverSteel(
         model,
         iterations=40,
@@ -200,11 +208,6 @@ def test_matrix_free_implicit_cuda_graph_capture(test, device):
 
 def test_matrix_free_gmres_unconverged_poisons_gradients(test, device):
     """Coupled ill-conditioned >COMPACT_MAX-row system that fails GMRES convergence must poison rhs.grad, error, and status."""
-    from types import SimpleNamespace
-
-    from newton._src.solvers.steel import differentiable_implicit_mf as imf
-    from newton._src.solvers.steel.differentiable import DifferentiableStep
-    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
 
     rows = int(imf.COMPACT_MAX) + 16
     rng = np.random.default_rng(0)
@@ -363,8 +366,6 @@ def test_matrix_free_three_size_groups_production(test, device):
 
 def test_matrix_free_vlim_65_rows_no_truncation(test, device):
     """Mobile velocity-limit rows above COMPACT_MAX must all be collected and reconstructed without truncation."""
-    from newton._src.solvers.steel import differentiable_implicit_mf as imf
-    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
 
     n = int(imf.COMPACT_MAX) + 1
     row_count = wp.array([n], dtype=wp.int32, device=device)
@@ -402,7 +403,24 @@ def test_matrix_free_vlim_65_rows_no_truncation(test, device):
     wp.launch(
         imf.mf_solve_vlim_large,
         dim=1,
-        inputs=[active_count, active_rows, diag_raw, change, J, Y, wg_start, wg_groups, 1, dv, J, Y, wg_start, wg_groups, 0, dv],
+        inputs=[
+            active_count,
+            active_rows,
+            diag_raw,
+            change,
+            J,
+            Y,
+            wg_start,
+            wg_groups,
+            1,
+            dv,
+            J,
+            Y,
+            wg_start,
+            wg_groups,
+            0,
+            dv,
+        ],
         outputs=[impulses],
         device=device,
     )
@@ -420,7 +438,7 @@ def test_matrix_free_gmres_refinement_and_error(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=4096, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=4096, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = SolverSteel(
         model,
         iterations=40,
@@ -473,11 +491,6 @@ def test_matrix_free_gmres_refinement_and_error(test, device):
 
 def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device):
     """Non-converged GMRES correction solve flags the world unconverged and poisons gradients and error."""
-    from types import SimpleNamespace
-
-    from newton._src.solvers.steel import differentiable_implicit_mf as imf
-    from newton._src.solvers.steel.differentiable import DifferentiableStep
-    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
 
     n = int(imf.COMPACT_MAX) + 16
     eps = 1e-6
@@ -630,7 +643,7 @@ def test_matrix_free_shared_row_grad_pool_multistep_replay(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 2)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     solver_prod = SolverSteel(
         model,
@@ -708,23 +721,23 @@ def test_matrix_free_runtime_joint_limit_edits(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     l0 = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
     l1 = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
-    j0 = builder.add_joint_prismatic(
-        parent=-1, child=l0, axis=(1.0, 0.0, 0.0), limit_lower=-1.0e20, limit_upper=1.0e20
-    )
-    j1 = builder.add_joint_prismatic(
-        parent=l0, child=l1, axis=(0.0, 1.0, 0.0), limit_lower=-0.1, limit_upper=1.0e20
-    )
+    j0 = builder.add_joint_prismatic(parent=-1, child=l0, axis=(1.0, 0.0, 0.0), limit_lower=-1.0e20, limit_upper=1.0e20)
+    j1 = builder.add_joint_prismatic(parent=l0, child=l1, axis=(0.0, 1.0, 0.0), limit_lower=-0.1, limit_upper=1.0e20)
     builder.add_articulation([j0, j1])
     model = builder.finalize(device=device, requires_grad=True)
 
     opts = DifferentiableOptions(pgs_adjoint="implicit", forward="production", world_diagnostics=True)
-    solver_before = SolverSteel(model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts)
+    solver_before = SolverSteel(
+        model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts
+    )
 
     # 1. Unlimited -> finite and 1-sided -> 2-sided without recreating solver (with and without notify).
     model.joint_limit_lower.assign(np.array([-0.1, -0.1], dtype=np.float32))
     model.joint_limit_upper.assign(np.array([0.1, 0.1], dtype=np.float32))
 
-    solver_after = SolverSteel(model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts)
+    solver_after = SolverSteel(
+        model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts
+    )
 
     def _run_step(solver):
         s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
@@ -738,13 +751,19 @@ def test_matrix_free_runtime_joint_limit_edits(test, device):
         s1.joint_qd.grad.fill_(1.0)
         tape.backward()
         wp.synchronize_device(device)
-        return s1.joint_qd.numpy().copy(), s0.joint_qd.grad.numpy().copy(), solver.differentiable_diagnostics(s1).flags.numpy().copy()
+        return (
+            s1.joint_qd.numpy().copy(),
+            s0.joint_qd.grad.numpy().copy(),
+            solver.differentiable_diagnostics(s1).flags.numpy().copy(),
+        )
 
     qd_b, g_b, f_b = _run_step(solver_before)
     qd_a, g_a, f_a = _run_step(solver_after)
     test.assertTrue(solver_before._differentiable_step._matrix_free_implicit)
     test.assertIsNotNone(solver_before._differentiable_step._mf_implicit_scratch)
-    test.assertLess(solver_before._differentiable_step._mf_implicit_scratch["rows"], solver_before.articulation_constraint_max)
+    test.assertLess(
+        solver_before._differentiable_step._mf_implicit_scratch["rows"], solver_before.articulation_constraint_max
+    )
     np.testing.assert_allclose(qd_b, qd_a, rtol=0.0, atol=1.0e-6)
     np.testing.assert_allclose(g_b, g_a, rtol=1.0e-5, atol=1.0e-5)
     np.testing.assert_array_equal(f_b, f_a)
@@ -754,7 +773,9 @@ def test_matrix_free_runtime_joint_limit_edits(test, device):
     if wp.get_device(device).is_cuda:
         model.joint_limit_lower.assign(np.array([-1.0e20, -1.0e20], dtype=np.float32))
         model.joint_limit_upper.assign(np.array([1.0e20, 1.0e20], dtype=np.float32))
-        solver_g = SolverSteel(model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts)
+        solver_g = SolverSteel(
+            model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts
+        )
         s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
         ctrl = model.control(requires_grad=True)
         s0.joint_q.assign(np.array([0.2, 0.2], dtype=np.float32))
@@ -788,10 +809,6 @@ def test_matrix_free_runtime_joint_limit_edits(test, device):
 
 def test_matrix_free_qr_redundant_rows_min_norm_no_damping(test, device):
     """Rank-deficient m_act <= 64 system at implicit_regularization=0.0 returns exact min-norm solution and reports rank deficiency."""
-    from types import SimpleNamespace
-
-    from newton._src.solvers.steel.differentiable import DifferentiableStep
-    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
 
     n, rank_true = 16, 6
     rng = np.random.default_rng(11)
@@ -884,7 +901,7 @@ def test_matrix_free_qr_redundant_box_contacts_no_damping(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = SolverSteel(
         model,
         iterations=40,
@@ -951,7 +968,7 @@ def test_contact_geometry_turning_sphere_pair_fd(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     def _make_solver(geom_deriv):
         return SolverSteel(
@@ -1018,7 +1035,11 @@ def test_contact_geometry_turning_sphere_pair_fd(test, device):
 
     test.assertGreater(abs(fd), 1.0, f"Expected strong turning-normal sensitivity, got fd={fd}")
     test.assertLess(abs(g_on - fd) / abs(fd), 0.05, f"geom=True grad {g_on} vs fd {fd} (geom=False was {g_off})")
-    test.assertLess(abs(g_on - fd), 0.2 * abs(g_off - fd), f"Expected geom=True ({g_on}) >> closer to fd ({fd}) than geom=False ({g_off})")
+    test.assertLess(
+        abs(g_on - fd),
+        0.2 * abs(g_off - fd),
+        f"Expected geom=True ({g_on}) >> closer to fd ({fd}) than geom=False ({g_off})",
+    )
 
 
 def test_contact_geometry_rolling_capsule_plane_fd(test, device):
@@ -1040,7 +1061,7 @@ def test_contact_geometry_rolling_capsule_plane_fd(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     def _make_solver(geom_deriv):
         return SolverSteel(
@@ -1152,14 +1173,30 @@ def _run_box_turning_face_fd(test, device, upper_kind: str):
         )
         indices = np.array(
             [
-                0, 4, 2,
-                0, 3, 4,
-                0, 5, 3,
-                0, 2, 5,
-                1, 2, 4,
-                1, 4, 3,
-                1, 3, 5,
-                1, 5, 2,
+                0,
+                4,
+                2,
+                0,
+                3,
+                4,
+                0,
+                5,
+                3,
+                0,
+                2,
+                5,
+                1,
+                2,
+                4,
+                1,
+                4,
+                3,
+                1,
+                3,
+                5,
+                1,
+                5,
+                2,
             ],
             dtype=np.int32,
         )
@@ -1170,7 +1207,7 @@ def _run_box_turning_face_fd(test, device, upper_kind: str):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     def _make_solver(geom_deriv):
         return SolverSteel(
@@ -1240,8 +1277,14 @@ def _run_box_turning_face_fd(test, device, upper_kind: str):
     fd = float(np.dot(seed, sp.joint_qd.numpy() - sm.joint_qd.numpy()) / (2.0 * eps))
 
     test.assertGreater(abs(fd), 0.1, f"{upper_kind}: expected strong turning-face sensitivity, got fd={fd}")
-    test.assertLess(abs(ad_on - fd) / abs(fd), 0.05, f"{upper_kind}: geom=True {ad_on} vs fd {fd} (geom=False {ad_off})")
-    test.assertLess(abs(ad_on - fd), 0.2 * abs(ad_off - fd), f"{upper_kind}: geom=True ({ad_on}) should beat geom=False ({ad_off}) vs fd ({fd})")
+    test.assertLess(
+        abs(ad_on - fd) / abs(fd), 0.05, f"{upper_kind}: geom=True {ad_on} vs fd {fd} (geom=False {ad_off})"
+    )
+    test.assertLess(
+        abs(ad_on - fd),
+        0.2 * abs(ad_off - fd),
+        f"{upper_kind}: geom=True ({ad_on}) should beat geom=False ({ad_off}) vs fd ({fd})",
+    )
 
 
 def test_contact_geometry_box_box_turning_face_fd(test, device):
@@ -1272,7 +1315,7 @@ def test_contact_geometry_box_box_face_to_edge_switch_fd(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     def _make_solver(geom_deriv):
         return SolverSteel(
@@ -1346,7 +1389,11 @@ def test_contact_geometry_box_box_face_to_edge_switch_fd(test, device):
     fd = float(np.dot(seed, sp.joint_qd.numpy() - sm.joint_qd.numpy()) / (2.0 * eps))
     test.assertGreater(abs(fd), 0.1, f"Expected turning-face sensitivity on interior face, got fd={fd}")
     test.assertLess(abs(ad_on - fd) / abs(fd), 0.05, f"face interior AD {ad_on} vs FD {fd} (geom=False {ad_off})")
-    test.assertLess(abs(ad_on - fd), 0.2 * abs(ad_off - fd), f"Expected geom=True ({ad_on}) to beat geom=False ({ad_off}) vs FD ({fd})")
+    test.assertLess(
+        abs(ad_on - fd),
+        0.2 * abs(ad_off - fd),
+        f"Expected geom=True ({ad_on}) to beat geom=False ({ad_off}) vs FD ({fd})",
+    )
 
     # Sweep x across the box edge: interior face (0.05), near edge (0.195), past edge (0.215).
     for x_pos in (0.05, 0.195, 0.215):
@@ -1374,7 +1421,7 @@ def test_contact_geometry_capsule_capsule_endcap_fd(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     def _make_solver(geom_deriv):
         return SolverSteel(
@@ -1439,7 +1486,9 @@ def test_contact_geometry_capsule_capsule_endcap_fd(test, device):
     fd = float(np.dot(seed, sp.joint_qd.numpy() - sm.joint_qd.numpy()) / (2.0 * eps))
 
     test.assertGreater(abs(fd), 1.0, f"Expected strong endcap sensitivity, got fd={fd}")
-    test.assertLess(abs(ad_on - fd) / abs(fd), 0.05, f"CAPSULE-CAPSULE endcap AD {ad_on} vs FD {fd} (geom=False {ad_off})")
+    test.assertLess(
+        abs(ad_on - fd) / abs(fd), 0.05, f"CAPSULE-CAPSULE endcap AD {ad_on} vs FD {fd} (geom=False {ad_off})"
+    )
     test.assertLess(
         abs(ad_on - fd),
         0.2 * abs(ad_off - fd),
@@ -1463,7 +1512,7 @@ def test_contact_geometry_box_ellipsoid_excluded_from_box_face(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     def _make_solver(geom_deriv):
         return SolverSteel(
@@ -1514,7 +1563,9 @@ def test_contact_geometry_box_ellipsoid_excluded_from_box_face(test, device):
 
     ad_on = _run_grad(solver_on)
     ad_off = _run_grad(solver_off)
-    test.assertAlmostEqual(ad_on, ad_off, delta=1.0e-5, msg=f"BOX-ELLIPSOID should fall back to geom=False: on={ad_on} off={ad_off}")
+    test.assertAlmostEqual(
+        ad_on, ad_off, delta=1.0e-5, msg=f"BOX-ELLIPSOID should fall back to geom=False: on={ad_on} off={ad_off}"
+    )
 
 
 def test_matrix_free_scratch_grows_after_contact_free_step(test, device):
@@ -1526,7 +1577,7 @@ def test_matrix_free_scratch_grows_after_contact_free_step(test, device):
     j0 = builder.add_joint_prismatic(parent=-1, child=l0, axis=(0.0, 0.0, 1.0), limit_lower=-1.0, limit_upper=1.0)
     builder.add_articulation([j0])
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     for opts in (
         DifferentiableOptions(
@@ -1597,7 +1648,7 @@ def test_matrix_free_friction_pair_first_zero_diag_residual(test, device):
     j1 = builder.add_joint_prismatic(parent=l0, child=l1, axis=(0.0, 0.0, 1.0))
     builder.add_articulation([j0, j1])
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     def _run(skip_dense_c: bool):
         opts = DifferentiableOptions(
@@ -1661,7 +1712,7 @@ def test_matrix_free_contact_spin_residual_matches_dense(test, device):
         cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.2, mu_rolling=0.1, friction_mode=7),
     )
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     def _run(skip_dense_c: bool):
         opts = DifferentiableOptions(
@@ -1683,7 +1734,9 @@ def test_matrix_free_contact_spin_residual_matches_dense(test, device):
         s0 = model.state(requires_grad=True)
         s1 = model.state(requires_grad=True)
         ctrl = model.control(requires_grad=True)
-        s0.joint_qd.assign(np.array([0.0, 0.0, -0.5, 0.0, 0.0, 20.0, 0.0, 0.0, -0.5, 0.0, 0.0, -20.0], dtype=np.float32))
+        s0.joint_qd.assign(
+            np.array([0.0, 0.0, -0.5, 0.0, 0.0, 20.0, 0.0, 0.0, -0.5, 0.0, 0.0, -20.0], dtype=np.float32)
+        )
         newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
         contacts = pipeline.contacts()
         tape = wp.Tape()
@@ -1714,7 +1767,7 @@ def test_contact_geometry_capsule_side_axial_fd(test, device):
     b0 = builder.add_body(xform=wp.transform((0.19, 0.0, 0.0), wp.quat_identity()), mass=1.0)
     builder.add_shape_sphere(b0, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = SolverSteel(
         model,
         iterations=32,
@@ -1773,10 +1826,6 @@ def test_contact_geometry_capsule_side_axial_fd(test, device):
 
 def test_matrix_free_qr_incompatible_rhs_and_near_threshold(test, device):
     """Compact QR returns documented row-equilibrated min-norm projection and flags incompatible RHS on both paths."""
-    from types import SimpleNamespace
-
-    from newton._src.solvers.steel.differentiable import DifferentiableStep
-    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
 
     def _arr(x, dtype=wp.float32, grad=False):
         return wp.array(np.asarray(x), dtype=dtype, device=device, requires_grad=grad)
@@ -1838,7 +1887,11 @@ def test_matrix_free_qr_incompatible_rhs_and_near_threshold(test, device):
         tape.backward()
         wp.synchronize_device(device)
         test.assertEqual(step._tiled_sweeps, tiled)
-        return -rhs.grad.numpy()[0].copy(), step.implicit_status.numpy().tolist(), step.implicit_rank_deficient.numpy().tolist()
+        return (
+            -rhs.grad.numpy()[0].copy(),
+            step.implicit_status.numpy().tolist(),
+            step.implicit_rank_deficient.numpy().tolist(),
+        )
 
     tiled_modes = (False, True) if wp.get_device(device).is_cuda else (False,)
     for tiled in tiled_modes:
@@ -1883,7 +1936,7 @@ def test_contact_geometry_short_capsule_side_fd(test, device):
     b0 = builder.add_body(xform=wp.transform((0.19, 0.0, 0.0), q_y), mass=1.0)
     builder.add_shape_capsule(b0, radius=0.1, half_height=0.0005, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = SolverSteel(
         model,
         iterations=32,
@@ -1979,7 +2032,7 @@ def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         builder.replicate(world, 1)
         model = builder.finalize(device=device, requires_grad=True)
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         solver = SolverSteel(
             model,
             iterations=32,
@@ -2004,7 +2057,7 @@ def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
         seed = np.zeros(12, dtype=np.float32)
         seed[cap_qd_off + 4] = 1.0  # omega_y of capsule
 
-        def _step(q_in, tape=None):
+        def _step(q_in, tape=None, model=model, solver=solver, pipeline=pipeline, qd0=qd0):
             s0 = model.state(requires_grad=tape is not None)
             s1 = model.state(requires_grad=tape is not None)
             ctrl = model.control(requires_grad=tape is not None)
@@ -2030,7 +2083,9 @@ def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
 
         tape = wp.Tape()
         s0, s1, n_contacts = _step(q0, tape=tape)
-        test.assertGreaterEqual(n_contacts, 2, f"Expected both capsule endpoints contacting (plane_first={plane_first})")
+        test.assertGreaterEqual(
+            n_contacts, 2, f"Expected both capsule endpoints contacting (plane_first={plane_first})"
+        )
         s1.joint_qd.grad.assign(seed)
         tape.backward()
         wp.synchronize_device(device)
@@ -2049,10 +2104,6 @@ def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
 
 def test_implicit_least_squares_diagnostic_flag(test, device):
     """4-corner redundant contact system sets IMPLICIT_LEAST_SQUARES only for an incompatible seed."""
-    from types import SimpleNamespace
-
-    from newton._src.solvers.steel.differentiable import DifferentiableDiagnostics, DifferentiableStep
-    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
 
     # 4 coplanar corners at (+-1, +-1): J has rank 3 with nullspace [1, -1, -1, 1].
     L_4corner = np.array(
@@ -2067,7 +2118,12 @@ def test_implicit_least_squares_diagnostic_flag(test, device):
     C_4corner = L_4corner @ L_4corner.T
 
     def _arr(data, dtype=wp.float32, grad=False):
-        return wp.array(np.asarray(data, dtype=np.float32 if dtype == wp.float32 else np.int32), dtype=dtype, device=device, requires_grad=grad)
+        return wp.array(
+            np.asarray(data, dtype=np.float32 if dtype == wp.float32 else np.int32),
+            dtype=dtype,
+            device=device,
+            requires_grad=grad,
+        )
 
     def _zeros(shape, dtype=wp.float32, grad=False):
         return wp.zeros(shape, dtype=dtype, device=device, requires_grad=grad)

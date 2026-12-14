@@ -41,8 +41,6 @@ from .differentiable_implicit import (
     spin_slide_entry,
 )
 from .friction import friction_pair_candidate
-
-IMPLICIT_LEAST_SQUARES = wp.constant(128)
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -56,6 +54,8 @@ from .kernels import (
 )
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
+
+IMPLICIT_LEAST_SQUARES = wp.constant(128)
 
 COMPACT_MAX = wp.constant(128)
 GMRES_K = wp.constant(32)
@@ -263,7 +263,13 @@ def mf_row_dot_art_add(
 
 @wp.func
 def _limit_row_state_mf(
-    kind: int, world: int, i: int, diag_raw: wp.array2d[float], rhs: wp.array2d[float], w: wp.array2d[float], lam: wp.array2d[float]
+    kind: int,
+    world: int,
+    i: int,
+    diag_raw: wp.array2d[float],
+    rhs: wp.array2d[float],
+    w: wp.array2d[float],
+    lam: wp.array2d[float],
 ) -> int:
     if kind == PGS_CONSTRAINT_TYPE_MIMIC:
         return LIMIT_ROW_HELD
@@ -811,7 +817,10 @@ def mf_compact_qr_solve(
         i = active_rows[world, a]
         cls = row_class[world, i]
         if cls == ROW_ACTIVE:
-            reg = regularization * diag_raw[world, i] + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            reg = (
+                regularization * diag_raw[world, i]
+                + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            )
             for b in range(m_act):
                 M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
         elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
@@ -989,7 +998,9 @@ def mf_compact_qr_solve(
         for a in range(m_act):
             r_small[world, a] = u_small[world, a]
         for correction in range(corrections):
-            _apply_damping_transposed_compact(world, m_act, regularization, active_rows, row_class, diag_raw, lam, r_small)
+            _apply_damping_transposed_compact(
+                world, m_act, regularization, active_rows, row_class, diag_raw, lam, r_small
+            )
             _qr_apply_solve(M_small, perm_small, row_scale, q_tau, rz_tau, world, m_act, rank, r_small, z_small)
             for a in range(m_act):
                 r_small[world, a] = z_small[world, a]
@@ -1076,7 +1087,10 @@ def mf_compact_qr_solve_tiled(
         i = active_rows[world, a]
         cls = row_class[world, i]
         if cls == ROW_ACTIVE:
-            reg = regularization * diag_raw[world, i] + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            reg = (
+                regularization * diag_raw[world, i]
+                + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            )
             for b in range(lane, m_act, LANES):
                 M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
         elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
@@ -1261,7 +1275,9 @@ def mf_compact_qr_solve_tiled(
                     M_small[world, i, j] = M_small[world, i, j] - s * M_small[world, k, j]
             _barrier()
 
-    incompat = _qr_apply_solve_tiled(M_small, perm_small, row_scale, q_tau, rz_tau, world, lane, m_act, rank, r_small, u_small)
+    incompat = _qr_apply_solve_tiled(
+        M_small, perm_small, row_scale, q_tau, rz_tau, world, lane, m_act, rank, r_small, u_small
+    )
 
     corrections = refinement
     if error and regularization > 0.0:
@@ -1272,9 +1288,13 @@ def mf_compact_qr_solve_tiled(
         _barrier()
         for correction in range(corrections):
             if lane == 0:
-                _apply_damping_transposed_compact(world, m_act, regularization, active_rows, row_class, diag_raw, lam, r_small)
+                _apply_damping_transposed_compact(
+                    world, m_act, regularization, active_rows, row_class, diag_raw, lam, r_small
+                )
             _barrier()
-            _qr_apply_solve_tiled(M_small, perm_small, row_scale, q_tau, rz_tau, world, lane, m_act, rank, r_small, z_small)
+            _qr_apply_solve_tiled(
+                M_small, perm_small, row_scale, q_tau, rz_tau, world, lane, m_act, rank, r_small, z_small
+            )
             for a in range(lane, m_act, LANES):
                 r_small[world, a] = z_small[world, a]
             _barrier()
@@ -1357,7 +1377,10 @@ def mf_compact_lu_solve(
         i = active_rows[world, a]
         cls = row_class[world, i]
         if cls == ROW_ACTIVE:
-            reg = regularization * diag_raw[world, i] + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            reg = (
+                regularization * diag_raw[world, i]
+                + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            )
             for b in range(m_act):
                 M_small[world, a, b] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
         elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
@@ -1514,7 +1537,10 @@ def mf_compact_lu_solve_tiled(
         i = active_rows[world, a]
         cls = row_class[world, i]
         if cls == ROW_ACTIVE:
-            reg = regularization * diag_raw[world, i] + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            reg = (
+                regularization * diag_raw[world, i]
+                + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            )
             for b in range(lane, m_act, LANES):
                 M_small[world, a, b] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
         elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
@@ -1613,7 +1639,9 @@ def mf_compact_lu_solve_tiled(
     _barrier()
     for correction in range(corrections):
         if lane == 0:
-            _apply_damping_transposed_compact(world, m_act, regularization, active_rows, row_class, diag_raw, lam, r_small)
+            _apply_damping_transposed_compact(
+                world, m_act, regularization, active_rows, row_class, diag_raw, lam, r_small
+            )
         _barrier()
         _solve_transposed_tiled(M_small, perm_small, world, lane, m_act, r_small, z_small, r_small)
         if correction < refinement:
@@ -1674,7 +1702,10 @@ def gmres_vk_precond_to_q(
     cls = row_class[world, i]
     y_out[world, i] = 0.0
     if cls == ROW_ACTIVE:
-        d = diag_raw[world, i] * (1.0 + regularization) + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+        d = (
+            diag_raw[world, i] * (1.0 + regularization)
+            + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+        )
         z = V[world, k, i] / d if d > 1.0e-20 else V[world, k, i]
         z_out[world, i] = z
         q_out[world, i] = z
@@ -1740,7 +1771,10 @@ def gmres_apply_precond(
         return
     cls = row_class[world, i]
     if cls == ROW_ACTIVE:
-        d = diag_raw[world, i] * (1.0 + regularization) + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+        d = (
+            diag_raw[world, i] * (1.0 + regularization)
+            + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+        )
         z_out[world, i] = x_in[world, i] / d if d > 1.0e-20 else x_in[world, i]
     elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
         d = diag_raw[world, i] * (1.0 + regularization)
@@ -1842,7 +1876,10 @@ def gmres_add_sparse_mt(
         cls = row_class[world, i]
         xi = x_in[world, i]
         if cls == ROW_ACTIVE:
-            reg = regularization * diag_raw[world, i] + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            reg = (
+                regularization * diag_raw[world, i]
+                + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            )
             y_io[world, i] = y_io[world, i] + reg * xi
         elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
             y_io[world, i] = y_io[world, i] + regularization * diag_raw[world, i] * xi
@@ -1881,7 +1918,9 @@ def gmres_add_sparse_mt(
                 sign_radius = wp.sign(tau) * torsion_radius[world, i]
                 for b in range(m_act):
                     j = active_rows[world, b]
-                    val = spin_slide_entry(world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam)
+                    val = spin_slide_entry(
+                        world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam
+                    )
                     if val != 0.0:
                         y_io[world, j] = y_io[world, j] + val * xi
 
@@ -2703,7 +2742,10 @@ def _gmres_apply_precond_world(
         i = active_rows[world, a]
         cls = row_class[world, i]
         if cls == ROW_ACTIVE:
-            d = diag_raw[world, i] * (1.0 + regularization) + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            d = (
+                diag_raw[world, i] * (1.0 + regularization)
+                + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            )
             z_out[world, i] = x_in[world, i] / d if d > 1.0e-20 else x_in[world, i]
         elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
             d = diag_raw[world, i] * (1.0 + regularization)
@@ -2825,7 +2867,10 @@ def _gmres_apply_mt_world(
         cls = row_class[world, i]
         xi = x_in[world, i]
         if cls == ROW_ACTIVE:
-            reg = regularization * diag_raw[world, i] + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            reg = (
+                regularization * diag_raw[world, i]
+                + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            )
             y_out[world, i] = y_out[world, i] + reg * xi
         elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
             y_out[world, i] = y_out[world, i] + regularization * diag_raw[world, i] * xi
@@ -2862,7 +2907,9 @@ def _gmres_apply_mt_world(
                 sign_radius = wp.sign(tau) * torsion_radius[world, i]
                 for b in range(m_act):
                     j = active_rows[world, b]
-                    val = spin_slide_entry(world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam)
+                    val = spin_slide_entry(
+                        world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam
+                    )
                     if val != 0.0:
                         y_out[world, j] = y_out[world, j] + val * xi
 
@@ -2932,10 +2979,42 @@ def mf_gmres_solve_large(
             if converged[world] != 0:
                 break
             _gmres_apply_mt_world(
-                world, m, m_act, active_rows, row_to_active, row_type, row_parent, row_mu, diag_raw, row_diag,
-                row_w, regularize, regularization, torsion, torsion_group, torsion_radius, patches, ring, lam,
-                row_class, alpha_buf, J0, Y0, wg_start0, wg_groups0, n_dofs0, dv0,
-                J1, Y1, wg_start1, wg_groups1, n_dofs1, dv1, sol_out, q_tmp, y_tmp,
+                world,
+                m,
+                m_act,
+                active_rows,
+                row_to_active,
+                row_type,
+                row_parent,
+                row_mu,
+                diag_raw,
+                row_diag,
+                row_w,
+                regularize,
+                regularization,
+                torsion,
+                torsion_group,
+                torsion_radius,
+                patches,
+                ring,
+                lam,
+                row_class,
+                alpha_buf,
+                J0,
+                Y0,
+                wg_start0,
+                wg_groups0,
+                n_dofs0,
+                dv0,
+                J1,
+                Y1,
+                wg_start1,
+                wg_groups1,
+                n_dofs1,
+                dv1,
+                sol_out,
+                q_tmp,
+                y_tmp,
             )
         r_sq = float(0.0)
         b_sq = float(0.0)
@@ -2963,14 +3042,58 @@ def mf_gmres_solve_large(
                 i = active_rows[world, a]
                 x_tmp[world, i] = V[world, k, i]
             _gmres_apply_precond_world(
-                world, m_act, active_rows, row_type, row_class, diag_raw, row_diag, row_w,
-                regularize, regularization, lam, alpha_buf, x_tmp, z_tmp,
+                world,
+                m_act,
+                active_rows,
+                row_type,
+                row_class,
+                diag_raw,
+                row_diag,
+                row_w,
+                regularize,
+                regularization,
+                lam,
+                alpha_buf,
+                x_tmp,
+                z_tmp,
             )
             _gmres_apply_mt_world(
-                world, m, m_act, active_rows, row_to_active, row_type, row_parent, row_mu, diag_raw, row_diag,
-                row_w, regularize, regularization, torsion, torsion_group, torsion_radius, patches, ring, lam,
-                row_class, alpha_buf, J0, Y0, wg_start0, wg_groups0, n_dofs0, dv0,
-                J1, Y1, wg_start1, wg_groups1, n_dofs1, dv1, z_tmp, q_tmp, y_tmp,
+                world,
+                m,
+                m_act,
+                active_rows,
+                row_to_active,
+                row_type,
+                row_parent,
+                row_mu,
+                diag_raw,
+                row_diag,
+                row_w,
+                regularize,
+                regularization,
+                torsion,
+                torsion_group,
+                torsion_radius,
+                patches,
+                ring,
+                lam,
+                row_class,
+                alpha_buf,
+                J0,
+                Y0,
+                wg_start0,
+                wg_groups0,
+                n_dofs0,
+                dv0,
+                J1,
+                Y1,
+                wg_start1,
+                wg_groups1,
+                n_dofs1,
+                dv1,
+                z_tmp,
+                q_tmp,
+                y_tmp,
             )
             for j in range(k + 1):
                 H[world, j, k] = 0.0
@@ -3034,8 +3157,20 @@ def mf_gmres_solve_large(
                 acc += V[world, j, i] * y_coeff[world, j]
             x_tmp[world, i] = acc
         _gmres_apply_precond_world(
-            world, m_act, active_rows, row_type, row_class, diag_raw, row_diag, row_w,
-            regularize, regularization, lam, alpha_buf, x_tmp, z_tmp,
+            world,
+            m_act,
+            active_rows,
+            row_type,
+            row_class,
+            diag_raw,
+            row_diag,
+            row_w,
+            regularize,
+            regularization,
+            lam,
+            alpha_buf,
+            x_tmp,
+            z_tmp,
         )
         for a in range(m_act):
             i = active_rows[world, a]
@@ -3043,10 +3178,42 @@ def mf_gmres_solve_large(
 
     if converged[world] == 0:
         _gmres_apply_mt_world(
-            world, m, m_act, active_rows, row_to_active, row_type, row_parent, row_mu, diag_raw, row_diag,
-            row_w, regularize, regularization, torsion, torsion_group, torsion_radius, patches, ring, lam,
-            row_class, alpha_buf, J0, Y0, wg_start0, wg_groups0, n_dofs0, dv0,
-            J1, Y1, wg_start1, wg_groups1, n_dofs1, dv1, sol_out, q_tmp, y_tmp,
+            world,
+            m,
+            m_act,
+            active_rows,
+            row_to_active,
+            row_type,
+            row_parent,
+            row_mu,
+            diag_raw,
+            row_diag,
+            row_w,
+            regularize,
+            regularization,
+            torsion,
+            torsion_group,
+            torsion_radius,
+            patches,
+            ring,
+            lam,
+            row_class,
+            alpha_buf,
+            J0,
+            Y0,
+            wg_start0,
+            wg_groups0,
+            n_dofs0,
+            dv0,
+            J1,
+            Y1,
+            wg_start1,
+            wg_groups1,
+            n_dofs1,
+            dv1,
+            sol_out,
+            q_tmp,
+            y_tmp,
         )
         r_sq = float(0.0)
         for a in range(m_act):

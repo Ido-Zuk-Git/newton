@@ -59,7 +59,7 @@ def _initial_velocity(model, seed=0):
 def _taped_rollout(model, options, steps, *, joint_qd=None, target=0.3):
     """Step from rest with ``joint_qd``, colliding every step outside the tape; return solver, tape, states, control."""
     solver = SolverSteel(model, differentiable=True, differentiable_options=options, **_OPTIONS)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     states = [model.state(requires_grad=True) for _ in range(steps + 1)]
     states[0].joint_qd.assign(_initial_velocity(model) if joint_qd is None else joint_qd)
@@ -267,7 +267,7 @@ def test_forward_clears_backward_norms(test, device):
     )
     diagnostics = solver.differentiable_diagnostics(states[1])
     test.assertTrue((diagnostics.adjoint_in.numpy() > 0.0).all())
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     pipeline.collide(states[0], contacts)
     solver.step(states[0], states[1], control, contacts, _DT)
@@ -302,7 +302,7 @@ def test_recomputed_steps_match_one_tape(test, device):
         differentiable=True,
         **_OPTIONS,
     )
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     saved = [(states[k].joint_q.numpy(), states[k].joint_qd.numpy()) for k in range(steps + 1)]
     replay_control = model.control()
@@ -360,7 +360,7 @@ def test_world_diagnostics_in_captured_graph(test, device):
         pgs_adjoint="unrolled", forward="mirrored", world_diagnostics=True, zero_nonfinite_adjoints=True
     )
     solver = SolverSteel(model, differentiable=True, differentiable_options=options, **_OPTIONS)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     steps = 3
     states = [model.state(requires_grad=True) for _ in range(steps + 1)]

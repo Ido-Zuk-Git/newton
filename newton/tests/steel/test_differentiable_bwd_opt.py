@@ -82,7 +82,7 @@ def _run_implicit_grad(
     compute_fd: bool = True,
     steps: int = 2,
 ):
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = SolverSteel(
         model,
         iterations=32,
@@ -171,7 +171,7 @@ def _run_implicit_grad(
 def test_dense_contact_jacobian_custom_adjoint_matches_native_raw_grads(test, device):
     """Custom _dense_contact_jacobian_adj matches native recorded kernel on raw body_q/origin/S/patch grads."""
     model = _build_multiworld_arm_box_model(device, worlds=2)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     rng = np.random.default_rng(17)
 
     for use_patches in (False, True):
@@ -580,7 +580,7 @@ def test_mf_gmres_fused_large_active_graph_capture(test, device):
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 2)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=1024, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=1024, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
     solver = SolverSteel(
         model,
@@ -680,7 +680,7 @@ def test_mf_gmres_fused_large_active_graph_capture(test, device):
 def test_shared_y_default_and_retain_y_per_step_opt_in(test, device):
     """Shared Y (default) and retain_y_per_step=True (opt-in) produce matching gradients with expected buffer sharing."""
     model = _build_multiworld_arm_box_model(device, worlds=2)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     rng = np.random.default_rng(43)
     qd0 = rng.normal(scale=0.35, size=model.joint_dof_count).astype(np.float32)
     w_qd = rng.normal(size=model.joint_dof_count).astype(np.float32)
@@ -828,7 +828,7 @@ def test_compact128_tier_handles_65_to_128_active_rows(test, device):
     s0.joint_qd.assign(qd0)
     newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
     ctl = model.control()
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     pipeline.collide(s0, contacts)
     w_np = rng.normal(size=s0.joint_qd.numpy().shape).astype(np.float32)
@@ -904,7 +904,7 @@ def test_contact_island_decoupling_fd_and_graph_capture(test, device):
     s0.joint_qd.assign(qd0)
     newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
     ctl = model.control()
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     pipeline.collide(s0, contacts)
     w_np = rng.normal(size=s0.joint_qd.numpy().shape).astype(np.float32)
