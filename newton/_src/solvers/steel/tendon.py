@@ -1850,8 +1850,16 @@ class TendonPlan:
             row = np.repeat(slot[is_fixed], count) * size + qd_start[tjoint[entry]] - art_dof_start[art[entry_tendon]]
             order = np.lexsort((entry, entry_tendon, row))
             row_start = np.searchsorted(row[order], np.arange(arts.size * size + 1))
-            spatial_start = np.searchsorted(slot[~is_fixed], np.arange(arts.size + 1))
-            tables = (arts, row_start, entry_tendon[order], entry[order], spatial_start, tendons[~is_fixed])
+            spatial_order = np.argsort(slot[~is_fixed], kind="stable")
+            spatial_start = np.searchsorted(slot[~is_fixed][spatial_order], np.arange(arts.size + 1))
+            tables = (
+                arts,
+                row_start,
+                entry_tendon[order],
+                entry[order],
+                spatial_start,
+                tendons[~is_fixed][spatial_order],
+            )
             self.mass_order[size] = tuple(
                 wp.array(np.asarray(values, dtype=np.int32), dtype=wp.int32, device=device)
                 if len(values)

@@ -1029,6 +1029,41 @@ def test_tendon_mass_terms_are_bitwise_run_to_run(test, device):
         np.testing.assert_array_equal(run().view(np.uint32), first.view(np.uint32))
 
 
+def test_tendon_run_to_run_spatial_tendons_follow_their_articulation(test, device):
+    """With ``deterministic=RUN_TO_RUN``, spatial tendons declared out of articulation order act on their own arms.
+
+    Two separate 2-link arms each carry one spatial spring-damper with armature. The tendons are declared in the
+    reverse order of the arms, and the run must match the default mode.
+    """
+
+    def arm(side, x):
+        return (
+            f'<body name="{side}0" pos="{x} 0 1"><joint name="{side}0" type="hinge" axis="0 1 0"/>'
+            f'<geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02" mass="0.3"/><site name="{side}_root" pos="0 0 0.05"/>'
+            f'<body name="{side}1" pos="0.3 0 0"><joint name="{side}1" type="hinge" axis="0 1 0"/>'
+            f'<geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02" mass="0.2"/><site name="{side}_tip" pos="0.3 0 0"/>'
+            "</body></body>"
+        )
+
+    def spatial(side):
+        return (
+            f'<spatial stiffness="40" damping="0.5" armature="0.02" springlength="0.3">'
+            f'<site site="{side}_root"/><site site="{side}_tip"/></spatial>'
+        )
+
+    mjcf = (
+        f"<mujoco>{_HEAD}<worldbody>{arm('l', -1.0)}{arm('r', 1.0)}</worldbody>"
+        f"<tendon>{spatial('r')}{spatial('l')}</tendon></mujoco>"
+    )
+    finals = []
+    for deterministic in (wp.DeterministicMode.NOT_GUARANTEED, wp.DeterministicMode.RUN_TO_RUN):
+        run = _Run(mjcf, device, qd={"l1": 2.0, "r1": -1.0}, deterministic=deterministic)
+        run.step(2.0e-3, 200)
+        finals.append(run.state_0.joint_q.numpy())
+    test.assertTrue(np.isfinite(finals[0]).all())
+    np.testing.assert_allclose(finals[1], finals[0], atol=1.0e-5)
+
+
 _NO_GRAVITY = '<option gravity="0 0 0"/><default><geom condim="1" friction="0 0 0"/></default>'
 _ARM_GEOM = '<geom type="box" size="0.25 0.02 0.02" pos="0.25 0 0" mass="0.2"/>'
 # Arm inertia about its hinge: a 0.5 x 0.04 m box of 0.2 kg centered 0.25 m out.
@@ -1253,6 +1288,7 @@ for _name in (
     "test_tendon_inside_sphere_wrap_matches_mujoco",
     "test_tendon_armature_history_survives_coupled_iteration_restarts",
     "test_tendon_mass_terms_are_bitwise_run_to_run",
+    "test_tendon_run_to_run_spatial_tendons_follow_their_articulation",
     "test_tendon_armature_reaches_propagation_contacts",
     "test_tendon_single_joint_armature_converges_in_one_propagation_iteration",
     "test_tendon_actuated_gripper_holds_a_box_under_propagation",
