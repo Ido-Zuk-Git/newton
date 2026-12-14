@@ -74,11 +74,13 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``y_0 = K^-1 J^T`` that many times, ``(K + S) y_k = (H + S) y_(k-1)`` (``S`` the pivot shift, when it fires), as
     the closure solve refines its own rows. The fixed point moves the closure rows not at all, ``J_c y = 0``; ``y_0``
     alone lets each closure give like a spring of compliance about ``closure_direct_eps`` while the contacts push on
-    it, which leaves the landing four-bar about 0.5 um per step off the serial sweep at ``closure_direct_eps=1e-4``
-    and a resting trajectory 0.1 to 0.6 mm off it that more sweeps do not remove, and makes that offset depend on
-    the closure row basis. One refinement removes it (0.000 um per step) and costs 8 to 14% of a step on
-    mechanisms with many closures and contacts (the 55-DOF, 24-closure Strandbeest walker); more refinements cost
-    more and are not more accurate (each adds float32 rounding of the solve). 0 keeps the earlier responses.
+    it. From the same state, one step of the resting landing four-bar opens its closure about 5 um at the default
+    ``closure_direct_eps=1e-3`` and 0.5 um at ``1e-4`` (the serial sweep: 0.01 um), its resting trajectory ends 0.1
+    to 1 mm off the serial sweep's however many sweeps run, and that offset depends on the closure row basis.
+    Substeps shrink the opening only with the square of the step. One refinement brings a step to the serial
+    sweep's 0.01 um and costs 7 to 11% of a step on mechanisms with many closures and contacts (the 55-DOF,
+    24-closure Strandbeest walker), 1 to 9% on smaller ones; more refinements cost more and are not more accurate
+    (each adds float32 rounding of the solve). 0 keeps the earlier responses.
     The closure rows' impulses include their share of each contact push, so ``H (v_out - v_hat) = J^T lambda`` holds
     over all rows whenever the pivot shift does not fire (when it does, the contact responses use the shifted ``K``
     and the balance misses the shift's share), and ``body_parent_f`` carries the contact loads. Where a closure has
