@@ -6297,7 +6297,7 @@ _LANDING_STATE_FIELDS = ("joint_q", "joint_qd", "body_q", "body_qd")
 
 
 def _four_bar_landing_steps(
-    device, overrides, starts=None, steps=240, nesterov_momentum=None, iterations=2, loads=None
+    device, overrides, starts=None, steps=240, nesterov_momentum=None, iterations=2, loads=None, build=None, **kwargs
 ):
     """Record the landing of :func:`_build_landing_four_bar`, or take one step from each of its recorded states.
 
@@ -6308,8 +6308,9 @@ def _four_bar_landing_steps(
     from it by a run-to-run deterministic pipeline, so a step depends only on the state it starts from. A ``loads``
     list receives each step's loop-closure impulses (both worlds, concatenated) and ``body_parent_f`` [N, N m].
     Returns the solver, the recorded states and ``joint_qd`` [rad/s or m/s, depending on joint type] after each step.
+    ``build`` replaces the scene (two worlds), ``kwargs`` go to the solver.
     """
-    model = _build_landing_four_bar(device)
+    model = (build or _build_landing_four_bar)(device)
     with kernel_overrides(overrides):
         solver = SolverSteel(
             model,
@@ -6318,6 +6319,7 @@ def _four_bar_landing_steps(
             articulation_constraint_max=256,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             nesterov_momentum=nesterov_momentum,
+            **kwargs,
         )
     patches = solver._friction_patches
     history = [getattr(patches.previous, name) for name in sorted(_CARRIED_HISTORY_FIELDS)] + [patches.previous_q]
@@ -6894,7 +6896,11 @@ def test_sparse_direct_sweep_joint_rows_match_the_serial_sweep(test, device):
 
 def _build_landing_four_bar_with_paddle(device, worlds=2):
     """The landing four-bar with a plate on its base, a second articulation per world (a world-hinged paddle with
-    joint limits under its right feet, a different size group) and a free box dropped on the plate."""
+    joint limits under its right feet, a different size group) and a free box dropped on the plate.
+
+    The mechanism starts 0.3 m up and the paddle's hinge 20 mm up, so its 20 mm thick plate clears the ground by 2.5 mm
+    even at its +-0.05 rad limits: a hinge at ground level put the plate half into the ground at every angle, a contact
+    problem with no solution whose ground impulses grew with every sweep."""
     template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     base = template.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.002, 0.014, 0.014])))
     joints = [template.add_joint_free(base, parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_identity()))]
@@ -6944,7 +6950,7 @@ def _build_landing_four_bar_with_paddle(device, worlds=2):
         -1,
         paddle,
         axis=wp.vec3(1.0, 0.0, 0.0),
-        parent_xform=wp.transform(wp.vec3(0.15, 0.0, 0.0), wp.quat_identity()),
+        parent_xform=wp.transform(wp.vec3(0.15, 0.0, 0.02), wp.quat_identity()),
         target_ke=200.0,
         target_kd=5.0,
         limit_lower=-0.05,
@@ -6957,7 +6963,15 @@ def _build_landing_four_bar_with_paddle(device, worlds=2):
     builder = newton.ModelBuilder()
     builder.replicate(template, worlds, spacing=(1.0, 0.0, 0.0))
     builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.01))
-    return builder.finalize(device=device)
+    model = builder.finalize(device=device)
+    # The mechanism's FREE root sits at its parent frame, 0.3 m up (its q keeps the world offset; the link was added
+    # at the origin, which left the base at ground level and the coupler 0.2 m into the ground).
+    q, q_start = model.joint_q.numpy(), model.joint_q_start.numpy()
+    is_base = np.isin(model.joint_child.numpy(), model.joint_parent.numpy())
+    for j in np.flatnonzero((model.joint_type.numpy() == newton.JointType.FREE) & is_base):
+        q[q_start[j] + 2] = 0.0
+    model.joint_q.assign(q)
+    return model
 
 
 def _row_offset_scene(model):
