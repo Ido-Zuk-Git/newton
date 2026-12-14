@@ -6325,7 +6325,7 @@ def _four_bar_landing_steps(
     iterations=2,
     loads=None,
     build=None,
-    impulses=None,
+    row_impulses=None,
     **kwargs,
 ):
     """Record the landing of :func:`_build_landing_four_bar`, or take one step from each of its recorded states.
@@ -6335,8 +6335,8 @@ def _four_bar_landing_steps(
     poses), the only solver state that crosses steps here (elim has no contact warm start, and the mass matrix is
     refreshed every step). With ``starts``, each recorded state is restored and stepped once; contacts are regenerated
     from it by a run-to-run deterministic pipeline, so a step depends only on the state it starts from. A ``loads``
-    list receives each step's loop-closure impulses (both worlds, concatenated) and ``body_parent_f`` [N, N m]; an
-    ``impulses`` list each step's row types and impulses [N s or N m s], one pair per world.
+    list receives each step's loop-closure impulses (both worlds, concatenated) and ``body_parent_f`` [N, N m]; a
+    ``row_impulses`` list each step's row types and impulses [N s or N m s], one pair per world.
     Returns the solver, the recorded states and ``joint_qd`` [rad/s or m/s, depending on joint type] after each step.
     ``build`` replaces the scene (two worlds), ``kwargs`` go to the solver.
     """
@@ -6380,9 +6380,9 @@ def _four_bar_landing_steps(
             rows, types, impulses = solver._constraint_count.numpy(), solver._row_type.numpy(), solver._impulses.numpy()
             closure = [impulses[w, : rows[w]][types[w, : rows[w]] == PGS_CONSTRAINT_TYPE_CONNECT] for w in range(2)]
             loads.append((np.concatenate(closure), observables.body_parent_f.numpy()))
-        if impulses is not None:
+        if row_impulses is not None:
             rows, types, values = solver._constraint_count.numpy(), solver._row_type.numpy(), solver._impulses.numpy()
-            impulses.append([(types[w, : rows[w]], values[w, : rows[w]]) for w in range(len(rows))])
+            row_impulses.append([(types[w, : rows[w]], values[w, : rows[w]]) for w in range(len(rows))])
         if record:
             state_0, state_1 = state_1, state_0
     if solver._closure_direct_sparse is not None:
@@ -6648,7 +6648,7 @@ def test_sparse_direct_contact_sweeps_count_late_friction_from_their_last_sweep(
             device,
             {**overrides, "closure_direct_contact_sweeps": sweeps},
             starts,
-            impulses=impulses,
+            row_impulses=impulses,
             contact_friction_position_iterations=friction_iterations,
             **common,
         )
