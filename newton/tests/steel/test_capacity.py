@@ -367,7 +367,7 @@ def test_auto_capacity_counts_joint_rows(test, device):
         builder.add_articulation(joints)
         return builder.finalize(device=device)
 
-    test.assertEqual(SolverSteel(chain(8)).articulation_constraint_max, 32)
+    test.assertEqual(SolverSteel(chain(8), enable_joint_limits=False).articulation_constraint_max, 32)
     test.assertEqual(SolverSteel(chain(40), enable_joint_limits=True).articulation_constraint_max, 80)
     test.assertEqual(
         SolverSteel(chain(40), enable_joint_limits=True, drive_mode="rows").articulation_constraint_max, 120
@@ -376,7 +376,12 @@ def test_auto_capacity_counts_joint_rows(test, device):
     with kernel_overrides({"mass_solve": "articulated_body"}):
         test.assertEqual(SolverSteel(chain(300), enable_joint_limits=True).articulation_constraint_max, 600)
     # A velocity-limited DOF can take a lower and an upper row.
-    test.assertEqual(SolverSteel(chain(40), enable_joint_velocity_limits=True).articulation_constraint_max, 80)
+    test.assertEqual(
+        SolverSteel(
+            chain(40), enable_joint_limits=False, enable_joint_velocity_limits=True
+        ).articulation_constraint_max,
+        80,
+    )
 
 
 def test_auto_capacity_counts_dense_self_contacts_under_propagation(test, device):
@@ -637,7 +642,7 @@ def test_unmatched_pipeline_clears_stale_contact_identity(test, device):
     builder.add_ground_plane()
     model = builder.finalize(device=device)
     matched = newton.CollisionPipeline(model, contact_matching="latest")
-    unmatched = newton.CollisionPipeline(model, deterministic=True)
+    unmatched = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     state, contacts = model.state(), matched.contacts()
     matched.collide(state, contacts)
     matched.collide(state, contacts)
@@ -752,6 +757,7 @@ def test_allocator_rejects_incomplete_contact_frame(test, device):
             _point_friction(device),
             AngularFrictionStatus(),
             wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
@@ -892,6 +898,7 @@ def _allocate_overflowing_contacts(device, contact_count, row_capacity, propagat
             _point_friction(device),
             AngularFrictionStatus(),
             wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
@@ -1207,7 +1214,9 @@ def _final_joint_q(model, steps=60, solve_mode="serial", response="immediate", f
         **steel_mode_options(response),
         deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else None,
     )
-    pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
+    pipeline = newton.CollisionPipeline(
+        model, deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
+    )
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     if from_fk:
@@ -1415,7 +1424,7 @@ def test_deterministic_overflow_repeats(test, device):
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
         )
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         state_0, state_1, control = model.state(), model.state(), model.control()
         for _ in range(320):
@@ -1619,6 +1628,47 @@ add_function_test(
 )
 
 
+def test_propagation_contact_max_sizes_the_colored_units(test, device):
+    """Size the colored sweep's units per contact: ample capacity solves the same step, too little is reported."""
+    model = _box_on_ground(device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in = model.state()
+    pipeline.collide(state_in, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 1)
+    options = {"solve_mode": "colored", "articulated_contact_response": "propagation", "propagation_constraint_max": 64}
+    with test.assertRaisesRegex(ValueError, "propagation_contact_max must be >= 1"):
+        SolverSteel(model, propagation_contact_max=0, **options)
+    with test.assertRaisesRegex(ValueError, "propagation_contact_max requires"):
+        SolverSteel(model, propagation_contact_max=8)
+
+    def step(**extra):
+        solver = SolverSteel(model, warn_constraint_overflow=False, **options, **extra)
+        state_out = model.state()
+        solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
+        return solver, state_out.body_qd.numpy()
+
+    default, default_qd = step()
+    test.assertEqual(default._propagation_unit_max, 64)
+    default.check_constraint_capacity()
+    sized, sized_qd = step(propagation_contact_max=count)
+    test.assertEqual(sized._propagation_unit_max, count)
+    sized.check_constraint_capacity()
+    np.testing.assert_allclose(sized_qd, default_qd, atol=1e-6)
+    short, _ = step(propagation_contact_max=count - 1)
+    with test.assertRaisesRegex(RuntimeError, "dropped"):
+        short.check_constraint_capacity()
+
+
+add_function_test(
+    TestSteelRowAllocation,
+    "test_propagation_contact_max_sizes_the_colored_units",
+    test_propagation_contact_max_sizes_the_colored_units,
+    devices=get_cuda_test_devices(),
+)
+
+
 def _stacked_boxes(device):
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
@@ -1630,7 +1680,7 @@ def _stacked_boxes(device):
 
 def _rollout(model, steps=30, **options):
     solver = SolverSteel(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, **options)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     for _ in range(steps):

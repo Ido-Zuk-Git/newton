@@ -144,7 +144,7 @@ def _simulate(
     solver = SolverSteel(model, **options)
     if on_solver is not None:
         on_solver(solver)
-    pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching=contact_matching)
+    pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN, contact_matching=contact_matching)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     qd = state_0.joint_qd.numpy()
@@ -277,7 +277,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         model = builder.finalize()
         model.steel.rigid_body_angular_damping.fill_(0.0)
         solver = SolverSteel(model, iterations=32, deterministic=_RUN_TO_RUN)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN)
         contacts = pipeline.contacts()
         state_0, state_1, control = model.state(), model.state(), model.control()
         omega = np.array([6.0, 4.0, 0.0], dtype=np.float32)
@@ -540,7 +540,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
             else:
                 solver = SolverSteel(model, **options)
             self.assertEqual(solver._free_rigid_angular_rows, mixed)
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN)
             contacts = pipeline.contacts()
             state_0, state_1, control = model.state(), model.state(), model.control()
             for _ in range(3):
@@ -1105,7 +1105,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         model.shape_material_mu_rolling.fill_(0.002)
         model.shape_material_mu_torsional.fill_(0.0)
         solver = SolverSteel(model, iterations=32, deterministic=_RUN_TO_RUN, contact_warmstart=True)
-        pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching="sticky")
+        pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN, contact_matching="sticky")
         contacts = pipeline.contacts()
         states = [model.state(), model.state()]
         qd = states[0].joint_qd.numpy()
@@ -1166,6 +1166,43 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         self.assertGreater(seen["sliding"], 0.1)
         reported_tangent = float(np.linalg.norm(seen["reported"][:2]))
         self.assertAlmostEqual(reported_tangent, seen["sliding"], delta=1.0e-4 + 1.0e-4 * seen["sliding"])
+
+    def test_contact_force_reports_the_torque_of_the_angular_rows(self):
+        """Report the spin and rolling torque of a contact in the torque part of its CONTACT_F row.
+
+        The torque is the rows' solved impulses over the step, about the contact normal for the spin row and
+        about the tangents for the rolling pair; without angular rows the torque part stays zero.
+        """
+        cases = (
+            (_rows(torsional=0.001), {"angular": (0.0, 0.0, 60.0)}, 2),
+            (_rows(rolling=0.002), {"linear": (0.5, 0.0, 0.0)}, 0),
+        )
+        for rows, motion, zero_axis in cases:
+            seen = {}
+
+            def observe(solver, contacts, observables, seen=seen):
+                slot = int(solver._contact_slot.numpy()[0])
+                needed = int(solver._contact_slots_needed.numpy()[0])
+                seen["angular"] = solver._mf_impulses.numpy()[0, slot + 3 : slot + needed] / _DT
+                seen["reported"] = observables.contact_f.numpy()[0, 3:].copy()
+
+            with self.subTest(rows=rows):
+                _simulate("sphere", 0.0, steps=3, contact_f=True, observe=observe, **motion, **rows)
+                solved = float(np.linalg.norm(seen["angular"]))
+                self.assertGreater(solved, 1.0e-5)
+                self.assertAlmostEqual(float(np.linalg.norm(seen["reported"])), solved, delta=1.0e-6 + 1.0e-4 * solved)
+                if zero_axis == 2:  # the spin row acts about the plane's normal only
+                    np.testing.assert_allclose(seen["reported"][:2], 0.0, atol=1.0e-6)
+                else:  # the rolling pair acts about the tangents only
+                    self.assertAlmostEqual(float(seen["reported"][2]), 0.0, delta=1.0e-6)
+
+        seen = {}
+
+        def observe_base(solver, contacts, observables):
+            seen["reported"] = observables.contact_f.numpy()[0, 3:].copy()
+
+        _simulate("sphere", 0.0, steps=3, angular=(0.0, 0.0, 60.0), contact_f=True, observe=observe_base)
+        np.testing.assert_array_equal(seen["reported"], 0.0)
 
     def test_free_joint_parent_wrench_balances_the_angular_rows(self):
         """Report a zero BODY_PARENT_F on a free joint while its spin or rolling rows slow the sphere.
@@ -1445,10 +1482,13 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 )
             model = builder.finalize()
             with self.subTest(rolling_shape=rolling_shape, free_sphere=free_sphere):
-                with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+                with self.assertWarnsRegex(
+                    NewtonWarning,
+                    "does not support rolling friction on articulated contacts",
+                ):
                     solver = SolverSteel(model)
                 self.assertEqual(solver._free_rigid_angular_rows, free_sphere)
-                pipeline = newton.CollisionPipeline(model, deterministic=True)
+                pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN)
                 contacts = pipeline.contacts()
                 state_0, state_1 = model.state(), model.state()
                 pipeline.collide(state_0, contacts)
@@ -1750,11 +1790,17 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         values = model.shape_material_mu_rolling.numpy()
         values[hinged] = 1.0e38
         model.shape_material_mu_rolling.assign(values)
-        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+        with self.assertWarnsRegex(
+            NewtonWarning,
+            "does not support rolling friction on articulated contacts",
+        ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         self.assertTrue(solver._free_rigid_angular_rows)
         model.shape_material_mu_rolling.fill_(4.0e-3)
-        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+        with self.assertWarnsRegex(
+            NewtonWarning,
+            "does not support rolling friction on articulated contacts",
+        ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         with wp.ScopedCapture(model.device) as capture:
             solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
@@ -1827,11 +1873,17 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         values = model.shape_material_mu_rolling.numpy()
         values[plane] = 1.0e38
         model.shape_material_mu_rolling.assign(values)
-        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+        with self.assertWarnsRegex(
+            NewtonWarning,
+            "does not support rolling friction on articulated contacts",
+        ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         self.assertTrue(solver._free_rigid_angular_rows)
         model.shape_material_mu_rolling.fill_(4.0e-3)
-        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+        with self.assertWarnsRegex(
+            NewtonWarning,
+            "does not support rolling friction on articulated contacts",
+        ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         with wp.ScopedCapture(model.device) as capture:
             solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
@@ -2030,7 +2082,7 @@ def _warm_started_impulses(test, response_options, route):
         **_BOTH,
         **response_options,
     )
-    pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching="sticky")
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, contact_matching="sticky")
     contacts = pipeline.contacts()
     states = [model.state(), model.state()]
     qd = states[0].joint_qd.numpy()
@@ -2328,7 +2380,7 @@ def _mixed_rollout(test, seconds=0.8, **solver_kwargs):
         **solver_kwargs,
     }
     solver = SolverSteel(model, **options)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     qd = state_0.joint_qd.numpy()
@@ -2429,7 +2481,7 @@ def _pile_rollout(spins, steps, graph_at=None, overrides=None, **solver_kwargs):
     }
     with kernel_overrides(overrides or {}):
         solver = SolverSteel(model, **options)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_in, state_out = model.state(), model.state()
     state_in.joint_qd.assign(qd)
@@ -2948,16 +3000,19 @@ def test_rolling_only_shape_takes_no_torsion_from_a_default_ground(test, device)
 
 
 def test_parent_wrench_reads_only_the_contact_row_family(test, device):
-    """Report each contact's spin torque from its own row family, never from the other family's rows."""
+    """Report each contact's angular torque from its own row family (dense, free-body or propagation), never from
+    another family's rows."""
     spin = int(PGS_CONSTRAINT_TYPE_CONTACT_SPIN)
-    for path in (1, 2):
-        own = (wp.full((1, 4), spin, dtype=int, device=device), wp.full((1, 4), 0.5, dtype=wp.float32, device=device))
-        # The other family holds spin rows with a far larger impulse, which would dominate the wrench if read.
-        other = (
-            wp.full((1, 4), spin, dtype=int, device=device),
-            wp.full((1, 4), 100.0, dtype=wp.float32, device=device),
-        )
-        mf, propagation = (own, other) if path == 1 else (other, own)
+    for path in (0, 1, 2):
+        # The other families hold spin rows with a far larger impulse, which would dominate the wrench if read.
+        families = [
+            (
+                wp.full((1, 4), spin, dtype=int, device=device),
+                wp.full((1, 4), 0.5 if family == path else 100.0, dtype=wp.float32, device=device),
+            )
+            for family in range(3)
+        ]
+        dense, mf, propagation = families
         counts = wp.array([4], dtype=wp.int32, device=device)
         wrench = wp.zeros(1, dtype=wp.spatial_vector, device=device)
         wp.launch(
@@ -2978,6 +3033,8 @@ def test_parent_wrench_reads_only_the_contact_row_family(test, device):
                 *mf,
                 counts,
                 *propagation,
+                counts,
+                *dense,
                 2.0,
             ],
             outputs=[wrench],

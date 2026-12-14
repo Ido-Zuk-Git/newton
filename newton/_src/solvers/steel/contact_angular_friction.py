@@ -9,7 +9,9 @@ bounded by :attr:`~newton.Model.shape_material_mu_rolling` [m]. Each coefficient
 two shapes' values, times the solver's ``contact_friction_scale``. The rows follow the contact's sliding pair,
 ``[normal, t1, t2, roll1, roll2, spin]``, and are bounded by their coefficient times the pooled normal load
 of the contact's patch: the rolling pair on a disk, the spin row on a box. Only contacts on the free-body
-route (free bodies against free bodies or static and kinematic geometry) receive them.
+route (free bodies against free bodies or static and kinematic geometry) receive them. Articulated contacts
+(cable or robot links) take a rolling pair only with ``articulated_rolling_friction=True``, from the shapes'
+friction modes and rolling coefficients; their spin is contact torsion's.
 """
 
 import numpy as np
@@ -17,18 +19,20 @@ import warp as wp
 
 from ...geometry.flags import ShapeFlags
 from ...sim import ShapeFrictionMode
-from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, JointType
 from ...sim.shape_contact_pairs import (
     _shape_contact_pair_override,
     _shape_contact_pair_topology,
 )
 from .contact_torsion import _SUPPORTED_TYPES
+from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import (
     MF_META_ROW_TYPE_BITS,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     AngularFrictionStatus,
     accumulate_free_rigid_angular_wrenches_from_impulses,
+    add_free_rigid_angular_torques_to_contact_f,
     build_mf_angular_friction_rows,
     build_propagation_free_rigid_angular_rows,
     clamp_free_rigid_angular_coefficients,
@@ -148,6 +152,70 @@ def unsupplied_angular_friction(solver, modes: np.ndarray, torsion_radius: np.nd
     return tuple(unsupplied)
 
 
+@wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
+def articulated_rolling_coefficients(
+    modes: wp.array[wp.int32],
+    mu_rolling: wp.array[float],
+    scale: float,
+    # outputs
+    articulated_mu_rolling: wp.array[float],
+):
+    """Each shape's rolling coefficient for articulated contacts [m]: zero unless its friction mode enables rolling."""
+    shape = wp.tid()
+    value = float(0.0)
+    if (modes[shape] & FRICTION_ROLLING_BIT) != 0:
+        value = wp.max(mu_rolling[shape] * scale, 0.0)
+    articulated_mu_rolling[shape] = value
+
+
+def articulated_rolling_shapes(solver, model, enabled: bool) -> bool:
+    """Decide at construction whether articulated contacts (cable links, robot links) take rolling rows.
+
+    With ``enabled``, they do when a shape on a body of an articulation that is not a single free body has a friction
+    mode with rolling and a positive :attr:`~newton.Model.shape_material_mu_rolling`. The decision fixes the dense
+    sweep's row metadata width; later edits change the coefficients but cannot enable the rows. Raises
+    :class:`NotImplementedError` when the rows are requested under options they do not support.
+    """
+    if not enabled or not model.shape_count or not model.articulation_count:
+        return False
+    if not free_rigid_angular_rows_supported(solver):
+        raise NotImplementedError(
+            "articulated_rolling_friction requires CUDA, row_schedule='interleaved', friction_mode='fixed_normal' "
+            "and no contact compliance"
+        )
+    modes = model.shape_material_friction_mode
+    if modes is None:
+        return False
+    rolling = ((modes.numpy() & FRICTION_ROLLING_BIT) != 0) & (model.shape_material_mu_rolling.numpy() > 0.0)
+    if not np.any(rolling):
+        return False
+    starts = model.articulation_start.numpy()
+    joint_types = model.joint_type.numpy()
+    joint_child = model.joint_child.numpy()
+    articulated = np.zeros(max(model.body_count, 1), dtype=bool)
+    for art in range(model.articulation_count):
+        joints = np.arange(starts[art], starts[art + 1])
+        free_body = joints.size == 1 and joint_types[joints[0]] == int(JointType.FREE)
+        if not free_body:
+            articulated[joint_child[joints]] = True
+    bodies = model.shape_body.numpy()
+    return bool(np.any(rolling & (bodies >= 0) & articulated[np.maximum(bodies, 0)]))
+
+
+def enable_articulated_rolling_rows(solver, model) -> None:
+    """After the free-body angular rows are configured: articulated rolling shares their row machinery, so it turns
+    it on (free-body pairs keep only what their own friction modes enable)."""
+    if not solver._articulated_rolling or solver._free_rigid_angular_rows:
+        return
+    solver._free_rigid_angular_rows = True
+    solver._free_rigid_route_body = wp.array(
+        _free_rigid_route_body_mask(solver, model), dtype=wp.int32, device=model.device
+    )
+    solver._free_rigid_excluded_pairs = wp.array(
+        model.shape_collision_filter_pairs_array(), dtype=wp.vec2i, device=model.device
+    )
+
+
 def refresh_free_rigid_angular_friction(solver) -> None:
     """Write each shape's scaled torsional and rolling coefficients [m] to the rows' device buffers; capturable."""
     if not solver._free_rigid_angular_rows:
@@ -179,6 +247,14 @@ def refresh_free_rigid_angular_friction(solver) -> None:
         outputs=[solver._free_rigid_mu_torsional, solver._free_rigid_mu_rolling],
         device=model.device,
     )
+    if solver._articulated_rolling:
+        wp.launch(
+            articulated_rolling_coefficients,
+            dim=model.shape_count,
+            inputs=[modes, model.shape_material_mu_rolling, solver._contact_friction_scale],
+            outputs=[solver._articulated_mu_rolling],
+            device=model.device,
+        )
     if solver._free_rigid_override_modes is None:
         return
     modes = model.shape_material_friction_mode
@@ -272,6 +348,7 @@ def launch_propagation_free_rigid_angular_friction_rows(solver, state_aug, conta
             free_rigid_friction_modes(solver),
             solver._free_rigid_mu_torsional,
             solver._free_rigid_mu_rolling,
+            solver._articulated_mu_rolling,
         ],
         outputs=[
             solver._propagation_body_a,
@@ -312,9 +389,42 @@ def accumulate_free_rigid_angular_wrenches(solver, contacts, rigid_contact_max: 
             # Contacts take path 2 only under an active propagation response, which allocates its row types.
             solver._propagation_row_type if solver._propagation_active else solver._mf_row_type,
             solver._propagation_impulses,
+            solver._constraint_count,
+            solver._row_type,
+            solver._impulses,
             inv_dt,
         ],
         outputs=[wrench],
+        device=solver.model.device,
+    )
+
+
+def report_free_rigid_angular_contact_torques(solver, contacts, inv_dt: float, contact_f) -> None:
+    """Write the solved rolling and spin torques of free-body contacts into the torque part of ``CONTACT_F``."""
+    wp.launch(
+        add_free_rigid_angular_torques_to_contact_f,
+        dim=contact_f.shape[0],
+        inputs=[
+            contacts.rigid_contact_count,
+            contacts.rigid_contact_max,
+            solver._contact_world,
+            solver._contact_slot,
+            solver._contact_path,
+            solver._contact_slots_needed,
+            contacts.rigid_contact_normal,
+            solver._mf_constraint_count,
+            solver._mf_row_type,
+            solver._mf_impulses,
+            solver._propagation_constraint_count,
+            # Contacts take path 2 only under an active propagation response, which allocates its row types.
+            solver._propagation_row_type if solver._propagation_active else solver._mf_row_type,
+            solver._propagation_impulses,
+            solver._constraint_count,
+            solver._row_type,
+            solver._impulses,
+            inv_dt,
+        ],
+        outputs=[contact_f],
         device=solver.model.device,
     )
 

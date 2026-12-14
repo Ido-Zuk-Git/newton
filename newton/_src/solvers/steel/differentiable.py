@@ -57,8 +57,10 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
+    PGS_CONSTRAINT_TYPE_MIMIC,
     PGS_CONSTRAINT_TYPE_TORSION,
     ROW_SLOTS_COUNT,
     WARP_DETERMINISM_OFF,
@@ -83,7 +85,6 @@ from .kernels import (
     compute_link_transform,
     compute_physx_pgs_drive_desc,
     compute_velocity_predictor,
-    compute_world_contact_bias,
     contact_max_depenetration_velocity,
     contact_rebound_velocity,
     contact_restitution_fires,
@@ -92,7 +93,6 @@ from .kernels import (
     fill_contact_family_sort_keys,
     finalize_mf_constraint_counts,
     finalize_world_constraint_counts,
-    finalize_world_diag_cfm,
     find_contact_family_segments,
     free_rigid_angular_friction_coefficients,
     integrate_generalized_joints,
@@ -130,8 +130,6 @@ _taped_apply_free_root_transport_to_predictor = _taped(apply_free_root_transport
 _taped_update_qdd_from_velocity = _taped(update_qdd_from_velocity)
 _taped_remove_free_root_transport_from_qdd = _taped(remove_free_root_transport_from_qdd)
 _taped_integrate_generalized_joints = _taped(integrate_generalized_joints)
-_taped_finalize_world_diag_cfm = _taped(finalize_world_diag_cfm)
-_taped_compute_world_contact_bias = _taped(compute_world_contact_bias)
 _taped_compute_contact_spatial_force_from_impulses = _taped(compute_contact_spatial_force_from_impulses)
 _taped_accumulate_contact_wrenches_from_impulses = _taped(accumulate_contact_wrenches_from_impulses)
 _taped_accumulate_torsion_wrenches_from_impulses = _taped(accumulate_torsion_wrenches_from_impulses)
@@ -202,6 +200,8 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         (solver._preelim_active, "enable_bilateral_preelimination=False"),
         (solver._adhesion_enabled, "no steel:adhesion"),
         (solver._distance_limit_count, "no DISTANCE joint limits"),
+        (getattr(solver.model, "_has_rod_joints", False), "no rod joints"),
+        (solver._articulated_rolling, "articulated_rolling_friction=False"),
     )
     for unsupported, requirement in checks:
         if unsupported:
@@ -1333,6 +1333,7 @@ class DifferentiableStep:
                 free_rigid_friction_modes(solver),
                 solver._free_rigid_mu_torsional,
                 solver._free_rigid_mu_rolling,
+                solver._articulated_mu_rolling,
                 ordered,
                 solver._no_torsion_radius,
                 0,
@@ -1548,7 +1549,7 @@ class DifferentiableStep:
                 record_tape=False,
             )
         wp.launch(
-            _taped_finalize_world_diag_cfm,
+            _world_diag_cfm,
             dim=solver._world_count,
             inputs=[all_rows, c.row_type, solver._cfm],
             outputs=[c.diag],
@@ -1557,9 +1558,10 @@ class DifferentiableStep:
         if drives:
             wp.launch(
                 _taped_compute_physx_pgs_drive_desc,
-                dim=solver._world_count,
+                dim=solver._world_count * rows,
                 inputs=[
                     c.row_count,
+                    rows,
                     c.row_type,
                     c.diag,
                     c.target_velocity,
@@ -1573,7 +1575,7 @@ class DifferentiableStep:
                 device=device,
             )
         wp.launch(
-            _taped_compute_world_contact_bias,
+            _world_row_bias,
             dim=solver._world_count,
             inputs=[
                 all_rows,
@@ -4299,6 +4301,9 @@ class DifferentiableStep:
                             c.row_count,
                             c.row_type,
                             impulses,
+                            c.row_count,
+                            c.row_type,
+                            impulses,
                             inv_dt,
                         ],
                         outputs=[o.contact_wrench],
@@ -5499,6 +5504,67 @@ class _GradientPool:
 
     def zero(self) -> None:
         self.buffer.zero_()
+
+
+@wp.kernel
+def _world_diag_cfm(
+    world_constraint_count: wp.array[int],
+    world_row_type: wp.array2d[int],
+    pgs_cfm: float,
+    # in/out
+    world_diag: wp.array2d[float],
+):
+    """Add ``pgs_cfm`` to every active row's diagonal except drive rows, as ``prepare_world_dense_rows`` does."""
+    world = wp.tid()
+    for i in range(world_constraint_count[world]):
+        if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+            world_diag[world, i] += pgs_cfm
+
+
+@wp.kernel
+def _world_row_bias(
+    world_constraint_count: wp.array[int],
+    world_phi: wp.array2d[float],
+    world_row_type: wp.array2d[int],
+    world_target_velocity: wp.array2d[float],
+    pgs_beta: float,
+    friction_anchor_beta: float,
+    contact_speculative_scale: float,
+    contact_w: float,
+    dt: float,
+    # outputs
+    world_rhs: wp.array2d[float],
+    world_row_w: wp.array2d[float],
+):
+    """Write each active row's unbounded bias and weight, as ``prepare_world_dense_rows`` does.
+
+    ``_dense_contact_restitution`` applies the depenetration bound afterwards.
+    """
+    world = wp.tid()
+    inv_dt = 1.0 / dt
+    for i in range(world_constraint_count[world]):
+        phi = world_phi[world, i]
+        row_type = world_row_type[world, i]
+        rhs = -world_target_velocity[world, i]
+        row_w = float(1.0)
+        if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
+            if phi <= 0.0:
+                rhs += pgs_beta * phi * inv_dt
+                row_w = contact_w
+            else:
+                rhs += contact_speculative_scale * phi * inv_dt
+        elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
+            rhs += friction_anchor_beta * phi * inv_dt
+        elif row_type == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
+            if phi < 0.0:
+                rhs += pgs_beta * phi * inv_dt
+            else:
+                rhs += phi * inv_dt
+        elif row_type == PGS_CONSTRAINT_TYPE_MIMIC or row_type == PGS_CONSTRAINT_TYPE_CONNECT:
+            rhs += pgs_beta * phi * inv_dt
+        world_rhs[world, i] = rhs
+        if contact_w < 1.0:
+            world_row_w[world, i] = row_w
 
 
 @wp.kernel

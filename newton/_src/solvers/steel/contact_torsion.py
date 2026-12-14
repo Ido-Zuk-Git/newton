@@ -30,6 +30,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_TORSION,
     WARP_DETERMINISM_OFF,
+    offset64,
 )
 
 # SolverSteel rejects models with ``requires_grad``, so no kernel needs an adjoint.
@@ -67,27 +68,35 @@ def configure_contact_torsion(solver):
     model = solver.model
     radius_array = solver._contact_torsion_shape_radius
     radii = radius_array.numpy() if radius_array is not None else np.zeros(0, dtype=np.float32)
-    types = model.shape_type.numpy()
-    shapes = np.arange(len(radii))
-    variant_radius = model._variant_shape_custom.get("steel:min_torsional_patch_radius")
-    if radius_array is not None and variant_radius is not None:
-        rows, options = model._variant_row_options()
-        radii = np.concatenate((radii, variant_radius[0].numpy()[options]))
-        types = np.concatenate((types, model._variant_shape_geometry["shape_type"].numpy()[options]))
-        shapes = np.concatenate((shapes, rows))
     if not np.all(np.isfinite(radii)) or np.any(radii < 0.0):
         raise ValueError("steel:min_torsional_patch_radius must be finite and non-negative [m]")
+    # Shapes with a positive radius, and those of them with an unsupported type.
+    positive = [np.flatnonzero(radii > 0.0)]
+    unsupported = [positive[0][~np.isin(model.shape_type.numpy()[positive[0]], _SUPPORTED_TYPES)]]
+    variant_radius = model._variant_shape_custom.get("steel:min_torsional_patch_radius")
+    if radius_array is not None and variant_radius is not None:
+        variant_radii = variant_radius[0].numpy()
+        variant_types = model._variant_shape_geometry["shape_type"].numpy()
+        for row_starts, offsets, options in model._variant_set_options():
+            option_radii = variant_radii[options]
+            if not np.all(np.isfinite(option_radii)) or np.any(option_radii < 0.0):
+                raise ValueError("steel:min_torsional_patch_radius must be finite and non-negative [m]")
+            option_positive = option_radii > 0.0
+            option_unsupported = option_positive & ~np.isin(variant_types[options], _SUPPORTED_TYPES)
+            positive.append((row_starts[:, None] + np.unique(offsets[option_positive])).ravel())
+            unsupported.append((row_starts[:, None] + np.unique(offsets[option_unsupported])).ravel())
+    positive = np.concatenate(positive)
     modes = model.shape_material_friction_mode.numpy()
-    without_torsion = np.unique(shapes[(radii > 0.0) & (modes[shapes] & FRICTION_TORSIONAL_BIT == 0)]).tolist()
+    without_torsion = np.unique(positive[modes[positive] & FRICTION_TORSIONAL_BIT == 0]).tolist()
     if without_torsion:
         raise ValueError(
             "steel:min_torsional_patch_radius needs ShapeFrictionMode.SLIDING_TORSIONAL or "
             f"SLIDING_TORSIONAL_ROLLING on shapes {without_torsion}; set ShapeConfig.friction_mode, or "
             "Model.shape_material_friction_mode before constructing the solver"
         )
-    enabled = bool(np.any(radii > 0.0))
+    enabled = len(positive) > 0
     if enabled:
-        unsupported = np.unique(shapes[(radii > 0.0) & ~np.isin(types, _SUPPORTED_TYPES)]).tolist()
+        unsupported = np.unique(np.concatenate(unsupported)).tolist()
         if unsupported:
             raise ValueError(f"Contact torsion does not support the geometry of shapes {unsupported}")
     solver._contact_torsion_enabled = enabled
@@ -98,15 +107,12 @@ def configure_contact_torsion(solver):
 
 def _validate_torsion_mode(solver):
     """Reject unsupported construction and runtime mode combinations."""
-    if (
-        not solver.model.device.is_cuda
-        or (solver.model.requires_grad and not solver._differentiable)
-        or solver._contact_warmstart
-    ):
-        raise ValueError(
-            "Contact torsion requires a CUDA model without requires_grad (unless differentiable) and "
-            "contact_warmstart=False"
-        )
+    # Torsion rows carry no history: every step clears its rows before the warm-start gather, which seeds only
+    # contact and friction rows, so a warm-started solve starts each torsion row cold.
+    if not solver.model.device.is_cuda or (solver.model.requires_grad and not solver._differentiable):
+        raise ValueError("Contact torsion requires a non-differentiable CUDA model unless differentiable=True")
+    if solver._differentiable and solver._contact_warmstart:
+        raise ValueError("Differentiable contact torsion requires contact_warmstart=False")
     if solver._friction_mode != "fixed_normal":
         raise ValueError(
             f"Contact torsion requires SolverSteel(friction_mode='fixed_normal'), got {solver._friction_mode!r}"
@@ -207,7 +213,8 @@ def _contact_groups(solver, state, contacts):
             continue
         # Point friction gives every admitted normal its tangent pair. Patches give
         # tangent rows only to the selected anchors; other normals occupy one slot.
-        anchor = int(slots_needed[c]) == 3
+        # An articulated rolling pair (slots 3 and 4) follows the tangent pair without changing it.
+        anchor = int(slots_needed[c]) >= 3
         if (
             world < 0
             or world >= len(row_counts)
@@ -507,25 +514,32 @@ def torque_links_shared_bytes(max_constraints):
     return 2 * ((max_constraints * (2 if max_constraints <= 32767 else 4) + 3) // 4 * 4)
 
 
-def torque_links_source(max_constraints):
+def torque_links_source(max_constraints, *, global_lists=False):
     """Return the once-per-launch build of the torsion row lists the sweep walks.
 
-    Defines ``torsion_head``, the first torsion row, and two shared arrays: for a torsion row,
-    ``s_torsion_next`` is the next torsion row and ``s_torsion_first`` its first member contact row;
-    for a member, ``s_torsion_next`` is the next member. Every list ascends, so the sweep visits rows
-    in the order of a full scan.
+    Defines ``torsion_head``, the first torsion row, and two arrays: for a torsion row,
+    ``torsion_next`` is the next torsion row and ``torsion_first`` its first member contact row;
+    for a member, ``torsion_next`` is the next member. Every list ascends, so the sweep visits rows
+    in the order of a full scan. ``global_lists`` keeps the arrays in the world's slice of
+    ``torsion_link_rows`` (``2 * max_constraints`` per world) instead of static shared memory.
     """
-    index_type = "short" if max_constraints <= 32767 else "int"
-    return f"""
-    __shared__ {index_type} s_torsion_next[{max_constraints}];
-    __shared__ {index_type} s_torsion_first[{max_constraints}];
+    if global_lists:
+        lists = f"""
+    int* torsion_next = &torsion_link_rows.data[{offset64("world", 2 * max_constraints)}];
+    int* torsion_first = torsion_next + {max_constraints};"""
+    else:
+        index_type = "short" if max_constraints <= 32767 else "int"
+        lists = f"""
+    __shared__ {index_type} torsion_next[{max_constraints}];
+    __shared__ {index_type} torsion_first[{max_constraints}];"""
+    return f"""{lists}
     int torsion_head = -1;
     if (contact_rows) {{
         if (lane == 0) {{
             for (int n = m_dense - 1; n >= 0; --n) {{
                 if (world_row_type.data[off_dense + n] != {PGS_CONSTRAINT_TYPE_TORSION}) continue;
-                s_torsion_next[n] = torsion_head;
-                s_torsion_first[n] = -1;
+                torsion_next[n] = torsion_head;
+                torsion_first[n] = -1;
                 torsion_head = n;
             }}
             if (torsion_head >= 0) {{
@@ -534,8 +548,8 @@ def torque_links_source(max_constraints):
                     int spin = world_torsion_group.data[off_dense + n];
                     if (spin < 0 || spin >= m_dense ||
                         world_row_type.data[off_dense + spin] != {PGS_CONSTRAINT_TYPE_TORSION}) continue;
-                    s_torsion_next[n] = s_torsion_first[spin];
-                    s_torsion_first[spin] = n;
+                    torsion_next[n] = torsion_first[spin];
+                    torsion_first[spin] = n;
                 }}
             }}
         }}
@@ -552,8 +566,8 @@ def torque_sweep_source(dofs, *, linked=False):
     for torsion rows and their members, in the same ascending order.
     """
     if linked:
-        torsion_rows = "for (int spin = torsion_head; spin >= 0; spin = s_torsion_next[spin]) {"
-        members = "for (int n = s_torsion_first[spin]; n >= 0; n = s_torsion_next[n]) {"
+        torsion_rows = "for (int spin = torsion_head; spin >= 0; spin = torsion_next[spin]) {"
+        members = "for (int n = torsion_first[spin]; n >= 0; n = torsion_next[n]) {"
         non_member = ""
     else:
         torsion_rows = f"""for (int spin = 0; spin < m_dense; ++spin) {{

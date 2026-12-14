@@ -1032,7 +1032,7 @@ def _legged_base(device, worlds=2):
 
 def _legged_trajectory(model, steps=90, **solver_kwargs):
     solver = SolverSteel(model, **solver_kwargs)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     qd = np.zeros(model.joint_dof_count, dtype=np.float32)
@@ -1125,7 +1125,7 @@ def _stream_trajectory(model, steps=60, capture=False, **solver_kwargs):
     solver = SolverSteel(
         model, enable_joint_limits=True, friction_anchor_beta=0.0, articulation_constraint_max=96, **solver_kwargs
     )
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -1210,8 +1210,10 @@ def _run_sequence(model, plan, *, delay_clear=False, **solver_kwargs):
     capture first waits for a long kernel on its stream, so it is still pending when the
     graph is first launched.
     """
-    solver = SolverSteel(model, friction_anchor_beta=0.0, articulation_constraint_max=96, **solver_kwargs)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    solver = SolverSteel(
+        model, enable_joint_limits=False, friction_anchor_beta=0.0, articulation_constraint_max=96, **solver_kwargs
+    )
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -1384,7 +1386,7 @@ def test_reset_after_an_eager_error_steps_like_a_fresh_solver(test, device):
 def test_flags_are_ignored_where_they_do_not_apply(test, device):
     """Keep one stream and one buffer set on CPU, with sparse factors and with one size group."""
     if wp.get_device(device).is_cpu:
-        solver = SolverSteel(_scene(device), use_parallel_streams=True, double_buffer=True)
+        solver = SolverSteel(_scene(device), enable_joint_limits=False, use_parallel_streams=True, double_buffer=True)
         test.assertEqual(solver._size_streams, {})
         test.assertFalse(solver._double_buffered)
         return
@@ -1403,7 +1405,7 @@ def test_flags_are_ignored_where_they_do_not_apply(test, device):
     builder.add_articulation(joints)
     model = builder.finalize(device=device)
     solver = SolverSteel(model, friction_anchor_beta=0.0, use_parallel_streams=True, double_buffer=True)
-    test.assertIsNotNone(solver._sparse_mass_matrix_size)
+    test.assertTrue(solver._sparse_mass_matrix_active)
     test.assertFalse(solver._double_buffered)
     # One size group needs no extra streams.
     test.assertEqual(solver._size_streams, {})
@@ -2122,7 +2124,7 @@ def _row_phase_rollout(model, *, reference=None, capture=False, **options):
 
     solver._launch_mf_gs_phase = record_phase
     # Ordered contacts and rows, so separate rollouts can be compared bit for bit.
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, next_state, control = model.state(), model.state(), model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
@@ -2233,7 +2235,7 @@ def test_pair_cache_selection(test, device):
     test.assertTrue(_use_mfgs_pair_cache(1024, 1024, 200, 101376, world_count=64, sm_count=100, **shape))
     test.assertFalse(_use_mfgs_pair_cache(3072, 1024, 200, 101376, world_count=64, sm_count=100, **shape))
     model = _build_chains_on_boxes(device)
-    options = {"articulation_constraint_max": _ROWS, "free_body_constraint_max": _ROWS}
+    options = {"enable_joint_limits": False, "articulation_constraint_max": _ROWS, "free_body_constraint_max": _ROWS}
     test.assertTrue(SolverSteel(model, **options)._mfgs_pair_cache)
     for excluded in (
         {"row_schedule": "phased"},
@@ -2348,6 +2350,7 @@ def test_velocity_limit_pass_visits_every_active_row(test, device):
                 kernel,
                 dim=[worlds],
                 inputs=[
+                    None,  # No global torsion lists.
                     arr(counts, int),
                     arr(np.arange(worlds * dofs, dtype=np.int32).reshape(worlds, dofs), int),
                     arr(rhs),
@@ -2376,6 +2379,7 @@ def test_velocity_limit_pass_visits_every_active_row(test, device):
                     zeros((worlds, 1)),
                     None,  # No momentum scratch.
                     None,  # No split-sweep velocity history.
+                    None,  # No per-world symmetric momentum flags.
                     1,
                     1.0,
                     0,
@@ -2564,6 +2568,7 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
         kernel,
         dim=[1],
         inputs=[
+            None,  # No global torsion lists.
             arr([rows], int),
             arr(dof_indices, int),
             zeros((1, rows)),
@@ -2594,6 +2599,7 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
             zeros((1, 1)),
             zeros((1, 2 * (rows + 1))),
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             iterations,
             1.0,
             0,
@@ -2706,6 +2712,109 @@ add_function_test(
     "test_world_row_slot_reservation_matches_prefix_sums",
     test_world_row_slot_reservation_matches_prefix_sums,
     devices=get_test_devices(),
+)
+
+
+def test_block_trisolve_matches_loop(test, device):
+    """The block-parallel solve of L L^T qdd = tau agrees with the per-articulation loop for large articulations."""
+    from newton._src.solvers.steel import dense_trisolve  # noqa: PLC0415
+
+    rng = np.random.default_rng(3)
+    for n, arts in ((200, 3), (643, 1)):
+        L = np.tril(rng.uniform(-0.1, 0.1, size=(arts, n, n))).astype(np.float32)
+        for a in range(arts):
+            L[a][np.diag_indices(n)] = rng.uniform(0.5, 2.0, size=n)
+        tau = rng.normal(size=arts * n).astype(np.float32)
+        inputs = [
+            wp.array(L, dtype=float, device=device),
+            wp.array(np.arange(arts, dtype=np.int32), dtype=int, device=device),
+            wp.array(np.arange(arts + 1, dtype=np.int32) * n, dtype=int, device=device),
+            n,
+            wp.array(tau, dtype=float, device=device),
+            wp.ones(arts, dtype=int, device=device),
+        ]
+        loop = wp.zeros(arts * n, dtype=float, device=device)
+        block = wp.zeros(arts * n, dtype=float, device=device)
+        wp.launch(steel_kernels.trisolve_loop, dim=arts, inputs=inputs, outputs=[loop], device=device)
+        wp.launch_tiled(
+            dense_trisolve.trisolve_block_kernel(),
+            dim=[arts],
+            inputs=inputs,
+            outputs=[block],
+            block_dim=dense_trisolve.BLOCK_DIM,
+            device=device,
+        )
+        expected = np.concatenate([np.linalg.solve(L[a] @ L[a].T, tau[a * n : (a + 1) * n]) for a in range(arts)])
+        np.testing.assert_allclose(block.numpy(), loop.numpy(), rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(block.numpy(), expected, rtol=1e-3, atol=1e-4)
+
+
+add_function_test(
+    TestSteelLaunchConfig,
+    "test_block_trisolve_matches_loop",
+    test_block_trisolve_matches_loop,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_block_hinv_jt_matches_par_row(test, device):
+    """The block-parallel Y = H^-1 J^T of large articulations agrees with the per-row loop, world rows included."""
+    from newton._src.solvers.steel import dense_trisolve  # noqa: PLC0415
+
+    rng = np.random.default_rng(5)
+    n, arts, rows = 300, 2, 4
+    L = np.tril(rng.uniform(-0.1, 0.1, size=(arts, n, n))).astype(np.float32)
+    for a in range(arts):
+        L[a][np.diag_indices(n)] = rng.uniform(0.5, 2.0, size=n)
+    J = rng.normal(size=(arts, rows, n)).astype(np.float32)
+    counts = np.array([3, 4], dtype=np.int32)  # the first world uses 3 of its 4 rows
+    results = []
+    for block in (False, True):
+        Y = wp.zeros((arts, rows, n), dtype=float, device=device)
+        J_world = wp.zeros((arts, rows, n), dtype=float, device=device)
+        Y_world = wp.zeros((arts, rows, n), dtype=float, device=device)
+        inputs = [
+            wp.array(L, dtype=float, device=device),
+            wp.array(J, dtype=float, device=device),
+            wp.array(np.arange(arts, dtype=np.int32), dtype=int, device=device),
+            wp.array(np.arange(arts, dtype=np.int32), dtype=int, device=device),
+            wp.zeros(arts, dtype=int, device=device),
+            wp.array(counts, dtype=int, device=device),
+            n,
+            rows,
+            arts,
+            1,
+        ]
+        if block:
+            wp.launch_tiled(
+                dense_trisolve.hinv_jt_block_kernel(),
+                dim=[arts * rows],
+                inputs=inputs,
+                outputs=[Y, J_world, Y_world],
+                block_dim=dense_trisolve.BLOCK_DIM,
+                device=device,
+            )
+        else:
+            wp.launch(
+                steel_kernels.hinv_jt_par_row,
+                dim=arts * rows,
+                inputs=inputs,
+                outputs=[Y, J_world, Y_world],
+                device=device,
+            )
+        results.append((Y.numpy(), J_world.numpy(), Y_world.numpy()))
+    for loop, block in zip(results[0], results[1], strict=True):
+        np.testing.assert_allclose(block, loop, rtol=1e-4, atol=1e-5)
+    expected = np.linalg.solve(L[1] @ L[1].T, J[1, 2])
+    np.testing.assert_allclose(results[1][0][1, 2], expected, rtol=1e-3, atol=1e-4)
+    test.assertTrue(np.all(results[1][0][0, 3] == 0.0), "rows past the world's count stay untouched")
+
+
+add_function_test(
+    TestSteelLaunchConfig,
+    "test_block_hinv_jt_matches_par_row",
+    test_block_hinv_jt_matches_par_row,
+    devices=get_cuda_test_devices(),
 )
 
 

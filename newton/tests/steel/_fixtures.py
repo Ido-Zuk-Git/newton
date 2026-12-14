@@ -33,6 +33,9 @@ def steel_mode_options(mode: str) -> dict[str, str]:
     return {"articulated_contact_response": mode}
 
 
+IGNORED_JOINT_LIMITS_WARNING = "SolverSteel ignores the finite position limits"
+
+
 def printf_capture_is_reliable() -> bool:
     """Whether a test may assert on stdout captured around a kernel's ``wp.printf``.
 
@@ -571,6 +574,7 @@ def _build_v_jaws(tilt_deg: float, geometry: str = "box", device=None):
 # Few iterations and a soft normal law leave the velocity-only point friction rows
 # under-converged, so the tilted pinch leaks drift unless anchors correct it.
 _SQUEEZE_SOLVER = {
+    "enable_joint_limits": False,
     "iterations": 8,
     "velocity_iterations": 0,
     "baumgarte": 0.05,
@@ -1291,7 +1295,7 @@ def _articulations(device, tiles=False, profile=None, torsion_radius=None):
     if torsion_radius is not None:
         set_torsion_radius(model, torsion_radius)
     # Deterministic contact order, as in production, so A/B trajectories compare bitwise.
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, **(profile or PROFILE))
     return model, pipeline, solver, [model.state(), model.state()], model.control()
 

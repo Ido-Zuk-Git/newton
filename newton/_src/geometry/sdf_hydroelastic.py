@@ -78,7 +78,11 @@ from .sdf_texture import (
     _texture_sample_sdf_scalar,
     _texture_sample_sdf_zfiltered,
 )
-from .utils import _scan_scratch_size, scan_with_total
+from .utils import WARP_DETERMINISM_OFF, _scan_scratch_size, resolve_deterministic_mode, scan_with_total
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 vec8f = wp.types.vector(length=8, dtype=wp.float32)
 PRE_PRUNE_MAX_PENETRATING = 2
@@ -392,9 +396,20 @@ class HydroelasticSDF:
             and other behavior. Defaults to :class:`HydroelasticSDF.Config`.
         device: Warp device for GPU computation.
         writer_func: Callback for writing decoded contact data.
-        deterministic: Whether to make hydroelastic accumulation and contact
-            allocation reproducible across runs on the same GPU architecture.
-            Must be chosen at construction because it changes code generation.
+        deterministic: Run-to-run determinism of hydroelastic accumulation and
+            contact allocation. Pass a :class:`warp.DeterministicMode`, or
+            ``None`` (default) to inherit ``wp.config.deterministic``.
+            ``RUN_TO_RUN`` makes them reproducible across runs on the same GPU
+            architecture. Must be chosen at construction because it changes
+            code generation. ``GPU_TO_GPU`` is not supported: passing it raises
+            :class:`ValueError`, and an inherited one emits a
+            :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``. The
+            ``deterministic`` attribute holds the mode that runs.
+
+            .. deprecated:: 1.9
+                Passing a ``bool`` is deprecated; pass
+                ``wp.DeterministicMode.RUN_TO_RUN`` for ``True`` and
+                ``wp.DeterministicMode.NOT_GUARANTEED`` for ``False``.
 
     Note:
         Instances are typically created internally when constructing a
@@ -528,6 +543,35 @@ class HydroelasticSDF:
         See :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
         """
 
+        output_pressure_faces: bool = False
+        """Whether to keep every penetrating contact-surface face, before reduction, in
+        :class:`PressureFaceData` (world centroid, normal, force-carrying area and pressure).
+
+        The faces are those the hydroelastic force integrates over, including the ones
+        that pre-pruning and reduction drop, so a tactile sensor can rasterize the
+        pressure field (see :class:`~newton.sensors.SensorHydroelasticTactile`). Costs one
+        atomic per penetrating face per step and 40 bytes per buffered face; the buffer
+        size is set by :attr:`pressure_face_buffer_fraction`. Read it with
+        :meth:`HydroelasticSDF.get_pressure_faces`. The face order depends on
+        thread scheduling, also in deterministic mode.
+
+        .. experimental::
+        """
+        pressure_face_buffer_fraction: float = 0.05
+        """Fraction of the face contact buffer estimate to allocate for the pressure faces
+        when ``output_pressure_faces`` is True. Range: (0, 1].
+
+        The estimate, ``2 * buffer_mult_contact`` faces per iso-voxel of capacity, bounds
+        what any scene can write and is far above what scenes write in practice: a pad
+        pressed flat over its whole 24 x 24 mm face wrote 2.1 % of it, a sphere or a cube
+        pressed into a pad 0.1 to 0.2 %. Faces past the buffer are dropped and the
+        pipeline warns periodically; raise this fraction, or ``buffer_mult_contact``,
+        when :attr:`PressureFaceData.count` exceeds :attr:`PressureFaceData.capacity`.
+        Only applied when ``output_pressure_faces`` is True.
+
+        .. experimental::
+        """
+
         def __post_init__(self):
             # NaN fails both bounds (NaN comparisons return False) and lands here too.
             if not (0.0 <= float(self.mc_edge_clamp_min) <= 0.5):
@@ -560,6 +604,36 @@ class HydroelasticSDF:
         max_num_face_contacts: int
         """Maximum number of face contacts (buffer size)."""
 
+    @dataclass
+    class PressureFaceData:
+        """Penetrating hydroelastic contact-surface faces of the last :meth:`launch`, before reduction.
+
+        Entry ``i < min(count[0], capacity)`` is one marching-cubes face on the
+        iso-pressure surface of a shape pair. The hydroelastic force of the face is
+        ``area[i] * pressure[i] * normal[i]`` [N] on ``shape_pair[i][1]`` and its negative
+        on ``shape_pair[i][0]``; summed over all faces of a pair it gives the unreduced
+        hydroelastic force of that pair. The order of the faces depends on GPU thread
+        scheduling, also in deterministic mode. All arrays have shape ``(capacity,)``.
+
+        .. experimental::
+        """
+
+        point: wp.array[wp.vec3f]
+        """World-space face centroid [m]."""
+        normal: wp.array[wp.vec3f]
+        """World-space unit face normal, pointing from ``shape_pair[0]`` to ``shape_pair[1]``."""
+        area: wp.array[wp.float32]
+        """Penetrating part of the face area [m^2]."""
+        pressure: wp.array[wp.float32]
+        """Hydroelastic pressure at the face centroid [Pa]."""
+        shape_pair: wp.array[wp.vec2i]
+        """Shape pair ``(shape_a, shape_b)`` of each face."""
+        count: wp.array[wp.int32]
+        """Number of faces generated, shape ``(1,)``; above ``capacity`` the excess faces were dropped
+        (the pipeline also warns about it periodically)."""
+        capacity: int
+        """Buffer size."""
+
     def __init__(
         self,
         num_shape_pairs: int,
@@ -570,7 +644,7 @@ class HydroelasticSDF:
         config: HydroelasticSDF.Config | None = None,
         device: Devicelike | None = None,
         writer_func: Any = None,
-        deterministic: bool = False,
+        deterministic: wp.DeterministicMode | None = None,
         paired_samples: bool = True,
         *,
         shape_material_ke: wp.array[wp.float32] | None = None,
@@ -578,6 +652,8 @@ class HydroelasticSDF:
     ) -> None:
         if config is None:
             config = HydroelasticSDF.Config()
+        self.deterministic = resolve_deterministic_mode(deterministic, "HydroelasticSDF")
+        deterministic = self.deterministic != wp.DeterministicMode.NOT_GUARANTEED
         if deterministic and config.pre_prune_contacts:
             # Pre-pruning keeps a per-thread top-K of faces, so which faces reach
             # the contact buffer depends on how voxels are distributed over threads.
@@ -590,7 +666,6 @@ class HydroelasticSDF:
             config.pre_prune_contacts = False
 
         self.config = config
-        self.deterministic = deterministic
         if device is None:
             device = wp.get_device()
         self.device = device
@@ -611,6 +686,9 @@ class HydroelasticSDF:
         contact_frac = float(self.config.contact_buffer_fraction)
         if contact_frac <= 0.0 or contact_frac > 1.0:
             raise ValueError(f"HydroelasticSDF.Config.contact_buffer_fraction must be in (0, 1], got {contact_frac}")
+        face_frac = float(self.config.pressure_face_buffer_fraction)
+        if not 0.0 < face_frac <= 1.0:  # also rejects NaN
+            raise ValueError(f"HydroelasticSDF.Config.pressure_face_buffer_fraction must be in (0, 1], got {face_frac}")
 
         self.max_num_blocks_broad = max(
             int(self.total_num_tiles * self.config.buffer_mult_broad * frac),
@@ -667,9 +745,10 @@ class HydroelasticSDF:
             self.max_num_face_contacts = max(int(face_contact_budget), 64)
             if deterministic:
                 max_det_contacts = (1 << int(CONTACT_ID_BITS)) - 1
-                # Contact IDs cannot represent a larger deterministic buffer.
-                # Bound the conservative estimate; runtime overflow reporting
-                # still catches a scene that genuinely reaches this limit.
+                # Keep the conservative estimate within the 20-bit contact IDs of the
+                # default deterministic packing, which a larger buffer would widen;
+                # runtime overflow reporting still catches a scene that genuinely
+                # reaches this limit.
                 self.max_num_face_contacts = min(self.max_num_face_contacts, max_det_contacts)
             self.grid_size = min(self.config.grid_size, self.max_num_face_contacts)
 
@@ -682,6 +761,26 @@ class HydroelasticSDF:
                 self.iso_vertex_point = wp.empty((0,), dtype=wp.vec3f)
                 self.iso_vertex_depth = wp.empty((0,), dtype=wp.float32)
                 self.iso_vertex_shape_pair = wp.empty((0,), dtype=wp.vec2i)
+
+            # Unreduced penetrating faces for tactile output: a fraction of the face
+            # buffer estimate before pre-pruning, since every penetrating face is kept.
+            n_faces = (
+                max(
+                    int(
+                        config.buffer_mult_contact * _FACE_CONTACTS_PER_ISO_VOXEL * self.max_num_iso_voxels * face_frac
+                    ),
+                    64,
+                )
+                if config.output_pressure_faces
+                else 0
+            )
+            self._pressure_face_capacity = n_faces
+            self._pressure_face_count = wp.zeros((1,), dtype=wp.int32)
+            self._pressure_face_point = wp.empty((n_faces,), dtype=wp.vec3f)
+            self._pressure_face_normal = wp.empty((n_faces,), dtype=wp.vec3f)
+            self._pressure_face_area = wp.empty((n_faces,), dtype=wp.float32)
+            self._pressure_face_pressure = wp.empty((n_faces,), dtype=wp.float32)
+            self._pressure_face_shape_pair = wp.empty((n_faces,), dtype=wp.vec2i)
 
             self.mc_tables = get_mc_tables(device)
 
@@ -723,9 +822,10 @@ class HydroelasticSDF:
 
             self.generate_contacts_kernel = get_generate_contacts_kernel(
                 output_vertices=self.config.output_contact_surface,
+                output_pressure_faces=self.config.output_pressure_faces,
                 pre_prune=self.config.reduce_contacts and self.config.pre_prune_contacts,
                 reduce_contacts=self.config.reduce_contacts,
-                deterministic_reduction=self.deterministic and self.config.reduce_contacts,
+                deterministic_reduction=bool(self.deterministic) and self.config.reduce_contacts,
                 pressure_func=self.pressure_func,
                 mc_edge_clamp_min=self.config.mc_edge_clamp_min,
                 paired_samples=self.paired_samples,
@@ -745,7 +845,7 @@ class HydroelasticSDF:
                     device=device,
                     writer_func=writer_func,
                     config=reduction_config,
-                    deterministic=self.deterministic,
+                    deterministic=bool(self.deterministic),
                 )
                 self.decode_contacts_kernel = None
             else:
@@ -757,7 +857,7 @@ class HydroelasticSDF:
                     config=HydroelasticReductionConfig(
                         hashtable_size_factor=self.config.contact_reduction_hashtable_size_factor,
                     ),
-                    deterministic=self.deterministic,
+                    deterministic=bool(self.deterministic),
                     enable_reduction=False,
                 )
                 self.decode_contacts_kernel = get_decode_contacts_kernel(writer_func)
@@ -778,7 +878,7 @@ class HydroelasticSDF:
             record_tape=False,
         )
 
-    def _validate_deterministic(self, deterministic: bool) -> None:
+    def _validate_deterministic(self, deterministic: wp.DeterministicMode) -> None:
         """Raise if ``deterministic`` disagrees with the mode chosen at construction.
 
         Lets :class:`~newton.geometry.NarrowPhase` reject a pre-built instance
@@ -796,7 +896,7 @@ class HydroelasticSDF:
         model: Model,
         config: HydroelasticSDF.Config | None = None,
         writer_func: Any = None,
-        deterministic: bool = False,
+        deterministic: wp.DeterministicMode | None = None,
         *,
         shape_pairs_filtered: wp.array[wp.vec2i] | None = None,
     ) -> HydroelasticSDF | None:
@@ -806,7 +906,7 @@ class HydroelasticSDF:
             model: The simulation model.
             config: Optional configuration for hydroelastic collision handling.
             writer_func: Optional writer function for decoding contacts.
-            deterministic: Whether to enable deterministic hydroelastic kernels.
+            deterministic: Determinism mode; ``None`` inherits ``wp.config.deterministic``.
             shape_pairs_filtered: Explicit candidate pairs, when provided by the pipeline.
 
         Returns:
@@ -909,6 +1009,28 @@ class HydroelasticSDF:
             contact_surface_shape_pair=self.iso_vertex_shape_pair,
             face_contact_count=self.contact_reduction.contact_count,
             max_num_face_contacts=self.max_num_face_contacts,
+        )
+
+    def get_pressure_faces(self) -> PressureFaceData | None:
+        """Get the unreduced penetrating faces of the last :meth:`launch`.
+
+        .. experimental::
+
+        Returns:
+            A :class:`PressureFaceData` view of device buffers that the next
+            :meth:`launch` overwrites, or None if
+            :attr:`~newton.geometry.HydroelasticSDF.Config.output_pressure_faces` is False.
+        """
+        if not self.config.output_pressure_faces:
+            return None
+        return self.PressureFaceData(
+            point=self._pressure_face_point,
+            normal=self._pressure_face_normal,
+            area=self._pressure_face_area,
+            pressure=self._pressure_face_pressure,
+            shape_pair=self._pressure_face_shape_pair,
+            count=self._pressure_face_count,
+            capacity=self._pressure_face_capacity,
         )
 
     def launch(
@@ -1031,6 +1153,16 @@ class HydroelasticSDF:
                     NewtonWarning,
                     stacklevel=2,
                 )
+            if self.config.output_pressure_faces:
+                face_count = int(self._pressure_face_count.numpy()[0])
+                if face_count > self._pressure_face_capacity:
+                    warnings.warn(
+                        f"Hydroelastic pressure faces overflowed: {face_count} generated, "
+                        f"{self._pressure_face_capacity} kept. Increase "
+                        "HydroelasticSDF.Config.pressure_face_buffer_fraction.",
+                        NewtonWarning,
+                        stacklevel=2,
+                    )
 
     def _broadphase_sdfs(
         self,
@@ -1208,6 +1340,8 @@ class HydroelasticSDF:
             shape_local_aabb_upper = self._empty_vec3
         if shape_voxel_resolution is None:
             shape_voxel_resolution = self._empty_vec3i
+        if self.config.output_pressure_faces:
+            self._pressure_face_count.zero_()
 
         wp.launch(
             kernel=self.generate_contacts_kernel,
@@ -1235,6 +1369,13 @@ class HydroelasticSDF:
                 self.iso_vertex_point,
                 self.iso_vertex_depth,
                 self.iso_vertex_shape_pair,
+                self._pressure_face_count,
+                self._pressure_face_capacity,
+                self._pressure_face_point,
+                self._pressure_face_normal,
+                self._pressure_face_area,
+                self._pressure_face_pressure,
+                self._pressure_face_shape_pair,
             ],
             block_dim=HYDRO_GENERATE_BLOCK_DIM,
             device=self.device,
@@ -1476,7 +1617,7 @@ def create_count_iso_voxels_block_kernel(pressure_func: Any, integer_center: boo
     sample_sdf = _texture_sample_sdf_zfiltered if paired_samples else _texture_sample_sdf_scalar
     sample_sdf_at_voxel = _texture_sample_sdf_at_voxel_paired if paired_samples else _texture_sample_sdf_at_voxel_scalar
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def count_iso_voxels_block(
         grid_size: int,
         in_buffer_collide_count: wp.array[int],
@@ -1594,7 +1735,7 @@ def create_count_iso_voxel_children_kernel(pressure_func: Any, integer_center: b
     sample_sdf = _texture_sample_sdf_zfiltered if paired_samples else _texture_sample_sdf_scalar
     sample_sdf_at_voxel = _texture_sample_sdf_at_voxel_paired if paired_samples else _texture_sample_sdf_at_voxel_scalar
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def count_iso_voxel_children(
         grid_size: int,
         in_buffer_collide_count: wp.array[int],
@@ -1832,7 +1973,7 @@ def get_decode_contacts_kernel(writer_func: Any = None):
         A warp kernel that can be launched to decode all contacts.
     """
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def decode_contacts_kernel(
         grid_size: int,
         contact_count: wp.array[int],
@@ -1949,6 +2090,7 @@ def get_decode_contacts_kernel(writer_func: Any = None):
 
 def get_generate_contacts_kernel(
     output_vertices: bool,
+    output_pressure_faces: bool = False,
     pre_prune: bool = False,
     reduce_contacts: bool = True,
     deterministic_reduction: bool = False,
@@ -1976,6 +2118,8 @@ def get_generate_contacts_kernel(
 
     Args:
         output_vertices: Whether to output contact surface vertices for visualization.
+        output_pressure_faces: Whether to append every penetrating face to the
+            pressure-face buffers (see :attr:`HydroelasticSDF.Config.output_pressure_faces`).
         pre_prune: Whether to perform local-first face compaction.
         reduce_contacts: Whether generated contacts are reduced before export.
         deterministic_reduction: Whether aggregate accumulation is deferred
@@ -1999,7 +2143,7 @@ def get_generate_contacts_kernel(
     edge_clamp_min = float(mc_edge_clamp_min)
     edge_clamp_max = float(1.0 - mc_edge_clamp_min)
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def generate_contacts_kernel(
         grid_size: int,
         iso_voxel_count: wp.array[wp.int32],
@@ -2023,6 +2167,14 @@ def get_generate_contacts_kernel(
         iso_vertex_point: wp.array[wp.vec3f],
         iso_vertex_depth: wp.array[wp.float32],
         iso_vertex_shape_pair: wp.array[wp.vec2i],
+        # Outputs for tactile sensing (optional): every penetrating face
+        pressure_face_count: wp.array[wp.int32],
+        pressure_face_capacity: int,
+        pressure_face_point: wp.array[wp.vec3f],
+        pressure_face_normal: wp.array[wp.vec3f],
+        pressure_face_area: wp.array[wp.float32],
+        pressure_face_pressure: wp.array[wp.float32],
+        pressure_face_shape_pair: wp.array[wp.vec2i],
     ):
         """Generate marching cubes contacts and write to GlobalContactReducer."""
         offset = wp.tid()
@@ -2154,6 +2306,15 @@ def get_generate_contacts_kernel(
                         wp.static(pressure_func)(adjusted_sdf_shape_b, shape_b, pressure_data),
                         0.0,
                     )
+                if wp.static(output_pressure_faces):
+                    if pair_separation < 0.0 and force_area > 0.0:
+                        face_idx = wp.atomic_add(pressure_face_count, 0, 1)
+                        if face_idx < pressure_face_capacity:
+                            pressure_face_point[face_idx] = wp.transform_point(X_ws_b, face_center)
+                            pressure_face_normal[face_idx] = wp.transform_vector(X_ws_b, normal)
+                            pressure_face_area[face_idx] = force_area
+                            pressure_face_pressure[face_idx] = face_pressure
+                            pressure_face_shape_pair[face_idx] = pair
                 # Accumulate stats per normal bin
                 if pair_separation < 0.0 and wp.static(reduce_contacts and not deterministic_reduction):
                     bin_id = get_slot(normal)
