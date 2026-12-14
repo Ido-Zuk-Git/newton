@@ -6889,11 +6889,14 @@ def test_sparse_direct_contact_sweeps_count_late_friction_from_their_last_sweep(
       default's, which solves friction in every sweep (RTX PRO 6000, Warp 1.20.0: 10%, on every mode and solve; 15
       friction sweeps from a start at ``iterations - 1`` came within 2e-6).
     - ``16`` (every sweep) equals the default ``-1`` bit for bit.
+
+    Velocity-only iterations always solve friction: in sweep mode (elim refuses them) the velocity pass, which sweeps
+    ``velocity_iterations`` times, solves the friction rows even with ``0``.
     """
     common = {"build": _build_sliding_landing_four_bar, "steps": 60, "nesterov_momentum": False}
     _, starts, _ = _four_bar_landing_steps(device, _SPARSE_SWEEP, **common)
 
-    def step_each(overrides, friction_iterations, sweeps):
+    def step_each(overrides, friction_iterations, sweeps, **kwargs):
         impulses = []
         _, _, joint_qd = _four_bar_landing_steps(
             device,
@@ -6902,6 +6905,7 @@ def test_sparse_direct_contact_sweeps_count_late_friction_from_their_last_sweep(
             impulses=impulses,
             contact_friction_position_iterations=friction_iterations,
             **common,
+            **kwargs,
         )
         rows = [pair for step in impulses for pair in step]
         normal, friction = (
@@ -6927,6 +6931,9 @@ def test_sparse_direct_contact_sweeps_count_late_friction_from_their_last_sweep(
                 test.assertGreater(np.linalg.norm(last - default[2]), 5.0e-2 * np.linalg.norm(default[2]))
                 for a, b in zip(step_each(base, 16, 16), default, strict=True):
                     np.testing.assert_array_equal(a, b)
+    with test.subTest(mode="sweep", velocity_iterations=4):
+        friction = step_each(_SPARSE_SWEEP, 0, 16, velocity_iterations=4)[2]
+        test.assertGreater(np.abs(friction).max(), 0.0)
 
 
 def test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction(test, device):
