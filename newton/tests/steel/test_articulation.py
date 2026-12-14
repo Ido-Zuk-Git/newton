@@ -8690,6 +8690,23 @@ def test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants(
     test.assertEqual(solver_steel._auto_mfgs_worlds_per_warp(55, 3904, 65536, 188, **big), 1)
     test.assertEqual(solver_steel._auto_mfgs_worlds_per_warp(20, 1364, 65536, 188, **big), 4)
 
+    # Drive rows lead every world's rows, one per driven DOF, so their four per-row parameters take 16 B per DOF, not
+    # per row: a 20-DOF world of 64 rows (the Robotiq gripper) packs 4 worlds per warp at 65,536 worlds with drive rows
+    # as without (16 B per row capacity would leave 32 / 28 = 1.14x resident worlds at G 4: G 2).
+    def block_bytes(drive_rows):
+        return solver_steel._mfgs_block_shared_bytes(
+            64, 0, 20, shared_metadata=True, has_drive_rows=drive_rows, fuse_vel_limits=False, pair_cache=True
+        )
+
+    test.assertEqual(block_bytes(True) - block_bytes(False), 16 * 20)
+    test.assertEqual(
+        solver_steel._auto_mfgs_worlds_per_warp(
+            20, block_bytes(True), 65536, 188, max_worlds=16, max_block_bytes=48 * 1024
+        ),
+        4,
+    )
+    test.assertEqual(build(4, drive_mode="rows")._mfgs_worlds_per_warp, 4)
+
 
 class TestSteelRevoluteLoop(unittest.TestCase):
     pass

@@ -1559,6 +1559,7 @@ def _use_resident_mfgs_metadata(
     max_shared_memory: int,
     *,
     has_drive_rows: bool = False,
+    drive_rows: int | None = None,
     fuse_vel_limits: bool = False,
     velocity_limit_units: bool = False,
     stream_mf_lambda: bool = False,
@@ -1569,13 +1570,14 @@ def _use_resident_mfgs_metadata(
     but larger shapes lose more throughput from the resulting occupancy drop.
     Keep at most one 4-KiB metadata working set resident and stream larger sets.
     """
-    metadata_bytes = _mfgs_metadata_bytes(max_constraints, has_drive_rows, fuse_vel_limits)
+    metadata_bytes = _mfgs_metadata_bytes(max_constraints, max_world_dofs, has_drive_rows, fuse_vel_limits, drive_rows)
     total_shared_bytes = _mfgs_block_shared_bytes(
         max_constraints,
         free_body_constraint_max,
         max_world_dofs,
         shared_metadata=True,
         has_drive_rows=has_drive_rows,
+        drive_rows=drive_rows,
         fuse_vel_limits=fuse_vel_limits,
         velocity_limit_units=velocity_limit_units,
         stream_mf_lambda=stream_mf_lambda,
@@ -1593,6 +1595,7 @@ def _use_mfgs_pair_cache(
     *,
     shared_metadata: bool,
     has_drive_rows: bool,
+    drive_rows: int | None = None,
     fuse_vel_limits: bool,
     world_count: int,
     sm_count: int,
@@ -1611,6 +1614,7 @@ def _use_mfgs_pair_cache(
         max_world_dofs,
         shared_metadata=shared_metadata,
         has_drive_rows=has_drive_rows,
+        drive_rows=drive_rows,
         fuse_vel_limits=fuse_vel_limits,
         pair_cache=True,
         torsion_links=torsion_links,
@@ -1634,6 +1638,7 @@ def _use_mfgs_torsion_links(
     *,
     shared_metadata: bool,
     has_drive_rows: bool,
+    drive_rows: int | None = None,
     fuse_vel_limits: bool,
     pair_cache: bool,
     velocity_limit_units: bool = False,
@@ -1649,6 +1654,7 @@ def _use_mfgs_torsion_links(
         max_world_dofs,
         shared_metadata=shared_metadata,
         has_drive_rows=has_drive_rows,
+        drive_rows=drive_rows,
         fuse_vel_limits=fuse_vel_limits,
         pair_cache=pair_cache,
         torsion_links=True,
@@ -1665,6 +1671,7 @@ def _mfgs_block_shared_bytes(
     *,
     shared_metadata: bool,
     has_drive_rows: bool,
+    drive_rows: int | None = None,
     fuse_vel_limits: bool,
     pair_cache: bool = False,
     torsion_links: bool = False,
@@ -1678,7 +1685,7 @@ def _mfgs_block_shared_bytes(
     resident_mf_rows = 0 if stream_mf_lambda else free_body_constraint_max
     total = _MFGS_TILE_SHARED_STORAGE_BYTES + 4 * (max_world_dofs + max_constraints + resident_mf_rows)
     if shared_metadata:
-        total += _mfgs_metadata_bytes(max_constraints, has_drive_rows, fuse_vel_limits)
+        total += _mfgs_metadata_bytes(max_constraints, max_world_dofs, has_drive_rows, fuse_vel_limits, drive_rows)
     if pair_cache:
         total += _align_4(2 * max_constraints) + 4 * 5 * _mfgs_pair_cache_capacity(max_constraints)
         if not shared_metadata:
@@ -1700,9 +1707,25 @@ def _align_4(size: int) -> int:
     return (size + 3) // 4 * 4
 
 
-def _mfgs_metadata_bytes(max_constraints: int, has_drive_rows: bool, fuse_vel_limits: bool) -> int:
-    """Return the resident dense-row metadata [B]; drive rows add four per-row arrays and the fused clamp one more."""
-    return 4 * max_constraints * (4 + 4 * int(has_drive_rows) + int(fuse_vel_limits))
+def _mfgs_drive_row_capacity(max_constraints: int, max_world_dofs: int, drive_rows: int | None = None) -> int:
+    """Return the drive rows a world holds at most: one per driven DOF, reserved first among its dense rows.
+
+    ``drive_rows`` bounds the DOFs a world's drive rows can take (default ``max_world_dofs``).
+    """
+    return max(min(max_constraints, max_world_dofs if drive_rows is None else drive_rows), 1)
+
+
+def _mfgs_metadata_bytes(
+    max_constraints: int,
+    max_world_dofs: int,
+    has_drive_rows: bool,
+    fuse_vel_limits: bool,
+    drive_rows: int | None = None,
+) -> int:
+    """Return the resident dense-row metadata [B]: four arrays per dense row, and per drive row (at most one per DOF)
+    four more with drive rows and one more with the fused clamp."""
+    rows = _mfgs_drive_row_capacity(max_constraints, max_world_dofs, drive_rows)
+    return 4 * (4 * max_constraints + rows * (4 * int(has_drive_rows) + int(fuse_vel_limits)))
 
 
 def _mfgs_pair_cache_capacity(max_constraints: int) -> int:
@@ -4322,6 +4345,20 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
         )
+        # Drive rows are reserved first in each world, one per driven PRISMATIC, REVOLUTE or D6 DOF of its
+        # articulations (kinematic ones too, which add no response DOFs): the sweep keeps their parameters for at
+        # most that many rows.
+        self._mfgs_drive_rows = None
+        if self._has_drive_rows:
+            joint_art = model.joint_articulation.numpy()
+            joint_type = model.joint_type.numpy()
+            dof_dim = model.joint_dof_dim.numpy().sum(axis=1)
+            drivable = (joint_art >= 0) & np.isin(
+                joint_type, [int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6)]
+            )
+            world = np.asarray(self._model_plan.articulation_world)[joint_art[drivable]]
+            per_world = np.bincount(world, weights=dof_dim[drivable], minlength=max(self._world_count, 1))
+            self._mfgs_drive_rows = int(per_world.max()) if per_world.size else 0
         if model.device.is_cuda:
             # Only a solve that runs a sweep compiles it; the impulses can stream, the dense rows and DOFs cannot.
             min_bytes = _mfgs_block_shared_bytes(
@@ -4330,6 +4367,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._max_world_dofs,
                 shared_metadata=False,
                 has_drive_rows=self._has_drive_rows,
+                drive_rows=self._mfgs_drive_rows,
                 fuse_vel_limits=self._velocity_limits_fused,
                 velocity_limit_units=self._enable_joint_velocity_limits,
                 stream_mf_lambda=True,
@@ -9647,6 +9685,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             mfgs_shape = (*mfgs_dims, int(getattr(model.device, "max_shared_memory_per_block", 0)))
             mfgs_rows = {
                 "has_drive_rows": self._has_drive_rows,
+                "drive_rows": self._mfgs_drive_rows,
                 "fuse_vel_limits": self._velocity_limits_fused,
                 "velocity_limit_units": self._enable_joint_velocity_limits,
             }
@@ -9704,6 +9743,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 shared_metadata=shared_metadata,
                 patch_anchors=self._momentum_patch_anchors,
                 has_drive_rows=self._has_drive_rows,
+                drive_rows=self._mfgs_drive_rows,
                 fuse_vel_limits=self._velocity_limits_fused,
                 contact_torsion=self._contact_torsion_enabled,
                 row_phases=row_phases,
@@ -22219,6 +22259,7 @@ def _get_pgs_solve_mf_gs_kernel(
     has_dense_velocity_limit_rows: bool,
     shared_metadata: bool,
     has_drive_rows: bool = False,
+    drive_rows: int | None = None,
     fuse_vel_limits: bool = False,
     contact_torsion: bool = False,
     row_phases: bool = False,
@@ -22557,12 +22598,14 @@ def _get_pgs_solve_mf_gs_kernel(
         if fuse_vel_limits
         else ""
     )
+    # Drive rows lead every world's dense rows, one per driven DOF, so their parameters fit in the first DR slots.
+    DR = _mfgs_drive_row_capacity(M_D, D, drive_rows)
     drive_shared_declarations = (
         f"""
-    __shared__ float s_drive_target_dense[{M_D}];
-    __shared__ float s_drive_vel_mul_dense[{M_D}];
-    __shared__ float s_drive_imp_mul_dense[{M_D}];
-    __shared__ float s_drive_max_imp_dense[{M_D}];"""
+    __shared__ float s_drive_target_dense[{DR}];
+    __shared__ float s_drive_vel_mul_dense[{DR}];
+    __shared__ float s_drive_imp_mul_dense[{DR}];
+    __shared__ float s_drive_max_imp_dense[{DR}];"""
         if has_drive_rows
         else ""
     )
@@ -22577,9 +22620,13 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     if fuse_vel_limits:
         drive_shared_declarations += f"""
-    __shared__ float s_drive_vel_limit_dense[{M_D}];"""
+    __shared__ float s_drive_vel_limit_dense[{DR}];"""
         drive_loads += """
         s_drive_vel_limit_dense[i] = world_drive_vel_limit.data[off_dense + i];"""
+    if drive_loads:
+        drive_loads = f"""
+        if (i < {DR}) {{{drive_loads}
+        }}"""
     drive_update = (
         f"""
             if (row_type == {int(PGS_CONSTRAINT_TYPE_JOINT_TARGET)}) {{
@@ -23431,7 +23478,7 @@ def _get_pgs_solve_mf_gs_kernel(
         if fuse_vel_limits:
             streamed.append(("s_drive_vel_limit_dense", "world_drive_vel_limit"))
         for sname, gname in streamed:
-            snippet = re.sub(rf"    __shared__ float\s+{sname}\[{M_D}\];\n", "", snippet)
+            snippet = re.sub(rf"    __shared__ float\s+{sname}\[\d+\];\n", "", snippet)
             snippet = re.sub(rf"\s*{sname}\[i\] = {gname}\.data\[off_dense \+ i\];", "", snippet, count=1)
             snippet = re.sub(rf"{sname}\[([^\]]*)\]", rf"{gname}.data[off_dense + (\1)]", snippet)
         snippet = re.sub(r"\s*// Low bits[^\n]*\n\s*__shared__ int   s_meta_dense\[\d+\];\n", "\n", snippet)

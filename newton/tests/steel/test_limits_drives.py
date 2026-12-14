@@ -1916,7 +1916,7 @@ def test_streamed_drive_metadata_matches_resident(test, device):
     """Produce the same trajectory whether the drive-row metadata is resident or streamed."""
     model = _build_arm_and_box_model_pgs_drives(device)
     max_shared = int(getattr(model.device, "max_shared_memory_per_block", 0))
-    resident_rows, streamed_rows = 32, 160
+    resident_rows, streamed_rows = 32, 256
     for rows, resident in ((resident_rows, True), (streamed_rows, False)):
         test.assertEqual(
             _use_resident_mfgs_metadata(rows, 32, 7, max_shared, has_drive_rows=True, fuse_vel_limits=True), resident
