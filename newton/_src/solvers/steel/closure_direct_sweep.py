@@ -38,14 +38,12 @@ J's block when the mechanism has the same DOF offset in every world. Nothing wri
 builders write only their slots, the native ones through the array strides, the groups' H^-1 J^T kernels and the
 diagonal and warm-start readers start at ``SolverSteel._jy_row0``, host contact torsion goes through
 :func:`rows_numpy` / :func:`rows_assign`. A closure disabled in ``Model.joint_enabled`` or a factored mimic row
-disabled in its equality's enabled flag reserves no slot, so the rows reserved after it would move below ``R0``
-into another world's rows: :func:`launch_reserve_factored_rows` starts every world's other rows at ``R0`` regardless,
-typing the slots left free as closure rows with a zero impulse, which every reader of the regular rows skips.
-:func:`launch_check_row_offset` counts the worlds with a live factored row past ``R0`` (status[3]). Results are bit
-for bit those without the offset while every closure and factored mimic row is enabled; with one disabled, its
-world's other rows keep their order but sit at higher slots, and the world has ``M - R0`` slots for them where the
-full layout reuses the disabled rows' slots, so a world that fills its budget drops more rows than without the
-offset.
+disabled in its equality's enabled flag reserves no slot, so the rows reserved after it would move into its slots,
+under the offset below ``R0`` into another world's rows: :func:`launch_pad_factored_rows` keeps every world's ``R0``
+factored slots reserved in both layouts, typing the slots left free as closure rows with a zero impulse, which every
+reader of the regular rows skips. :func:`launch_check_row_offset` counts the worlds with a live factored row past
+``R0`` (status[3]). Every row then has the same slot with and without the offset, and the results are bit for bit
+those without it.
 """
 
 from __future__ import annotations
@@ -452,8 +450,8 @@ def ds_sweep_check_row_offset(
 ):
     """Count the worlds with a live factored row past the leading ``R0`` slots.
 
-    A disabled closure or factored mimic row (``slot < 0``) is not counted: :func:`launch_reserve_factored_rows`
-    keeps the world's other rows at ``R0`` and past it regardless.
+    A disabled closure or factored mimic row (``slot < 0``) is not counted: :func:`launch_pad_factored_rows` keeps the
+    world's other rows at ``R0`` and past it regardless.
     """
     world = wp.tid()
     for kl in range(KL):
@@ -464,9 +462,10 @@ def ds_sweep_check_row_offset(
 
 
 @wp.kernel
-def ds_sweep_reserve_factored_rows(
+def ds_sweep_pad_factored_rows(
     R0: int,
     max_constraints: int,
+    factored_row_start: wp.array[int],
     world_slot_counter: wp.array[int],
     row_type: wp.array2d[int],
     row_parent: wp.array2d[int],
@@ -475,39 +474,49 @@ def ds_sweep_reserve_factored_rows(
     target_velocity: wp.array2d[float],
     impulses: wp.array2d[float],
 ):
-    """Start each world's other rows at slot ``R0`` also when a closure or factored mimic row is disabled.
+    """Keep a world's ``R0`` factored slots reserved also when a closure or factored mimic row is disabled.
 
-    The factored rows are reserved first, so a world with a disabled one has reserved fewer than ``R0`` slots. The
-    slots left free are typed as closure rows with a zero impulse: the regular sweep, the diagonals, the warm start
-    and the closure reaction skip closure rows (the direct solve owns them through its slot table, which does not
-    list these), and their J / Y, which alias the previous world's last rows, are never read or written.
+    The factored rows are reserved together from ``factored_row_start``, so a world with a disabled one has reserved
+    fewer than ``R0`` slots there. The slots left free are typed as closure rows with a zero impulse: the regular
+    sweep, the diagonals, the responses, the warm start and the closure reaction skip closure rows (the direct solve
+    owns them through its slot table, which does not list these), so their J / Y (under the row offset aliased with
+    the previous world's last rows) are never read or written.
     """
     world = wp.tid()
+    end = factored_row_start[world] + R0
     count = world_slot_counter[world]
-    if count >= R0:
+    if count >= end:
         return
-    for slot in range(count, wp.min(R0, max_constraints)):
+    for slot in range(count, wp.min(end, max_constraints)):
         row_type[world, slot] = PGS_CONSTRAINT_TYPE_CONNECT
         row_parent[world, slot] = -1
         row_mu[world, slot] = 0.0
         phi[world, slot] = 0.0
         target_velocity[world, slot] = 0.0
         impulses[world, slot] = 0.0
-    world_slot_counter[world] = R0
+    world_slot_counter[world] = end
 
 
-def launch_reserve_factored_rows(solver) -> None:
-    """With the row offset, right after the factored rows are reserved: keep every other row off the slots below
-    ``R0``, which the offset buffers do not store (a disabled closure or factored mimic row frees its slots).
+def launch_mark_factored_row_start(solver) -> None:
+    """Before the factored rows are reserved: record each world's first factored slot."""
+    wp.copy(solver._closure_direct_sparse.factored_row_start, solver._slot_counter)
 
-    A closure dropped by the row budget cannot free slots below ``R0``: the factored rows are reserved first and
-    ``R0`` is below the budget (:func:`allocate_row_offset_rows`), so none is dropped.
+
+def launch_pad_factored_rows(solver) -> None:
+    """Right after the factored rows are reserved: keep every world's ``R0`` factored slots reserved, in both layouts.
+
+    A disabled closure or factored mimic row frees its slots, and the rows reserved after it would move into them:
+    under the row offset below ``R0``, which the offset buffers do not store, so their J / Y would alias the previous
+    world's last rows and their iterate sums would land before their world's ``cZ`` rows. Padding the full layout too
+    keeps every row on the slot it has under the offset (and as with every factored row enabled), so the two layouts
+    match bit for bit. A closure dropped by the row budget frees no slot: a rejected reservation still advances the
+    world's slot counter, so the rows after it are rejected as well.
     """
     buf = solver._closure_direct_sparse
     wp.launch(
-        ds_sweep_reserve_factored_rows,
+        ds_sweep_pad_factored_rows,
         dim=buf.W,
-        inputs=[buf.row_offset, solver._articulation_constraint_max],
+        inputs=[buf.R0, solver._articulation_constraint_max, buf.factored_row_start],
         outputs=[
             solver._slot_counter,
             solver._row_type,

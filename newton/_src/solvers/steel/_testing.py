@@ -123,13 +123,10 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     without loop-closing joints) and the paired response (not chosen for the loop-closed mechanism). It needs one
     loop-closed articulation per world, identical across worlds and in world order, and no other articulation of its DOF
     count (a free rigid body counts as six). ``closure_sweep_row_offset=True`` stores no ``J`` / ``Y`` row of each
-    world's leading factored rows (less memory); it raises :class:`NotImplementedError` with ``drive_mode="rows"`` (the
-    drive rows come before the factored rows) and :class:`ValueError` when the factored rows leave no slot of
-    ``articulation_constraint_max``. A closure or factored mimic row disabled at runtime keeps its slots as inert
-    placeholders, so the other rows never move into the unstored slots; results are bit for bit those of the full layout
-    while every factored row is enabled, and with one disabled as long as its world keeps its other rows within
-    ``articulation_constraint_max`` minus the factored rows (the full layout would reuse the disabled rows' slots and
-    drop fewer rows).
+    world's leading factored rows (same results bit for bit, less memory); it raises :class:`NotImplementedError` with
+    ``drive_mode="rows"`` (the drive rows come before the factored rows) and :class:`ValueError` when the factored rows
+    leave no slot of ``articulation_constraint_max``. In either layout a closure or factored mimic row disabled at
+    runtime keeps its slots as inert placeholders, so the other rows never move into the factored rows' slots.
     ``closure_compact_worlds_per_warp`` packs that many worlds into each warp of those sweeps (1, 2, 4, 8,
     16 or 32, each world on ``32 / G`` lanes; same results to float32 rounding, bitwise when ``32 / G`` lanes
     cover the longest DOF path). The default ``"auto"`` keeps one world per warp until the warps no longer fit
