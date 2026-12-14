@@ -3916,6 +3916,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("closure_direct_factor must be None or 'sparse'")
         self._closure_ds_active = self._closure_direct_factor == "sparse"
         self._closure_direct_eps = float(self._kernel_overrides.get("closure_direct_eps", 1.0e-3))
+        if not (math.isfinite(self._closure_direct_eps) and self._closure_direct_eps > 0.0):
+            raise ValueError(f"closure_direct_eps must be positive and finite, got {self._closure_direct_eps!r}")
         # The rows' weights w ~ 1 / (eps * sum_d J_d^2 / H_dd) put about H_jj / eps on K's diagonal, so a sound
         # factor's pivots along the mechanism's free motion are only O(eps) of K_jj: the default floor follows eps
         # below 1e-3 (1e-4 there, 0.1 * eps under it) and so flags only pivots float32 has lost.

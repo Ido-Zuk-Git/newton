@@ -6531,6 +6531,15 @@ def test_sparse_direct_default_pivot_floor_follows_eps(test, device):
     with kernel_overrides({**_SPARSE_ELIM, "closure_direct_eps": 1.0e-5, "closure_direct_pivot_floor": 1.0e-4}):
         built = SolverSteel(model, iterations=2, articulation_constraint_max=256)
     test.assertEqual(built._closure_direct_pivot_floor, 1.0e-4)
+    # The default floor is derived from eps, so a non-positive or non-finite eps is named as such rather than
+    # surfacing as a floor / shift error.
+    for eps in (0.0, -1.0e-4, float("nan"), float("inf")):
+        with (
+            test.subTest(eps=eps),
+            kernel_overrides({**_SPARSE_ELIM, "closure_direct_eps": eps}),
+            test.assertRaisesRegex(ValueError, "closure_direct_eps must be positive and finite"),
+        ):
+            SolverSteel(model, iterations=2, articulation_constraint_max=256)
 
 
 def _joint_rows_serial_reference(device, case):
