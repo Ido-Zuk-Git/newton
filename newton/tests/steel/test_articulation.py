@@ -6969,13 +6969,14 @@ def test_sparse_direct_sweep_joint_rows_match_the_serial_sweep(test, device):
                     np.testing.assert_allclose(d_mom, mom, rtol=1.0e-3, atol=1.0e-5)
 
 
-def _build_landing_four_bar_with_paddle(device, worlds=2):
+def _build_landing_four_bar_with_paddle(device, worlds=2, ground_box=False):
     """The landing four-bar with a plate on its base, a second articulation per world (a world-hinged paddle with
     joint limits under its right feet, a different size group) and a free box dropped on the plate.
 
     The mechanism starts 0.3 m up and the paddle's hinge 20 mm up, so its 20 mm thick plate clears the ground by 2.5 mm
     even at its +-0.05 rad limits: a hinge at ground level put the plate half into the ground at every angle, a contact
-    problem with no solution whose ground impulses grew with every sweep."""
+    problem with no solution whose ground impulses grew with every sweep. ``ground_box`` adds a second free box
+    resting on the ground beside them, whose ground contacts are free-body rows."""
     template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     base = template.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.002, 0.014, 0.014])))
     joints = [template.add_joint_free(base, parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_identity()))]
@@ -7035,6 +7036,11 @@ def _build_landing_four_bar_with_paddle(device, worlds=2):
     template.add_shape_box(paddle, hx=0.1, hy=0.15, hz=0.01, cfg=cfg)
     box = template.add_body(xform=wp.transform(wp.vec3(0.02, 0.0, 0.45), wp.quat_identity()))
     template.add_shape_box(box, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=500.0, mu=0.5))
+    if ground_box:
+        rest = template.add_body(xform=wp.transform(wp.vec3(-0.3, 0.3, 0.05), wp.quat_identity()))
+        template.add_shape_box(
+            rest, hx=0.04, hy=0.04, hz=0.04, cfg=newton.ModelBuilder.ShapeConfig(density=500.0, mu=0.5)
+        )
     builder = newton.ModelBuilder()
     builder.replicate(template, worlds, spacing=(1.0, 0.0, 0.0))
     builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.01))
@@ -7880,7 +7886,9 @@ def _general_sweep_run(device, model, overrides, G, iterations=2, steps=180, row
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
     control = model.control()
-    pipe = newton.CollisionPipeline(model, contact_matching="latest" if matching else "disabled", deterministic=True)
+    pipe = newton.CollisionPipeline(
+        model, contact_matching="latest" if matching else "disabled", deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
     contacts = pipe.contacts()
     trajectory = []
     with mock.patch.object(wp, "launch_tiled", recorded):
@@ -8111,8 +8119,8 @@ def test_packed_general_sweep_matches_one_world_per_warp(test, device):
 def test_packed_general_sweep_matches_with_free_bodies(test, device):
     """Free-body rows span 12 one-world lanes; a packed world needs at least 8 lanes for them (G <= 4).
 
-    At 8 lanes body B's last four components run on lanes 0-3 a second time. The four-bar with a second articulation
-    and a free box in the direct solve's "sweep" mode (3 worlds: partial last warps), and a stack of free boxes on
+    At 8 lanes body B's last four components run on lanes 0-3 a second time. The four-bar with a second articulation,
+    a free box on its plate and one on the ground (free-body rows) in the direct solve's "sweep" mode (3 worlds: partial last warps), and a stack of free boxes on
     Steel's default serial path (5 worlds), are identical at 2 and 4 worlds per warp, also with the free-rigid rolling
     and spin rows and with the ``"coulomb_newton"`` contact update (lane 0 solves each free-body contact's three rows);
     8 raises at construction, and so does any packing beside the articulation-local solve fast path (the box
@@ -8120,10 +8128,18 @@ def test_packed_general_sweep_matches_with_free_bodies(test, device):
     """
     sweep = {**_SPARSE_SWEEP, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
     angular = {"free_rigid_torsional_friction": 0.01, "free_rigid_rolling_friction": 0.004}
+    limits = {"enable_joint_limits": True}  # the paddle's
     cases = (
-        ("sweep_paddle_and_box", lambda: _build_landing_four_bar_with_paddle(device, 3), sweep, 3, 64, {}),
+        ("sweep_paddle_and_box", lambda: _build_landing_four_bar_with_paddle(device, 3, True), sweep, 3, 64, limits),
         ("serial_box_stack", lambda: _box_stack(device, 5), {}, 5, 64, {}),
-        ("sweep_paddle_and_box_angular", lambda: _build_landing_four_bar_with_paddle(device, 3), sweep, 3, 64, angular),
+        (
+            "sweep_paddle_and_box_angular",
+            lambda: _build_landing_four_bar_with_paddle(device, 3, True),
+            sweep,
+            3,
+            64,
+            {**angular, **limits},
+        ),
         ("serial_box_stack_angular", lambda: _box_stack(device, 5), {}, 5, 64, angular),
         (
             "serial_box_stack_coulomb_newton",
@@ -8131,7 +8147,8 @@ def test_packed_general_sweep_matches_with_free_bodies(test, device):
             {},
             5,
             64,
-            {"friction_mode": "coulomb_newton"},
+            # Point friction, which coulomb_newton uses, without its construction warning.
+            {"friction_mode": "coulomb_newton", "friction_anchor_beta": 0.0},
         ),
     )
     for name, build, overrides, worlds, rows, kw in cases:
