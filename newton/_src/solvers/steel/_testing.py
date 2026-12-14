@@ -98,6 +98,19 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``SolverSteel(nesterov_momentum=True)`` adds Steel's Nesterov momentum to them, which on a gripper holding an
     object lets one substep reach what plain sweeps need many substeps for. Without ``"elim"``, joint limits and swept
     mimic rows raise :class:`NotImplementedError`, as does a free rigid body or more than one articulation per world.
+    ``closure_direct_contacts="sweep"`` instead keeps every other row (contacts and their friction and torsion, joint
+    limits, joint friction, mimic rows, on any articulation or free rigid body of the world) on Steel's regular row
+    builders and sweeps them with Steel's regular matrix-free Gauss-Seidel kernel after the closure solve, for
+    ``closure_direct_contact_sweeps`` sweeps; only the mechanism's block of each row's response is ``K^-1 J^T``,
+    refined ``closure_direct_contact_refinements`` times as for ``"elim"``, and the closure rows take their share of
+    the swept impulses afterwards. It accepts contact warm start and ``nesterov_momentum=True``, refuses the options
+    that replace that sweep or its response path (``velocity_iterations``, ``row_schedule`` other than
+    ``"interleaved"``, propagation, the paired, sparse and sparse-diagonal response paths, pre-elimination, contact
+    compliance, adhesion, PGS drive rows, joint velocity limits, rod joints, ``solve_mode="colored"``) and needs one
+    mechanism per world, identical across worlds. ``closure_sweep_row_offset=True`` stores no ``J`` / ``Y`` row of
+    each world's leading factored rows (same results bit for bit, less memory). In either layout a closure or
+    factored mimic row disabled at runtime keeps its slots as inert placeholders, so the other rows never move into
+    the factored rows' slots.
     ``closure_compact_worlds_per_warp`` packs that many worlds into each warp of those sweeps (1, 2, 4, 8,
     16 or 32, each world on ``32 / G`` lanes; same results to float32 rounding, bitwise when ``32 / G`` lanes
     cover the longest DOF path). The default ``"auto"`` keeps one world per warp until the warps no longer fit
