@@ -6631,6 +6631,53 @@ def test_sparse_direct_sweep_drive_rows_match_the_serial_sweep(test, device):
         SolverSteel(model, iterations=2, articulation_constraint_max=256, drive_mode="rows")
 
 
+def test_sparse_direct_sweep_drive_rows_keep_the_implicit_joint_damping(test, device):
+    """sweep: with ``drive_mode="rows"`` the direct solve's ``H`` keeps the implicit passive joint damping.
+
+    Whatever the drive mode, Steel adds ``dt * joint_damping`` to the mass matrix's diagonal and keeps
+    ``-joint_damping * qd`` in the joint forces (linearly implicit damping); ``drive_mode="rows"`` only moves the
+    drive's own ``h kd + h^2 ke`` into the rows. The direct solve added the diagonal only with augmented drives, so its
+    mechanism took the damping explicitly and converged away from the serial sweep (the Robotiq P25 grasp 2.4 mm).
+    Ten steps from the sheared start (the closure correction spins the hinges, no contact yet) with 0.5 N m s on each
+    hinge, sweep 64 against 512 serial iterations (RTX PRO 6000): 1.3e-4 rad/s (block solve 3.6e-5); without the
+    diagonal 0.139 rad/s.
+    """
+
+    def damp(model):
+        damping = model.joint_damping.numpy()
+        jt, ds = model.joint_type.numpy(), model.joint_qd_start.numpy()
+        for j in np.flatnonzero(jt == newton.JointType.REVOLUTE):
+            damping[ds[j]] = 0.5
+        model.joint_damping.assign(damping)
+
+    def run(overrides, iterations):
+        model = _build_landing_four_bar(device, worlds=1)
+        damp(model)
+        with kernel_overrides(overrides):
+            solver = SolverSteel(
+                model,
+                iterations=iterations,
+                update_mass_matrix_interval=1,
+                articulation_constraint_max=256,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                drive_mode="rows",
+            )
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        for _ in range(10):
+            state_0.clear_forces()
+            solver.step(state_0, state_1, model.control(), None, 1.0 / 120.0)
+            state_0, state_1 = state_1, state_0
+        return solver, state_0.joint_qd.numpy()
+
+    _, serial = run({}, 512)
+    overrides = {**_SPARSE_SWEEP, "closure_direct_contact_sweeps": 64, "closure_direct_pivot_floor": 1.0e-5}
+    solver, sweep = run(overrides, 2)
+    test.assertTrue(solver._has_drive_rows)
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    test.assertLess(np.abs(sweep - serial).max(), 1.0e-3 * np.abs(serial).max())
+
+
 def _four_bar_velocity_limit_run(device, overrides, iterations, limit, closed=True, steps=240):
     """The landing four-bar with joint velocity limits [rad/s] on its hinges; ``closed`` starts the loop closed.
 
@@ -8725,6 +8772,7 @@ for _name in (
     "test_sparse_direct_contact_sweep_matches_the_serial_sweep",
     "test_sparse_direct_contact_sweep_follows_the_serial_sweep_per_step",
     "test_sparse_direct_sweep_drive_rows_match_the_serial_sweep",
+    "test_sparse_direct_sweep_drive_rows_keep_the_implicit_joint_damping",
     "test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop",
     "test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
@@ -8761,6 +8809,7 @@ for _name in (
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_sweep_matches_the_serial_sweep",
     "test_sparse_direct_sweep_drive_rows_match_the_serial_sweep",
+    "test_sparse_direct_sweep_drive_rows_keep_the_implicit_joint_damping",
     "test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_contact_sweep_velocity_iterations_match_the_serial_sweep",

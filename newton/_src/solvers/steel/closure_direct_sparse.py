@@ -649,7 +649,7 @@ def ds_add_drive_diagonal(
     # outputs
     Ha: wp.array3d[float],
 ):
-    """Add the implicit drive terms ``h kd + h^2 ke`` to the diagonal."""
+    """Add the implicit drive and passive damping terms (``h kd + h^2 ke`` and ``h * damping``) to the diagonal."""
     idx = wp.tid()
     art = group_to_art[idx]
     if mass_update_mask[art] == 0:
@@ -687,7 +687,9 @@ def refresh_mass(solver, state_aug) -> None:
         outputs=[buf.Ha],
         device=model.device,
     )
-    if solver._drive_mode == "augmented":
+    # Every drive mode: the rows also carry the implicit passive joint damping (h * damping), which H gets in the
+    # serial path whatever the drive mode (drive_mode="rows" only drops the drive's own h kd + h^2 ke).
+    if solver._articulation_max_dofs > 0:
         wp.launch(
             ds_add_drive_diagonal,
             dim=buf.W,
