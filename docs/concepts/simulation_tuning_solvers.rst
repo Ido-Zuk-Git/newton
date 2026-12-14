@@ -386,7 +386,12 @@ repository examples spend tuning effort, not a shared solver API.
        dense, and contacts between different articulations use propagation rows; the
        estimate counts every contact between two articulated bodies, an upper bound
        when a world holds several articulations, and none when
-       ``propagation_same_articulation_rows`` is set. Rows beyond
+       ``propagation_same_articulation_rows`` is set. ``free_body_constraint_max``
+       is sized the same way with the ``"immediate"`` response: three rows (six with
+       free-body rolling and spin friction) per estimated contact between bodies that
+       are free, static or without response DOFs in the busiest world, at most the pipeline's contact
+       capacity, plus the velocity-limit rows, between 512 and 1024 rows. With
+       ``"propagation"`` or without free bodies it stays 512. Rows beyond
        ``articulation_constraint_max`` (articulated bodies),
        ``free_body_constraint_max`` (free bodies) or
        ``propagation_constraint_max`` (propagation rows, see below) per world
