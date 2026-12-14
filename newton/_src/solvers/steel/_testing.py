@@ -108,11 +108,9 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``"interleaved"``, propagation, the paired, sparse and sparse-diagonal response paths, pre-elimination, contact
     compliance, adhesion, PGS drive rows, joint velocity limits, rod joints, ``solve_mode="colored"``) and needs one
     mechanism per world, identical across worlds. ``closure_sweep_row_offset=True`` stores no ``J`` / ``Y`` row of
-    each world's leading factored rows (less memory). A closure or factored mimic row disabled at runtime keeps its
-    slots as inert placeholders, so the other rows never move into the unstored slots; results are bit for bit those
-    of the full layout while every factored row is enabled, and with one disabled as long as its world keeps its other
-    rows within ``articulation_constraint_max`` minus the factored rows (the full layout would reuse the disabled
-    rows' slots and drop fewer rows).
+    each world's leading factored rows (same results bit for bit, less memory). In either layout a closure or
+    factored mimic row disabled at runtime keeps its slots as inert placeholders, so the other rows never move into
+    the factored rows' slots.
     ``closure_compact_worlds_per_warp`` packs that many worlds into each warp of those sweeps (1, 2, 4, 8,
     16 or 32, each world on ``32 / G`` lanes; same results to float32 rounding, bitwise when ``32 / G`` lanes
     cover the longest DOF path). The default ``"auto"`` keeps one world per warp until the warps no longer fit

@@ -497,6 +497,9 @@ class DirectSparseBuffers:
         self.cZ = wp.zeros((W, z_rows, D) if self.refine else (1, 1, 1), dtype=wp.float32, device=device)
         self.chead = wp.zeros((W, self.C) if self.compact else (1, 1), dtype=wp.int32, device=device)
         self.cbase = wp.zeros(W if self.compact else 1, dtype=wp.int32, device=device)
+        # "sweep": each world's first factored slot, from which closure_direct_sweep.launch_pad_factored_rows keeps the
+        # factored rows' R0 slots reserved when some are disabled.
+        self.factored_row_start = wp.zeros(W if self.sweep else 1, dtype=wp.int32, device=device)
         # Contact responses: one warp per row, each warp keeping its vector in shared memory after the solve's own
         # storage (column-oriented triangular solves that skip zero entries), when that fits; else the whole block
         # solves one row at a time.
