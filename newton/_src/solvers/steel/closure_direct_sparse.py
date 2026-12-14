@@ -491,7 +491,7 @@ class DirectSparseBuffers:
         self.cJ = wp.zeros((W, self.C, self.KS) if self.compact else (1, 1, 1), dtype=wp.float32, device=device)
         self.cY = wp.zeros((W, self.C, D) if self.compact else (1, 1, 1), dtype=wp.float32, device=device)
         # Refined responses (closure_direct_contact_refinements): the sum sum_k y_k of each contact row's iterates, from
-        # which the sweep takes the closure rows' share of its push (-W J_c sum_k y_k; -W J_c dv no longer gives it).
+        # which the sweep takes the closure rows' share of its push, -W J_c sum_k y_k.
         # "elim": [world, contact row, DOF]; "sweep": [world, row, DOF] over the world's rows, without the row offset's
         # unstored leading (factored) rows.
         self.refine = int(solver._closure_ds_contact_refinements) if self.cmode else 0
