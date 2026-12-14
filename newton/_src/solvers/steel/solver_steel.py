@@ -415,6 +415,13 @@ _AUTO_ARTICULATION_CONSTRAINT_MIN = 32
 _AUTO_ARTICULATION_CONSTRAINT_MAX = 256
 # A dense contact takes a normal row and two friction rows, and a torsion row when contact torsion is on.
 _DENSE_ROWS_PER_CONTACT = 3
+# Bounds of the automatic free_body_constraint_max. The minimum is the earlier fixed capacity; the maximum bounds
+# the memory and sweep time that every world pays for its capacity: at 4,096 worlds a capacity of
+# 2048 slows a pile that uses 280 rows by 25 %, 1024 by 4 %.
+_AUTO_FREE_BODY_CONSTRAINT_MIN = 512
+_AUTO_FREE_BODY_CONSTRAINT_MAX = 1024
+# A free-body contact takes a normal row and a sliding-friction pair.
+_FREE_BODY_ROWS_PER_CONTACT = 3
 # One-warp worlds packed per block of the propagation row sweep, which uses no shared memory.
 _PROPAGATION_WORLDS_PER_BLOCK = 2
 # Threads of the block-wide colored sweep (one world per block) at low world counts.
@@ -562,7 +569,8 @@ def _check_int32_index_range(
         worlds: Solver worlds.
         dense_rows: ``articulation_constraint_max``.
         world_dofs: DOFs of the largest world.
-        dense_group_articulations: Articulations of the largest mass-matrix size group.
+        dense_group_articulations: Articulations of the largest mass-matrix size group, or zero when no
+            group launches dense rows.
         dense_gather_dofs: Largest ``articulations x DOFs`` of a size group whose rows are gathered into
             the world rows, or zero when no gather runs.
         sparse_diagonal: Whether the sparse-diagonal contact solve stores its row Jacobians.
@@ -2101,9 +2109,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       outside every articulation, such as a link without a joint, enters contacts, including
       the friction-patch slide check, with its pose and zero velocity; :meth:`step` passes its
       input ``body_q`` and ``body_qd`` through to the output. A joint whose parent is such a body
-      treats it as a world-fixed frame at that pose, like a joint to the world, except that a FREE
-      or DISTANCE joint under it is still a joint with a parent body: it gets no
-      ``steel:rigid_body_angular_damping`` or ``steel:rigid_body_linear_damping``.
+      treats it as a world-fixed frame at that pose in its kinematics and dynamics. It is otherwise a
+      joint below a body: a FREE joint on it is not damped, and a DISTANCE joint on it takes no limits.
     - CUDA graph capture of :meth:`step` and :meth:`reset`.
     - Experimental passive-island sleeping (``enable_sleeping``): settled, supported islands
       of articulations freeze their published state and skip their rows and dynamics until a
@@ -2138,18 +2145,22 @@ class SolverSteel(SolverBase, CouplingInterface):
     On CUDA, branched articulations use sparse mass factors when
     every articulated (non-free-body) topology is branched (strictly fewer factor nonzeros
     than a dense lower triangle) with at most 128 DOFs, joint velocity-limit and joint friction
-    rows are disabled, the model has no mimic or loop-closing joints, drives are augmented and
+    rows are disabled, the model has no mimic or loop-closing joints, drives are augmented,
     contacts use hard point friction or persistent friction patches
     (no warm start, adhesion, regularization, velocity-only iterations, friction gap threshold, restitution,
-    contact torsion or compliance): batches that mix multiple articulation sizes or topologies
+    contact torsion or compliance), and the row capacities fit the sparse kernels: worlds x
+    ``articulation_constraint_max`` x the DOFs a row touches stays within 2**31 - 1 elements, and the
+    sparse solve's shared memory holds the ``articulation_constraint_max`` and ``free_body_constraint_max``
+    rows. Batches that mix multiple articulation sizes or topologies
     are supported automatically when every articulated topology qualifies (if any articulation is
     a serial chain, diagonal, exceeds 128 DOFs, or exceeds the static shared-memory budget, the
     whole batch keeps dense factors). The mass matrix is assembled and factored in
     the fill-free pattern of each kinematic tree, and constraint rows keep only the DOFs
     that support them.
     Otherwise, and for free bodies, dense factors are used. Both give the same dynamics up
-    to floating-point rounding. The selection follows the model's structure only; it is not
-    a performance prediction. Sparse factors take longer to set up and, depending on the
+    to floating-point rounding. The selection follows the model's structure, the world count
+    and these capacities; it is not a performance prediction, and the dense factors of a large
+    scene can need much more memory. Sparse factors take longer to set up and, depending on the
     articulation and the number of worlds, can run faster or markedly slower than dense
     factors. Articulations whose DOFs are not coupled at all, for example independent
     single-DOF branches of a fixed base, have a diagonal mass matrix; they skip the
@@ -2159,8 +2170,8 @@ class SolverSteel(SolverBase, CouplingInterface):
     branches of each tree in parallel.
 
     Constraint rows are stored per world with fixed capacities (``articulation_constraint_max``
-    for rows of articulated bodies, sized from the model by default, ``free_body_constraint_max``
-    for free-body contacts, and ``propagation_constraint_max`` for propagation rows, by default the
+    for rows of articulated bodies, and ``free_body_constraint_max`` for free-body contacts, both
+    sized from the model by default, and ``propagation_constraint_max`` for propagation rows, by default the
     sum of the other two, see ``articulated_contact_response``). Rows that do not fit are dropped
     and the world is flagged in :attr:`constraint_overflow`, a device boolean array with one entry
     per world plus a final entry for global (world ``-1``) articulations. It also records
@@ -2627,7 +2638,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         velocity_limit_activation_fraction: float = 0.0,
         enable_joint_friction: bool = False,
         articulation_constraint_max: int | None = None,
-        free_body_constraint_max: int = 512,
+        free_body_constraint_max: int | None = None,
         propagation_constraint_max: int | None = None,
         propagation_contact_max: int | None = None,
         propagation_same_articulation_contact_max: int | None = None,
@@ -2834,7 +2845,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and free-body velocity-limit rows. Under the ``"propagation"`` response free-body
                 contacts use the propagation rows, so
                 it sizes only the velocity-limit rows. Rows beyond it are dropped and reported, see
-                :attr:`constraint_overflow`. On CUDA, once these rows no longer fit the sweep's
+                :attr:`constraint_overflow`. ``None`` (default) sizes it at construction for the busiest
+                world: three rows (six with free-body rolling and spin friction) per contact of the
+                collision pipeline's per-world estimate over the shape pairs whose bodies are free, static
+                or without response DOFs, at most the pipeline's contact capacity, plus twelve rows per
+                free body with velocity limits. The result is at least 512 and at most 1024: every world
+                pays for the capacity in memory (about 170 bytes per row) and, at large world counts, in
+                sweep time, whether it uses the rows or not. Under the ``"propagation"`` response, or
+                without free bodies, it is 512. The attribute reads the resolved capacity. An explicit
+                value is used as given. On CUDA, once these rows no longer fit the sweep's
                 shared memory beside ``articulation_constraint_max`` and the world's response DOFs
                 (about 12,000 in total), the sweep keeps their impulses in global memory: the
                 results are the same, each sweep is slower, and ``solve_mode="colored"`` with the
@@ -3450,7 +3469,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
                 row buffer that Steel indexes with 32-bit integers, for example more than 699,050 worlds with
-                free bodies at the default ``free_body_constraint_max``. The message names the buffer, the
+                free bodies at ``free_body_constraint_max=512``. The message names the buffer, the
                 largest world count that fits and the capacity to reduce.
         """
         solve_mode, articulated_contact_response = _normalize_solve_mode(solve_mode, articulated_contact_response)
@@ -3561,13 +3580,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 raise ValueError("articulation_constraint_max must be >= 1")
             if self._requested_dense_max_constraints > self._dense_max_constraints_limit:
                 raise ValueError(f"articulation_constraint_max must be at most {self._dense_max_constraints_limit}")
-        self._free_body_constraint_max = int(free_body_constraint_max)
-        if self._free_body_constraint_max < 1:
-            raise ValueError("free_body_constraint_max must be >= 1")
-        # The CUDA sweep packs each row's parent beside its type; the CPU sweep reads the unpacked rows.
-        max_free_parent = (2**31 - 1) >> MF_META_ROW_TYPE_BITS
-        if model.device.is_cuda and self._free_body_constraint_max - 1 > max_free_parent:
-            raise ValueError(f"free_body_constraint_max must be at most {max_free_parent + 1} on CUDA")
+        self._free_body_constraint_max = None
+        if free_body_constraint_max is not None:
+            self._free_body_constraint_max = int(free_body_constraint_max)
+            if self._free_body_constraint_max < 1:
+                raise ValueError("free_body_constraint_max must be >= 1")
+            # The CUDA sweep packs each row's parent beside its type; the CPU sweep reads the unpacked rows.
+            max_free_parent = (2**31 - 1) >> MF_META_ROW_TYPE_BITS
+            if model.device.is_cuda and self._free_body_constraint_max - 1 > max_free_parent:
+                raise ValueError(f"free_body_constraint_max must be at most {max_free_parent + 1} on CUDA")
         self.warn_constraint_overflow = warn_constraint_overflow
         self._row_watermark = bool(row_watermark)
         self._row_watermarks = (
@@ -3944,6 +3965,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._closure_ds_contacts != "off" and not self._closure_ds_active:
             raise ValueError("closure_direct_contacts requires closure_direct_factor='sparse'")
         self._closure_ds_contact_sweeps = int(self._kernel_overrides.get("closure_direct_contact_sweeps", 16))
+        # Proximal refinements of each contact row's response K^-1 J^T, so the sweep sees the closures held exactly
+        # rather than as springs of compliance ~closure_direct_eps (closure_direct_sparse.py).
+        refinements = self._kernel_overrides.get("closure_direct_contact_refinements", 1)
+        if isinstance(refinements, bool) or int(refinements) != refinements or refinements < 0:
+            raise ValueError(f"closure_direct_contact_refinements must be a non-negative integer, got {refinements!r}")
+        self._closure_ds_contact_refinements = int(refinements)
         self._closure_ds_compact = self._closure_ds_contacts == "elim"
         self._ds_contacts_present = False
         self._ds_joint_rows = False
@@ -4083,6 +4110,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
             self._requested_dense_max_constraints = self._auto_articulation_constraint_max(model)
+        if self._free_body_constraint_max is None:
+            self._free_body_constraint_max = self._auto_free_body_constraint_max(model)
         self._warn_persistent_row_capacity(model)
         if self._propagation_constraint_max is not None:
             self._propagation_max_constraints = self._propagation_constraint_max
@@ -4149,6 +4178,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mf_contact_rows_possible = bool(self._has_free_rigid_bodies and not self._propagation_active)
         self._mf_rows_possible = bool(
             self._has_free_rigid_bodies and (not self._propagation_active or self._has_rigid_body_velocity_limits)
+        )
+        # The response setups below allocate sparse rows; the free-body rows must fit before they do.
+        _check_int32_index_range(
+            worlds=self._world_count,
+            dense_rows=0,
+            world_dofs=0,
+            free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
         )
         self._articulation_constraint_max = self._requested_dense_max_constraints
         self._setup_diagonal_mass(model)
@@ -5158,8 +5194,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         With ``enable_joint_friction``, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` on the host and
         raises :class:`ValueError` for invalid values, after applying every other update. Likewise, on a
-        solver constructed with free-body angular rows, an eager shape notification reads the friction modes and the
-        torsional and rolling coefficients they enable on the host and raises :class:`ValueError` for a mode outside
+        solver constructed with free-body angular rows, an eager shape notification checks the friction modes and the
+        torsional and rolling coefficients they enable on the device and raises :class:`ValueError` for a mode outside
         :class:`~newton.ShapeFrictionMode` or an invalid coefficient, as construction does; a captured one skips
         this check. With loop-closing
         REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
@@ -6258,6 +6294,35 @@ class SolverSteel(SolverBase, CouplingInterface):
         rows = min(joint_rows_max + contact_rows, max(_AUTO_ARTICULATION_CONSTRAINT_MAX, joint_rows_max))
         return min(max(rows, _AUTO_ARTICULATION_CONSTRAINT_MIN), self._dense_max_constraints_limit)
 
+    def _auto_free_body_constraint_max(self, model) -> int:
+        """Size ``free_body_constraint_max`` for the busiest world's estimated free-body contacts and velocity limits."""
+        if (
+            not self._has_free_rigid_bodies
+            or self._articulated_contact_response != "immediate"
+            or not model.shape_count
+        ):
+            return _AUTO_FREE_BODY_CONSTRAINT_MIN
+        # Shared with the collision pipeline's capacity estimate and articulation_constraint_max.
+        from ...sim.collide import _estimate_rigid_contact_max, _estimate_rigid_contacts_per_pair_world  # noqa: PLC0415
+        from .contact_angular_friction import _free_rigid_route_body_mask  # noqa: PLC0415
+
+        # A contact takes free-body rows when each of its bodies is free, static or without response DOFs.
+        route_body = _free_rigid_route_body_mask(self, model)
+        shape_body = model.shape_body.numpy()
+        route_shape = (shape_body < 0) | (route_body[np.maximum(shape_body, 0)] != 0)
+        world_contacts = _estimate_rigid_contacts_per_pair_world(model, route_shape)
+        contacts = int(world_contacts[0] + np.max(world_contacts[1:], initial=0))
+        contact_max = model.rigid_contact_max
+        if contact_max is None:
+            contact_max = _estimate_rigid_contact_max(model)
+        # A normal row and a sliding-friction pair, and the rolling pair and spin row when angular rows are on.
+        rows_per_contact = _FREE_BODY_ROWS_PER_CONTACT + 3 * int(self._free_rigid_angular_rows)
+        rows = rows_per_contact * min(contacts, int(contact_max))
+        if self._has_rigid_body_velocity_limits:
+            # Two rows per axis of each limited free body.
+            rows += 12 * int(self._max_free_rigid_bodies_per_world)
+        return min(max(rows, _AUTO_FREE_BODY_CONSTRAINT_MIN), _AUTO_FREE_BODY_CONSTRAINT_MAX)
+
     def _build_mimic_plan(self, model) -> None:
         """Build the static lookup tables of the mimic rows.
 
@@ -6475,7 +6540,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if not np.all(root):
             raise NotImplementedError(
-                f"SolverSteel enforces DISTANCE joint limits only on articulation roots, not joint {joints[~root][0]}."
+                "SolverSteel enforces DISTANCE joint limits only on a joint from the world to an articulation, "
+                f"not joint {joints[~root][0]}."
             )
         response = self._model_plan.response_dof_count
         joints = joints[response[joint_articulation[joints]] > 0]
@@ -8888,6 +8954,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         world_dof_count = np.asarray([len(indices) for indices in world_indices], dtype=np.int32)
         self._max_world_dofs = int(np.max(world_dof_count)) if len(world_dof_count) else 0
+        _check_int32_index_range(worlds=self._world_count, dense_rows=0, world_dofs=self._max_world_dofs)
         padded_indices = np.full((self._world_count, self._max_world_dofs), -1, dtype=np.int32)
         for world, indices in enumerate(world_indices):
             padded_indices[world, : len(indices)] = indices
@@ -8928,7 +8995,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             worlds=self._world_count,
             dense_rows=self._articulation_constraint_max,
             world_dofs=self._max_world_dofs,
-            dense_group_articulations=max(self._n_arts_by_size.values(), default=0),
+            # The sparse factor solve launches no dense rows for any group, free bodies included.
+            dense_group_articulations=(
+                0 if self._sparse_mass_matrix_active else max(self._n_arts_by_size.values(), default=0)
+            ),
             dense_gather_dofs=max((n * size for size, n in self._n_arts_by_size.items()), default=0) if gather else 0,
             sparse_diagonal=self._sparse_diagonal_contact_solve,
             free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
@@ -13586,8 +13656,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self.model.device.is_cuda and 128 < size <= _dense_trisolve.MAX_DOFS:
             # A large articulation (a cable mechanism of rod and other joints): one block per articulation instead of
             # one thread walking all n^2 terms.
+            maxn, _, block_dim = _dense_trisolve.launch_config(size)
             wp.launch_tiled(
-                _dense_trisolve.trisolve_block_kernel(),
+                _dense_trisolve.trisolve_block_kernel(maxn, block_dim),
                 dim=[self._n_arts_by_size[size]],
                 inputs=[
                     self._L_by_size[size],
@@ -13598,7 +13669,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._dynamics_art_active,
                 ],
                 outputs=[state_aug._joint_qdd],
-                block_dim=_dense_trisolve.BLOCK_DIM,
+                block_dim=block_dim,
                 device=self.model.device,
             )
             return
@@ -15291,10 +15362,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             return
         if self.model.device.is_cuda and 128 < size <= _dense_trisolve.MAX_DOFS:
-            # A large articulation: each row's two substitutions in a block of its own.
+            # A large articulation: solve a chunk of rows per block to amortize L reads and block barriers.
+            maxn, rhs_batch, block_dim = _dense_trisolve.launch_config(
+                size, self._articulation_constraint_max, n_arts=n_arts
+            )
+            chunks = _dense_trisolve.chunk_count(self._articulation_constraint_max, rhs_batch)
             wp.launch_tiled(
-                _dense_trisolve.hinv_jt_block_kernel(),
-                dim=[n_arts * self._articulation_constraint_max],
+                _dense_trisolve.hinv_jt_block_kernel(maxn, rhs_batch, block_dim),
+                dim=[n_arts * chunks],
                 inputs=[
                     self._L_by_size[size],
                     self._J_by_size[size],
@@ -15308,7 +15383,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     int(self._hinv_jt_writes_world),
                 ],
                 outputs=[self._Y_by_size[size], self._J_world, self._Y_world],
-                block_dim=_dense_trisolve.BLOCK_DIM,
+                block_dim=block_dim,
                 device=self.model.device,
             )
             return
