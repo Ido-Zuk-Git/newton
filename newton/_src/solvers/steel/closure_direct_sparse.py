@@ -490,8 +490,11 @@ class DirectSparseBuffers:
         self.cY = wp.zeros((W, self.C, D) if self.compact else (1, 1, 1), dtype=wp.float32, device=device)
         # Refined responses (closure_direct_contact_refinements): the sum sum_k y_k of each contact row's iterates, from
         # which the sweep takes the closure rows' share of its push (-W J_c sum_k y_k; -W J_c dv no longer gives it).
-        self.refine = int(solver._closure_ds_contact_refinements) if self.compact else 0
-        self.cZ = wp.zeros((W, self.C, D) if self.refine else (1, 1, 1), dtype=wp.float32, device=device)
+        # "elim": [world, contact row, DOF]; "sweep": [world, row, DOF] over the world's rows, without the row offset's
+        # unstored leading (factored) rows.
+        self.refine = int(solver._closure_ds_contact_refinements) if self.cmode else 0
+        z_rows = self.C if self.compact else (max(1, M_D - self.R0) if solver._ds_row_offset else M_D)
+        self.cZ = wp.zeros((W, z_rows, D) if self.refine else (1, 1, 1), dtype=wp.float32, device=device)
         self.chead = wp.zeros((W, self.C) if self.compact else (1, 1), dtype=wp.int32, device=device)
         self.cbase = wp.zeros(W if self.compact else 1, dtype=wp.int32, device=device)
         # Contact responses: one warp per row, each warp keeping its vector in shared memory after the solve's own
@@ -1547,15 +1550,53 @@ def get_ds_solve_kernel(
 {body}
                 }}"""
 
+    # Row r's iterate sums in cZ: "elim" by contact row, "sweep" by world row past the row offset's unstored rows.
+    ZROWS, ZOFF = (C, 0) if CMODE != 2 else ((WROWS, M_D - WROWS) if WROWS else (M_D, 0))
+
+    def z_row(row: str) -> str:
+        return f"&Zg.data[((size_t)world * {ZROWS} + ({row} - {ZOFF})) * {D}]"
+
     def warp_store_sums(k: str, row: str, ok: str = "true") -> str:
-        """Store the sums ``zr{k}`` of contact row ``row``'s iterates in ``cZ`` (original DOF order)."""
+        """Store the sums ``zr{k}`` of row ``row``'s iterates in ``cZ`` (original DOF order)."""
         if not REFINE:
             return ""
         return f"""                if ({ok}) {{
-                    float* Zr = &Zg.data[((size_t)world * {C} + {row}) * {D}];
+                    float* Zr = {z_row(row)};
                     #pragma unroll
                     for (int s = 0; s < {SLD}; s++) {{ const int i = lane + 32 * s; if (i < {D}) Zr[perm.data[i]] = zr{k}[s]; }}
                 }}"""
+
+    def block_refine_code() -> str:
+        """Refinements of the whole block's vector ``x``; ``sm`` (the closure solve's sum, no longer needed) keeps
+        their sum, ``tv`` is the scratch of ``H y``."""
+        if not REFINE:
+            return ""
+        return f"""            for (int i = tid; i < {D}; i += {NT}) sm[i] = x[i];
+            __syncthreads();
+            for (int rit = 0; rit < {REFINE}; rit++) {{
+                for (int i = tid; i < {D}; i += {NT}) {{
+                    float s = shifted ? pivot_shift * dK[i] * x[i] : 0.0f;
+                    const int c1 = h_ptr.data[i + 1];
+                    for (int c = h_ptr.data[i]; c < c1; c++) s += Hw[h_list.data[2 * c]] * x[h_list.data[2 * c + 1]];
+                    tv[i] = s;
+                }}
+                __syncthreads();
+                for (int i = tid; i < {D}; i += {NT}) x[i] = tv[i];
+                __syncthreads();
+                trisolve();
+                for (int i = tid; i < {D}; i += {NT}) sm[i] += x[i];
+                __syncthreads();
+            }}"""
+
+    def block_store_code() -> str:
+        """Store the sums ``sm`` of row ``r``'s iterates in ``cZ`` (original DOF order)."""
+        if not REFINE:
+            return ""
+        return f"""            {{
+                float* Zr = {z_row("r")};
+                for (int i = tid; i < {D}; i += {NT}) Zr[perm.data[i]] = sm[i];
+            }}
+            __syncthreads();"""
 
     def multi_row_responses(head: str) -> str:
         """Compact layout, YR rows per warp: every pass over L serves YR rows (one load of L and its row index per
@@ -1749,27 +1790,7 @@ def get_ds_solve_kernel(
             }}"""
             for k in range(SIDES)
         )
-        block_refine = block_store_sums = ""
-        if REFINE:
-            # sm (the closure solve's sum, no longer needed) keeps sum_k y_k, tv is the scratch of H y.
-            block_refine = f"""            for (int i = tid; i < {D}; i += {NT}) sm[i] = x[i];
-            __syncthreads();
-            for (int rit = 0; rit < {REFINE}; rit++) {{
-                for (int i = tid; i < {D}; i += {NT}) {{
-                    float s = shifted ? pivot_shift * dK[i] * x[i] : 0.0f;
-                    const int c1 = h_ptr.data[i + 1];
-                    for (int c = h_ptr.data[i]; c < c1; c++) s += Hw[h_list.data[2 * c]] * x[h_list.data[2 * c + 1]];
-                    tv[i] = s;
-                }}
-                __syncthreads();
-                for (int i = tid; i < {D}; i += {NT}) x[i] = tv[i];
-                __syncthreads();
-                trisolve();
-                for (int i = tid; i < {D}; i += {NT}) sm[i] += x[i];
-                __syncthreads();
-            }}"""
-            block_store_sums = f"""            for (int i = tid; i < {D}; i += {NT}) Zg.data[((size_t)world * {C} + r) * {D} + perm.data[i]] = sm[i];
-            __syncthreads();"""
+        block_refine, block_store_sums = block_refine_code(), block_store_code()
         return f"""
     {{{head}
         for (int r = 0; r < nc; r++) {{
@@ -1809,6 +1830,12 @@ def get_ds_solve_kernel(
     const int ccnt = min(constraint_count.data[world], {M_D});
     const size_t jbase = (size_t)world * {(WROWS or M_D) * DW} + (size_t)cbase.data[world];
 """
+        warp_zero_sums = block_zero_sums = ""
+        if REFINE:
+            warp_zero_sums = f"""                    float* Zr = {z_row("r")};
+                    for (int d = lane; d < {D}; d += 32) Zr[d] = 0.0f;"""
+            block_zero_sums = f"""            float* Zr = {z_row("r")};
+            for (int i = tid; i < {D}; i += {NT}) Zr[i] = 0.0f;"""
         if YW > 0:
             body2 = f"""
     {{
@@ -1824,29 +1851,15 @@ def get_ds_solve_kernel(
                     xw[iperm.data[d]] = j;
                     nonzero |= j != 0.0f;
                 }}
-                // A row without a mechanism side keeps its zero mechanism response.
-                if (!__any_sync(0xFFFFFFFF, nonzero)) continue;
+                // A row without a mechanism side keeps its zero mechanism response (and zero iterate sum).
+                if (!__any_sync(0xFFFFFFFF, nonzero)) {{
+{warp_zero_sums}
+                    continue;
+                }}
                 __syncwarp();
-                // Forward L z = P J^T, column by column; columns still zero are skipped.
-                for (int j = 0; j < {D}; j++) {{
-                    float xj = xw[j];
-                    if (xj == 0.0f) continue;
-                    const int o = co[j], o1 = co[j + 1];
-                    xj /= L[o];
-                    __syncwarp();
-                    if (lane == 0) xw[j] = xj;
-                    for (int q = o + 1 + lane; q < o1; q += 32) xw[ri[q]] -= L[q] * xj;
-                    __syncwarp();
-                }}
-                // Backward L^T y = z.
-                for (int j = {D} - 1; j >= 0; j--) {{
-                    const int o = co[j], o1 = co[j + 1];
-                    float acc = 0.0f;
-                    for (int q = o + 1 + lane; q < o1; q += 32) acc += L[q] * xw[ri[q]];
-                    {wsum("acc")}
-                    if (lane == 0) xw[j] = (xw[j] - acc) / L[o];
-                    __syncwarp();
-                }}
+                // Forward L z = P J^T, column by column; columns still zero are skipped. Backward L^T y = z.
+{warp_fwd_bwd()}
+{warp_refine([""])}
                 float* Yr = &Yg.data[jbase + (size_t)r * {DW}];
                 float part = 0.0f;
                 for (int d = lane; d < {D}; d += 32) {{
@@ -1857,6 +1870,7 @@ def get_ds_solve_kernel(
                 {wsum("part")}
                 if (lane == 0) cdiag.data[wrow + r] += part;
                 __syncwarp();
+{warp_store_sums("", "r")}
             }}
         }}
         __syncthreads();
@@ -1874,8 +1888,12 @@ def get_ds_solve_kernel(
             x[i] = j;
             nonzero |= j != 0.0f;
         }}
-        if (!__syncthreads_or(nonzero)) continue;
+        if (!__syncthreads_or(nonzero)) {{
+{block_zero_sums}
+            continue;
+        }}
         trisolve();
+{block_refine_code()}
         float* Yr = &Yg.data[jbase + (size_t)r * {DW}];
         float part = 0.0f;
         for (int i = tid; i < {D}; i += {NT}) {{
@@ -1892,6 +1910,7 @@ def get_ds_solve_kernel(
             cdiag.data[wrow + r] += sum;
         }}
         __syncthreads();
+{block_store_code()}
     }}
 """
         contact_post = (

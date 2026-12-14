@@ -203,7 +203,9 @@ def get_dd_solve_kernel(
 
     With ``CMODE`` 2 (``closure_direct_contacts="sweep"``) the world's regular dense rows get their mechanism responses
     ``Y = K^-1 J^T`` in the world buffers ``Jg`` / ``Yg`` (``[world, row, DW]``, mechanism DOFs at ``cbase[world]``)
-    and ``cdiag += J Y``; the factored rows (closures, and mimic rows with ``MFAC``) get a zero diagonal.
+    and ``cdiag += J Y``; the factored rows (closures, and mimic rows with ``MFAC``) get a zero diagonal. ``refine``
+    refines these responses too and writes their iterate sums to ``Zg`` by world row (``[world, row - R0, D]``, ``R0``
+    the row offset's unstored leading rows when ``WROWS`` is set), for the closure reaction after the sweep.
     """
     D, NA, KL, KJ, MAXR, M_D, rows_local, supports, paths, perm, CMODE, C, KS, KZ, SIDES = key
     iperm = [0] * D
@@ -412,6 +414,39 @@ def get_dd_solve_kernel(
             dot = " + ".join(f"J{kl}_{r}_{a} * sm[{iperm[d]}]" for a, d in enumerate(sup)) or "0.0f"
             emit(f"        impulses.data[wrow + slot{kl} + {r}] = -S{kl}_{r} * ((float)nsolve * Q{kl}_{r} + ({dot}));")
         emit("    }")
+
+    def emit_refine() -> None:
+        """Proximal refinements of the response ``y`` (``refine`` of them) and the sum ``zs`` of its iterates.
+
+        ``(K + S) y_k = (H + S) y_(k-1)``, as the closure solve refines its own rows: their fixed point has
+        ``J_c y = 0``, the response with the closures held exactly, where ``y_0`` alone lets a closure give like a
+        spring of compliance ~eps. ``H y_n = J_r^T - J_c^T W J_c sum_k y_k``, so the closure rows' share of a unit push
+        on the row is ``-W J_c sum_k y_k`` (``Zg`` holds ``sum_k y_k``).
+        """
+        if refine <= 0:
+            return
+        emit(f"        float zs[{D}];")
+        for i in range(D):
+            emit(f"        zs[{i}] = y[{i}];")
+        emit("        #pragma unroll 1")
+        emit(f"        for (int rit = 0; rit < {refine}; rit++) {{")
+        emit(f"            float tv[{D}];")
+        for i in range(D):
+            emit(f"            tv[{i}] = shifted ? pivot_shift * dk[{i}] * y[{i}] : 0.0f;")
+        for _, off, i, j in h_entries:
+            emit("            {")
+            emit(f"                const float h = Hw[{off}];")
+            emit(f"                tv[{i}] += h * y[{j}];")
+            if i != j:
+                emit(f"                tv[{j}] += h * y[{i}];")
+            emit("            }")
+        for i in range(D):
+            emit(f"            y[{i}] = tv[{i}];")
+        tri("y")
+        for i in range(D):
+            emit(f"            zs[{i}] += y[{i}];")
+        emit("        }")
+
     # Contact responses Y_r = K^-1 J_r^T, diag_r += J_r Y_r (compact layout).
     if CMODE == 1:
         emit("    // Contact responses through the closure factor: Y_r = K^-1 J_r^T, diag_r += J_r Y_r.")
@@ -445,32 +480,7 @@ def get_dd_solve_kernel(
         for i in range(D):
             emit(f"        y[{i}] = jd[{i}];")
         tri("y")
-        if refine > 0:
-            # Proximal refinements of the response, (K + S) y_k = (H + S) y_(k-1), as the closure solve refines its
-            # own rows: their fixed point has J_c y = 0, the response with the closures held exactly, where y_0 alone
-            # lets a closure give like a spring of compliance ~eps. H y_n = J_r^T - J_c^T W J_c sum_k y_k, so the
-            # closure rows' share of a unit push on this row is -W J_c sum_k y_k (cZ holds sum_k y_k).
-            emit(f"        float zs[{D}];")
-            for i in range(D):
-                emit(f"        zs[{i}] = y[{i}];")
-            emit("        #pragma unroll 1")
-            emit(f"        for (int rit = 0; rit < {refine}; rit++) {{")
-            emit(f"            float tv[{D}];")
-            for i in range(D):
-                emit(f"            tv[{i}] = shifted ? pivot_shift * dk[{i}] * y[{i}] : 0.0f;")
-            for _, off, i, j in h_entries:
-                emit("            {")
-                emit(f"                const float h = Hw[{off}];")
-                emit(f"                tv[{i}] += h * y[{j}];")
-                if i != j:
-                    emit(f"                tv[{j}] += h * y[{i}];")
-                emit("            }")
-            for i in range(D):
-                emit(f"            y[{i}] = tv[{i}];")
-            tri("y")
-            for i in range(D):
-                emit(f"            zs[{i}] += y[{i}];")
-            emit("        }")
+        emit_refine()
         for d in range(D):
             emit(f"        Yc[(size_t)r * {D} + {d}] = y[{iperm[d]}];")
         dot = " + ".join(f"jd[{i}] * y[{i}]" for i in range(D))
@@ -481,6 +491,7 @@ def get_dd_solve_kernel(
                 emit(f"        Zc[(size_t)r * {D} + {d}] = zs[{iperm[d]}];")
         emit("    }")
     if CMODE == 2:
+        ZROWS, ZOFF = (WROWS, M_D - WROWS) if WROWS else (M_D, 0)
         emit(
             "    // Mechanism responses of the regular rows through the closure factor: Y_r = K^-1 J_r^T, diag += J_r Y_r."
         )
@@ -499,15 +510,28 @@ def get_dd_solve_kernel(
         emit("        bool nonzero = false;")
         for d in range(D):
             emit(f"        jd[{iperm[d]}] = Jr[{d}]; nonzero |= jd[{iperm[d]}] != 0.0f;")
-        emit("        if (!nonzero) continue;  // no mechanism side: its zero response stays")
+        if refine > 0:
+            # The iterate sums, [world, row - ZOFF, DOF] (the row offset's unstored leading rows are factored).
+            emit(f"        float* Zr = &Zg.data[((size_t)world * {ZROWS} + (r - {ZOFF})) * {D}];")
+            emit("        if (!nonzero) {")
+            for d in range(D):
+                emit(f"            Zr[{d}] = 0.0f;")
+            emit("            continue;  // no mechanism side: its zero response stays")
+            emit("        }")
+        else:
+            emit("        if (!nonzero) continue;  // no mechanism side: its zero response stays")
         for i in range(D):
             emit(f"        y[{i}] = jd[{i}];")
         tri("y")
+        emit_refine()
         emit(f"        float* Yr = &Yg.data[jbase + (size_t)r * {DW}];")
         for d in range(D):
             emit(f"        Yr[{d}] = y[{iperm[d]}];")
         dot = " + ".join(f"jd[{i}] * y[{i}]" for i in range(D))
         emit(f"        cdiag.data[wrow + r] += {dot};")
+        if refine > 0:
+            for d in range(D):
+                emit(f"        Zr[{d}] = zs[{iperm[d]}];")
         emit("    }")
     emit("#endif")
     snippet = "\n".join(L) + "\n"

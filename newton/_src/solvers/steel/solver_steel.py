@@ -3944,8 +3944,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._closure_ds_contacts != "off" and not self._closure_ds_active:
             raise ValueError("closure_direct_contacts requires closure_direct_factor='sparse'")
         self._closure_ds_contact_sweeps = int(self._kernel_overrides.get("closure_direct_contact_sweeps", 16))
-        # Proximal refinements of each contact row's response K^-1 J^T, so the sweep sees the closures held exactly
-        # rather than as springs of compliance ~closure_direct_eps (closure_direct_sparse.py).
+        # Proximal refinements of each contact row's response K^-1 J^T ("elim") or each swept row's mechanism response
+        # ("sweep"), so the sweep sees the closures held exactly rather than as springs of compliance
+        # ~closure_direct_eps (closure_direct_sparse.py).
         refinements = self._kernel_overrides.get("closure_direct_contact_refinements", 1)
         if isinstance(refinements, bool) or int(refinements) != refinements or refinements < 0:
             raise ValueError(f"closure_direct_contact_refinements must be a non-negative integer, got {refinements!r}")
@@ -10241,7 +10242,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         sweeps = self._closure_ds_contact_sweeps
         if not self._ds_contacts_present or sweeps <= 0:
             return
-        wp.copy(self._ds_v_closure, self._v_out)
+        if not buf.refine:
+            # Refined responses take the closures' share from the impulses instead (launch_closure_reaction).
+            wp.copy(self._ds_v_closure, self._v_out)
         if self._contact_warmstart:
             closure_direct_sweep.launch_warmstart(self)
         if self._ds_sweep_kernel is None:
@@ -17935,6 +17938,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (f"row_schedule={self._row_schedule!r}", self._row_schedule != "interleaved"),
                 ("contact_compliance", self._contact_compliance),
                 ("steel:adhesion", self._adhesion_enabled),
+                ("rod joints", self._rod_material is not None),
+                # The immediate colors replace the sweep.
+                ("solve_mode='colored'", self._color_immediate),
                 # Built and run, but they diverge from the serial sweep (not traced): PGS drive rows refactor K with
                 # the pivot shift every step; joint velocity-limit rows drift the landing four-bar away.
                 ("drive_mode='rows'", self._has_drive_rows),

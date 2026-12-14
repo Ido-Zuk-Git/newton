@@ -24,7 +24,10 @@ Order within a step (see ``SolverSteel._launch_pgs_solve``):
    ``H^-1`` before the closure solve, as the serial path does: ``K^-1 J^T = H^-1 J^T - K^-1 J_c^T W J_c H^-1 J^T``.
 5. The regular sweep, which skips the factored rows.
 6. :func:`launch_closure_reaction`: each closure row's impulse gains ``-W J_c (v - v_closure)``, so the impulses
-   satisfy ``H (v - v_hat) = J^T lambda`` over all rows, as after the compact sweep.
+   satisfy ``H (v - v_hat) = J^T lambda`` over all rows, as after the compact sweep. With refined responses
+   (``closure_direct_contact_refinements``, as for ``"elim"``) a row's response ``y_n`` satisfies
+   ``H y_n = J_r^T - J_c^T W J_c Z_r`` with ``Z_r`` the sum of its iterates, so the closures' share is
+   ``-W J_c sum_r Z_r lambda_r`` instead (:func:`ds_sweep_response_sums` forms ``sum_r Z_r lambda_r``).
 
 Row offset (kernel override ``closure_sweep_row_offset=True``): the factored rows are each world's leading ``R0``
 rows, and the regular J / Y buffers do not store them (:func:`allocate_row_offset_rows`): world ``w``'s row ``r``
@@ -143,6 +146,38 @@ def ds_sweep_warmstart(
 
 
 @wp.kernel
+def ds_sweep_response_sums(
+    constraint_count: wp.array[int],
+    max_constraints: int,
+    size: int,
+    row0: int,
+    dofi: wp.array2d[int],
+    Z: wp.array3d[float],
+    impulses: wp.array2d[float],
+    row_type: wp.array2d[int],
+    mimic_factored: int,
+    z_sum: wp.array[float],
+):
+    """``sum_r Z_r lambda_r`` over the swept rows (refined responses), per mechanism DOF; ``Z`` starts at row ``row0``."""
+    tid = wp.tid()
+    world = tid // size
+    d = tid - world * size
+    gd = dofi[world, d]
+    if gd < 0:
+        return
+    count = wp.min(constraint_count[world], max_constraints)
+    acc = float(0.0)
+    for r in range(row0, count):
+        lam = impulses[world, r]
+        t = row_type[world, r]
+        if t == PGS_CONSTRAINT_TYPE_CONNECT or (mimic_factored != 0 and t == PGS_CONSTRAINT_TYPE_MIMIC):
+            continue
+        if lam != 0.0:
+            acc += Z[world, r - row0, d] * lam
+    z_sum[gd] = acc
+
+
+@wp.kernel
 def ds_sweep_closure_reaction(
     world_closure_start: wp.array[int],
     connect_slot: wp.array[int],
@@ -155,6 +190,7 @@ def ds_sweep_closure_reaction(
     dofi: wp.array2d[int],
     v_closure: wp.array[float],
     v_out: wp.array[float],
+    refined: int,
     KL: int,
     MAXR: int,
     KJ: int,
@@ -162,7 +198,9 @@ def ds_sweep_closure_reaction(
     max_constraints: int,
     impulses: wp.array2d[float],
 ):
-    """``lambda_c -= W J_c (v - v_closure)`` per closure row, with the solve's ``sqrt(W) J_c`` and ``sqrt(W)``."""
+    """``lambda_c -= W J_c (v - v_closure)`` per closure row, with the solve's ``sqrt(W) J_c`` and ``sqrt(W)``.
+
+    ``refined``: ``v_out`` holds ``sum_r Z_r lambda_r`` instead of the difference (:func:`ds_sweep_response_sums`)."""
     tid = wp.tid()
     per_world = KL * MAXR
     world = tid // per_world
@@ -181,7 +219,10 @@ def ds_sweep_closure_reaction(
         d = sup_dof[kl * KJ + a]
         gd = dofi[world, d]
         if gd >= 0:
-            dot += closure_J[world, i * KJ + a] * (v_out[gd] - v_closure[gd])
+            dv = v_out[gd]
+            if refined == 0:
+                dv = dv - v_closure[gd]
+            dot += closure_J[world, i * KJ + a] * dv
     impulses[world, slot + r] = impulses[world, slot + r] - closure_sw[world, i] * dot
 
 
@@ -255,6 +296,27 @@ def launch_closure_reaction(solver, v_closure: wp.array) -> None:
     from .closure_direct_sparse import CLOSURE_FLOATS  # noqa: PLC0415
 
     buf = solver._closure_direct_sparse
+    dv = solver._v_out
+    if buf.refine:
+        # sum_r Z_r lambda_r into v_closure, which the reaction no longer needs.
+        wp.launch(
+            ds_sweep_response_sums,
+            dim=buf.W * buf.D,
+            inputs=[
+                solver._constraint_count,
+                buf.M_D,
+                buf.D,
+                buf.row_offset,
+                buf.dofi,
+                buf.cZ,
+                solver._impulses,
+                solver._row_type,
+                int(buf.mimic_factor),
+            ],
+            outputs=[v_closure],
+            device=solver.model.device,
+        )
+        dv = v_closure
     wp.launch(
         ds_sweep_closure_reaction,
         dim=buf.W * buf.KL * buf.MAXR,
@@ -267,7 +329,8 @@ def launch_closure_reaction(solver, v_closure: wp.array) -> None:
             buf.swrow,
             buf.dofi,
             v_closure,
-            solver._v_out,
+            dv,
+            int(buf.refine > 0),
             buf.KL,
             buf.MAXR,
             buf.KJ,
