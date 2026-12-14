@@ -205,6 +205,7 @@ from .kernels import (
     compute_propagation_body_split_weight,
     compute_propagation_cache_world_flag,
     compute_propagation_effective_mass_and_rhs,
+    compute_propagation_effective_mass_and_rhs_dense,
     compute_propagation_tree_body_response_for_size,
     compute_propagation_velocity_rhs,
     compute_spatial_inertia,
@@ -17995,7 +17996,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
         wp.launch(
-            compute_propagation_effective_mass_and_rhs,
+            compute_propagation_effective_mass_and_rhs_dense
+            if self._tendon_Hinv_by_size
+            else compute_propagation_effective_mass_and_rhs,
             dim=self._world_count * self._propagation_max_constraints,
             inputs=[
                 self._propagation_constraint_count,
