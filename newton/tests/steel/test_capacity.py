@@ -1,12 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Row capacities, overflow reporting, watermarks and heterogeneous worlds of SolverSteel."""
+"""Row capacities, overflow reporting, watermarks and heterogeneous-world guards of SolverSteel."""
 
-from __future__ import annotations
-
+import contextlib
 import gc
+import hashlib
+import inspect
+import itertools
+import re
 import unittest
+import unittest.mock
+import weakref
 
 import numpy as np
 import warp as wp
@@ -17,41 +22,15 @@ from newton._src.solvers.steel.friction_patches import FrictionPatches
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
-    PGS_CONSTRAINT_TYPE_TORSION,
+    PGS_CONSTRAINT_TYPE_FRICTION,
+    AngularFrictionStatus,
     allocate_world_contact_slots,
-    collect_propagation_units,
     finalize_mf_constraint_counts,
 )
-from newton._src.solvers.steel.solver_steel import (
-    PROPAGATION_COLOR_TAIL,
-    _get_color_propagation_prebuild_kernel,
-)
+from newton._src.solvers.steel.solver_steel import _STATIC_SHARED_MEMORY_BYTES, _mfgs_block_shared_bytes
 from newton.solvers import SolverSteel
-from newton.tests.steel._fixtures import set_torsion_radius
-from newton.tests.steel.test_propagation import _add_arm_on_heap, _Stepper
-from newton.tests.test_contact_reduction_body_pairs import _cylinder_foot
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
-
-
-class TestSteelCapacityStatus(unittest.TestCase):
-    def test_capacity_failure_is_observable_without_watermarks(self):
-        """Expose dropped contacts even when optional detailed telemetry is off."""
-        builder = newton.ModelBuilder()
-        builder.add_ground_plane()
-        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
-        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-        model = builder.finalize(device="cpu")
-        solver = SolverSteel(model, free_body_constraint_max=1)
-        pipeline = newton.CollisionPipeline(model)
-        contacts = pipeline.contacts()
-        state_in, state_out = model.state(), model.state()
-        pipeline.collide(state_in, contacts)
-        solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
-        with self.assertRaisesRegex(RuntimeError, "capacity"):
-            solver.check_constraint_capacity()
-        self.assertTrue(solver.constraint_overflow.numpy()[0])
-        solver.reset(state_out)
-        solver.check_constraint_capacity()
+from newton.tests.steel._fixtures import printf_capture_is_reliable, steel_mode_options
+from newton.tests.unittest_utils import StdOutCapture, add_function_test, get_cuda_test_devices, get_test_devices
 
 
 def _box_on_ground(device, worlds=1):
@@ -64,10 +43,10 @@ def _box_on_ground(device, worlds=1):
     return builder.finalize(device=device)
 
 
-def test_capacity_failure_is_observable(test, device, solve_mode="matrix_free"):
+def test_capacity_failure_is_observable(test, device, solve_mode="serial"):
     """Flag dropped free-body contact rows until reset, without optional telemetry."""
     model = _box_on_ground(device)
-    solver = SolverSteel(model, solve_mode=solve_mode, free_body_constraint_max=1, warn_constraint_overflow=False)
+    solver = SolverSteel(model, free_body_constraint_max=1, warn_constraint_overflow=False)
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     state_in, state_out = model.state(), model.state()
@@ -81,8 +60,81 @@ def test_capacity_failure_is_observable(test, device, solve_mode="matrix_free"):
     solver.check_constraint_capacity()
 
 
-def test_status_snapshot_reports_status_at_snapshot(test, device):
-    """Report the status as copied by snapshot_constraint_status, unchanged by later steps and resets."""
+def test_dense_capacity_failure_is_world_local(test, device, solve_mode="serial"):
+    """Flag only the world whose dense rows overflow."""
+    template = newton.ModelBuilder()
+    link = template.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+    template.add_shape_box(link, hx=0.3, hy=0.3, hz=0.1)
+    joint = template.add_joint_prismatic(-1, link, axis=newton.Axis.Z)
+    template.add_articulation([joint])
+    # The second world's slider starts high above the ground: no contacts there.
+    lifted = newton.ModelBuilder()
+    lifted_link = lifted.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), wp.quat_identity()))
+    lifted.add_shape_box(lifted_link, hx=0.3, hy=0.3, hz=0.1)
+    lifted.add_articulation([lifted.add_joint_prismatic(-1, lifted_link, axis=newton.Axis.Z)])
+    builder = newton.ModelBuilder()
+    builder.add_world(template)
+    builder.add_world(lifted)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+
+    solver = SolverSteel(model, articulation_constraint_max=3, warn_constraint_overflow=False)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out = model.state(), model.state()
+    pipeline.collide(state_in, contacts)
+    test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 1)
+    solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
+    np.testing.assert_array_equal(solver.constraint_overflow.numpy(), [True, False, False])
+    test.assertLessEqual(int(solver._constraint_count.numpy()[0]), 3)
+
+
+def test_overflow_warning_is_printed_once(test, device, solve_mode="serial", response="immediate"):
+    """Print one device-side warning per overflowing row family, inside this test."""
+    check_output = printf_capture_is_reliable()
+    model = _box_on_ground(device, worlds=2)
+    if response == "propagation":
+        # The propagation rows hold every contact, in free_body_constraint_max + articulation_constraint_max rows.
+        solver = SolverSteel(
+            model, free_body_constraint_max=1, articulation_constraint_max=1, **steel_mode_options(response)
+        )
+    else:
+        solver = SolverSteel(model, free_body_constraint_max=1)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out = model.state(), model.state()
+    step_output = []
+    for _ in range(2):
+        capture = StdOutCapture()
+        if check_output:
+            capture.begin()
+        try:
+            pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
+        finally:
+            # Flush the device printf into this capture, also when the step raises.
+            try:
+                wp.synchronize()
+            finally:
+                output = capture.end() if check_output else ""
+        step_output.append(
+            [
+                line
+                for line in output.splitlines()
+                if line.strip() and not (line.startswith("Module") and "load on device" in line)
+            ]
+        )
+    if check_output:
+        family = "propagation" if response == "propagation" else "matrix-free"
+        test.assertEqual(len(step_output[0]), 1, step_output[0])
+        test.assertRegex(step_output[0][0], rf"^Warning: Steel {family} constraint-row overflow in world [01]:")
+        test.assertEqual(step_output[1], [])
+    expected = [0, 0, 0, 1, 0] if response == "propagation" else [0, 1, 0, 0, 0]
+    np.testing.assert_array_equal(solver._row_overflow_warning_emitted.numpy(), expected)
+
+
+def test_status_snapshot_reports_status_at_snapshot(test, device, solve_mode="serial"):
+    """Report the status as copied by snapshot_constraint_status, unchanged by later steps, and retaken by a reset."""
     model = _box_on_ground(device)
     solver = SolverSteel(model, free_body_constraint_max=1, warn_constraint_overflow=False)
     with test.assertRaisesRegex(RuntimeError, "snapshot_constraint_status"):
@@ -95,35 +147,72 @@ def test_status_snapshot_reports_status_at_snapshot(test, device):
     solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
     solver.check_constraint_capacity(snapshot=True)
     solver.snapshot_constraint_status()
+    with test.assertRaisesRegex(RuntimeError, "dropped contacts or constraint rows"):
+        solver.check_constraint_capacity(snapshot=True)
+    solver.reset(state_out)
+    solver.check_constraint_capacity(snapshot=True)
+    solver.check_constraint_capacity()
+    for name, pattern in (
+        ("_disabled_tree_joint", "articulation tree joint"),
+        ("_joint_friction_invalid", "joint_friction was invalid"),
+    ):
+        getattr(solver, name).fill_(True)
+        solver.snapshot_constraint_status()
+        getattr(solver, name).fill_(False)
+        with test.assertRaisesRegex(RuntimeError, pattern):
+            solver.check_constraint_capacity(snapshot=True)
+        solver.check_constraint_capacity()
+
+
+def test_unchecked_status_snapshot_is_kept_by_reset(test, device):
+    """Report an unchecked snapshot's error after a reset, and retake the snapshot on a reset once it is checked."""
+    model = _box_on_ground(device)
+    solver = SolverSteel(model, free_body_constraint_max=1, warn_constraint_overflow=False)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out = model.state(), model.state()
+    pipeline.collide(state_in, contacts)
+    solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
+    solver.snapshot_constraint_status()
     solver.reset(state_out)
     solver.check_constraint_capacity()
-    with test.assertRaisesRegex(RuntimeError, "capacity"):
+    with test.assertRaisesRegex(RuntimeError, "dropped contacts or constraint rows"):
         solver.check_constraint_capacity(snapshot=True)
-    solver.snapshot_constraint_status()
+    solver.reset(state_out)
     solver.check_constraint_capacity(snapshot=True)
-    solver._disabled_tree_joint.fill_(True)
-    solver.snapshot_constraint_status()
-    with test.assertRaisesRegex(RuntimeError, "articulation tree joint"):
-        solver.check_constraint_capacity(snapshot=True)
 
 
 def test_released_snapshot_solver_keeps_another_capture_valid(test, device):
-    """Release a solver that took and read a snapshot while another graph is being captured."""
+    """Release a solver that dropped rows in eager steps and read a snapshot while another graph is being captured."""
     model = _box_on_ground(device)
     solver = SolverSteel(model, free_body_constraint_max=1, warn_constraint_overflow=False)
+    pipeline = newton.CollisionPipeline(model)
+    _step(solver, model, pipeline, pipeline.contacts(), (model.state(), model.state()), steps=2)
     solver.snapshot_constraint_status()
-    solver.check_constraint_capacity(snapshot=True)
+    with test.assertRaisesRegex(RuntimeError, "free_body_constraint_max"):
+        solver.check_constraint_capacity(snapshot=True)
     counter = wp.zeros(1, dtype=int, device=device)
     with wp.ScopedCapture(device) as capture:
         counter.fill_(1)
+        reference = weakref.ref(solver)
         del solver
         gc.collect()
+        test.assertIsNone(reference())
         counter.fill_(2)
     wp.capture_launch(capture.graph)
     test.assertEqual(int(counter.numpy()[0]), 2)
 
 
-class TestSteelCapacityStatusUpstream(unittest.TestCase):
+def test_status_snapshot_is_refused_during_capture(test, device):
+    """Refuse a snapshot inside CUDA graph capture."""
+    model = _box_on_ground(device)
+    solver = SolverSteel(model)
+    with wp.ScopedCapture(device):
+        with test.assertRaisesRegex(RuntimeError, "outside CUDA graph capture"):
+            solver.snapshot_constraint_status()
+
+
+class TestSteelCapacityStatus(unittest.TestCase):
     pass
 
 
@@ -131,494 +220,649 @@ devices = get_cuda_test_devices()
 
 
 add_function_test(
-    TestSteelCapacityStatusUpstream,
+    TestSteelCapacityStatus,
     "test_capacity_failure_is_observable",
     test_capacity_failure_is_observable,
-    devices=devices,
+    devices=get_test_devices(),
 )
+
+
 add_function_test(
-    TestSteelCapacityStatusUpstream,
-    "test_released_snapshot_solver_keeps_another_capture_valid",
-    test_released_snapshot_solver_keeps_another_capture_valid,
-    devices=devices,
+    TestSteelCapacityStatus,
+    "test_dense_capacity_failure_is_world_local",
+    test_dense_capacity_failure_is_world_local,
+    devices=get_test_devices(),
 )
+
+
+# The warning tests check their own output: CheckOutput's capture would receive the device printf.
 add_function_test(
-    TestSteelCapacityStatusUpstream,
+    TestSteelCapacityStatus,
+    "test_overflow_warning_is_printed_once",
+    test_overflow_warning_is_printed_once,
+    devices=get_test_devices(),
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSteelCapacityStatus,
     "test_status_snapshot_reports_status_at_snapshot",
     test_status_snapshot_reports_status_at_snapshot,
     devices=get_test_devices(),
 )
 
 
-for _name in ("test_capacity_failure_is_observable",):
-    add_function_test(
-        TestSteelCapacityStatusUpstream,
-        f"{_name}_split",
-        globals()[_name],
-        devices=get_test_devices(),
-        check_output=_name != "test_overflow_warning_is_printed_once",
-        solve_mode="split",
+add_function_test(
+    TestSteelCapacityStatus,
+    "test_unchecked_status_snapshot_is_kept_by_reset",
+    test_unchecked_status_snapshot_is_kept_by_reset,
+    devices=devices,
+)
+
+
+add_function_test(
+    TestSteelCapacityStatus,
+    "test_released_snapshot_solver_keeps_another_capture_valid",
+    test_released_snapshot_solver_keeps_another_capture_valid,
+    devices=devices,
+)
+
+
+add_function_test(
+    TestSteelCapacityStatus,
+    "test_status_snapshot_is_refused_during_capture",
+    test_status_snapshot_is_refused_during_capture,
+    devices=devices,
+)
+
+
+add_function_test(
+    TestSteelCapacityStatus,
+    "test_overflow_warning_is_printed_once_propagation",
+    test_overflow_warning_is_printed_once,
+    devices=devices,
+    check_output=False,
+    response="propagation",
+)
+
+
+def _pad_template(height=0.0, driven_links=0):
+    """A slider plate with 72 sphere pads at ``height`` above the ground (issue #5592), and a driven chain without shapes."""
+    template = newton.ModelBuilder()
+    plate = template.add_link()
+    template.add_articulation([template.add_joint_prismatic(-1, plate, axis=newton.Axis.Z)])
+    for i in range(9):
+        for j in range(8):
+            xform = wp.transform(wp.vec3(0.06 * (i - 4), 0.06 * (j - 3.5), 0.019 + height), wp.quat_identity())
+            template.add_shape_sphere(plate, xform=xform, radius=0.02)
+    parent, joints = -1, []
+    for _ in range(driven_links):
+        link = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        joints.append(template.add_joint_revolute(parent, link, axis=newton.Axis.Y, target_ke=100.0, target_kd=10.0))
+        parent = link
+    if joints:
+        template.add_articulation(joints)
+    return template
+
+
+def _pad_slider(device, worlds=1, lifted_worlds=0, driven_links=0):
+    """Pad sliders on the ground, 216 dense contact rows per world, followed by ``lifted_worlds`` without contacts."""
+    builder = newton.ModelBuilder()
+    builder.replicate(_pad_template(driven_links=driven_links), worlds, spacing=(1.0, 0.0, 0.0))
+    for _ in range(lifted_worlds):
+        builder.add_world(_pad_template(height=2.0))
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model)
+    return model, pipeline, pipeline.contacts()
+
+
+def _step(solver, model, pipeline, contacts, states, steps=1):
+    """Collide and step eagerly, waiting for the device after each step."""
+    for _ in range(steps):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
+        wp.synchronize_device(model.device)
+
+
+def test_default_capacity_keeps_every_pad_contact(test, device):
+    """Size the default dense capacity from the model so that 72 pad contacts keep all 216 rows."""
+    model, pipeline, contacts = _pad_slider(device, worlds=2)
+    solver = SolverSteel(model)
+    test.assertEqual(solver.articulation_constraint_max, 256)
+    states = (model.state(), model.state())
+    _step(solver, model, pipeline, contacts, states, steps=3)
+    solver.check_constraint_capacity()
+    np.testing.assert_array_equal(solver._constraint_count.numpy(), [216, 216])
+
+
+def test_explicit_capacity_drops_rows_and_names_it(test, device):
+    """Keep an explicit capacity, drop the rows beyond it and name that capacity in the check until reset."""
+    model, pipeline, contacts = _pad_slider(device)
+    solver = SolverSteel(model, articulation_constraint_max=32, warn_constraint_overflow=False)
+    test.assertEqual(solver.articulation_constraint_max, 32)
+    states = (model.state(), model.state())
+    _step(solver, model, pipeline, contacts, states)
+    test.assertTrue(solver.constraint_overflow.numpy()[0])
+    test.assertLessEqual(int(solver._constraint_count.numpy()[0]), 32)
+    with test.assertRaisesRegex(RuntimeError, r"For the flagged worlds: raise articulation_constraint_max\.$"):
+        solver.check_constraint_capacity()
+    solver.reset(states[0])
+    solver.check_constraint_capacity()
+
+
+def test_auto_capacity_counts_joint_rows(test, device):
+    """Size the automatic capacity for every row the joints can take, beyond the cap when they need it."""
+
+    def chain(links):
+        builder = newton.ModelBuilder()
+        parent, joints = -1, []
+        for _ in range(links):
+            link = builder.add_link()
+            joints.append(
+                builder.add_joint_revolute(parent, link, axis=newton.Axis.Y, limit_lower=-1.0, limit_upper=1.0)
+            )
+            parent = link
+        builder.add_articulation(joints)
+        return builder.finalize(device=device)
+
+    test.assertEqual(SolverSteel(chain(8), enable_joint_limits=False).articulation_constraint_max, 32)
+    test.assertEqual(SolverSteel(chain(40), enable_joint_limits=True).articulation_constraint_max, 80)
+    test.assertEqual(
+        SolverSteel(chain(40), enable_joint_limits=True, drive_mode="rows").articulation_constraint_max, 120
+    )
+    # The Cholesky mass solve rejects a 300-DOF chain on CUDA, whose triangular solve exceeds shared memory.
+    with kernel_overrides({"mass_solve": "articulated_body"}):
+        test.assertEqual(SolverSteel(chain(300), enable_joint_limits=True).articulation_constraint_max, 600)
+    # A velocity-limited DOF can take a lower and an upper row.
+    test.assertEqual(
+        SolverSteel(
+            chain(40), enable_joint_limits=False, enable_joint_velocity_limits=True
+        ).articulation_constraint_max,
+        80,
     )
 
 
-def _driven_model(count=1, worlds=1, device="cpu"):
-    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
-    for _ in range(count):
-        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
-        joint = builder.add_joint_prismatic(
-            -1, body, axis=newton.Axis.X, target_ke=10000.0, target_kd=0.0, armature=0.0, damping=0.0
+def test_auto_capacity_counts_dense_self_contacts_under_propagation(test, device):
+    """Size the dense rows for contacts between links of one articulation, which stay dense under propagation."""
+    builder = newton.ModelBuilder()
+    parent, joints = -1, []
+    for _ in range(6):
+        link = builder.add_link()
+        builder.add_shape_sphere(link, radius=0.1)
+        joints.append(builder.add_joint_revolute(parent, link, axis=newton.Axis.Y))
+        parent = link
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    # Ten pairs of non-adjacent links, five contacts per primitive pair, three rows per contact.
+    test.assertEqual(SolverSteel(model).articulation_constraint_max, 150)
+    test.assertEqual(SolverSteel(model, articulated_contact_response="propagation").articulation_constraint_max, 150)
+    moved = SolverSteel(model, articulated_contact_response="propagation", propagation_same_articulation_rows=True)
+    test.assertEqual(moved.articulation_constraint_max, 32)
+
+
+def test_auto_capacity_follows_the_contact_response(test, device):
+    """Size the dense rows for each contact response so that every pad contact and drive row is kept."""
+    model, pipeline, contacts = _pad_slider(device, driven_links=36)
+    kept = {}
+    for response in ("immediate", "propagation"):
+        solver = SolverSteel(model, drive_mode="rows", articulated_contact_response=response)
+        _step(solver, model, pipeline, contacts, (model.state(), model.state()))
+        solver.check_constraint_capacity()
+        propagation_rows = 0 if response == "immediate" else int(solver._propagation_constraint_count.numpy()[0])
+        kept[response] = (
+            solver.articulation_constraint_max,
+            int(solver._constraint_count.numpy()[0]),
+            propagation_rows,
         )
-        builder.add_articulation([joint])
-    if worlds > 1:
-        replicated = newton.ModelBuilder(gravity=wp.vec3(0.0))
-        replicated.replicate(builder, worlds, spacing=(1.0, 0.0, 0.0))
-        builder = replicated
+    # Immediate: 36 drive rows and 216 pad contact rows stay dense; the estimate reaches the 256-row cap.
+    test.assertEqual(kept["immediate"], (256, 252, 0))
+    # Propagation: the pad contacts take propagation rows, and the 37 joint rows alone size the dense rows.
+    test.assertEqual(kept["propagation"], (37, 36, 216))
+    test.assertEqual(SolverSteel(model, articulation_constraint_max=40).articulation_constraint_max, 40)
+    with test.assertRaisesRegex(ValueError, "articulation_constraint_max must be >= 1"):
+        SolverSteel(model, articulation_constraint_max=0)
+
+
+def test_auto_capacity_counts_global_articulation_contacts_in_world_zero(test, device):
+    """Count the contacts of a global slider with the shapes of every world in world 0, where they are solved."""
+    builder = newton.ModelBuilder()
+    plate = builder.add_link()
+    builder.add_articulation([builder.add_joint_prismatic(-1, plate, axis=newton.Axis.Z)])
+    builder.add_shape_box(
+        plate, hx=1.2, hy=0.2, hz=0.02, xform=wp.transform(wp.vec3(0.0, 0.0, 0.039), wp.quat_identity())
+    )
+    for i in range(12):
+        builder.begin_world()
+        xform = wp.transform(wp.vec3(0.1 * i - 0.55, 0.0, 0.0), wp.quat_identity())
+        builder.add_shape_sphere(-1, xform=xform, radius=0.02)
+        builder.end_world()
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    solver = SolverSteel(model)
+    # Twelve primitive pairs, five contacts each, three rows per contact.
+    test.assertEqual(solver.articulation_constraint_max, 180)
+    states = (model.state(), model.state())
+    _step(solver, model, pipeline, contacts, states)
+    solver.check_constraint_capacity()
+    test.assertEqual(int(solver._constraint_count.numpy()[0]), 36)
+
+
+def _pad_plate(device, global_plate, pad_worlds, dynamic_floor):
+    """A slider plate with one sphere pad per entry of ``pad_worlds`` (-1 for a global pad) on a floor.
+
+    The plate is global or in world 1 of six worlds; the floor is a global ground plane, or a free box in the plate's
+    world.
+    """
+    builder = newton.ModelBuilder()
+    pad_worlds = np.asarray(pad_worlds)
+    plate = None
+
+    def add_plate():
+        nonlocal plate
+        plate = builder.add_link()
+        builder.add_articulation([builder.add_joint_prismatic(-1, plate, axis=newton.Axis.Z)])
+        if dynamic_floor:
+            floor = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()))
+            builder.add_shape_box(floor, hx=0.6, hy=0.1, hz=0.1)
+
+    def add_pads(world):
+        for i in np.flatnonzero(pad_worlds == world):
+            xform = wp.transform(wp.vec3(0.09 * i - 0.5, 0.0, 0.019), wp.quat_identity())
+            builder.add_shape_sphere(plate, xform=xform, radius=0.02)
+
+    if global_plate:
+        add_plate()
+    for world in range(6):
+        builder.begin_world()
+        if world == 0 and not global_plate:
+            # Shape worlds must be contiguous from world 0; this shape collides with nothing.
+            builder.add_shape_sphere(-1, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(has_shape_collision=False))
+        if world == 1 and not global_plate:
+            add_plate()
+        add_pads(world)
+        builder.end_world()
+    add_pads(-1)
+    if not dynamic_floor:
+        builder.add_ground_plane()
     return builder.finalize(device=device)
 
 
-class TestSteelSafety(unittest.TestCase):
-    @unittest.skipUnless(wp.is_cuda_available(), "requires the native tiled CUDA solver")
-    def test_partial_warp_capacity_preserves_world_boundaries(self):
-        """Keep partial-warp loads and stores inside each world's row allocation."""
-        device = wp.get_cuda_device()
-        for capacity in (33, 35, 40):
-            with self.subTest(capacity=capacity):
-                model = _driven_model(worlds=3, device=device)
-                with kernel_overrides({"pgs_kernel": "tiled_row"}):
-                    solver = SolverSteel(model, solve_mode="split", articulation_constraint_max=capacity)
-                initial = np.zeros((3, capacity), dtype=np.float32)
-                initial[2] = 1234.0  # Inactive world must remain untouched.
-                solver._constraint_count.assign(np.array([capacity, 1, 0], dtype=np.int32))
-                solver._impulses.assign(initial)
-                solver._diag.fill_(2.0)
-                solver._C.assign(np.tile(2.0 * np.eye(capacity, dtype=np.float32), (3, 1, 1)))
-                solver._rhs.fill_(-1.0)
-                solver._row_type.zero_()
-                solver._row_parent.zero_()
-                solver._row_mu.zero_()
-                solver._dispatch_dense_pgs_solve(iterations=1, friction_start_iteration=0)
-                expected = initial.copy()
-                expected[0] = 0.5
-                expected[1, 0] = 0.5
-                np.testing.assert_array_equal(solver._impulses.numpy(), expected)
-
-    @unittest.skipUnless(wp.is_cuda_available(), "requires the native tiled CUDA solver")
-    def test_dense_capacity_beyond_static_shared_memory_builds(self):
-        """Solve a dense capacity whose packed Delassus triangle exceeds static shared memory."""
-        device = wp.get_cuda_device()
-        capacity = 256
-        model = _driven_model(worlds=2, device=device)
-        solver = SolverSteel(model, solve_mode="split", articulation_constraint_max=capacity)
-        self.assertEqual(solver._pgs_kernel, "loop")
-        self.assertIsNone(solver._pgs_solve_tiled_row_kernel)
-        state, output = model.state(), model.state()
-        solver.step(state, output, model.control(), None, 0.01)
-        self.assertTrue(np.isfinite(output.body_qd.numpy()).all())
-
-        solver._constraint_count.assign(np.array([capacity, 1], dtype=np.int32))
-        solver._impulses.zero_()
-        solver._diag.fill_(2.0)
-        solver._C.assign(np.tile(2.0 * np.eye(capacity, dtype=np.float32), (2, 1, 1)))
-        solver._rhs.fill_(-1.0)
-        solver._row_type.zero_()
-        solver._row_parent.zero_()
-        solver._row_mu.zero_()
-        solver._dispatch_dense_pgs_solve(iterations=1, friction_start_iteration=0)
-        expected = np.zeros((2, capacity), dtype=np.float32)
-        expected[0] = 0.5
-        expected[1, 0] = 0.5
-        np.testing.assert_array_equal(solver._impulses.numpy(), expected)
-
-        with self.assertRaisesRegex(ValueError, "shared memory"):
-            with kernel_overrides({"pgs_kernel": "tiled_row"}):
-                SolverSteel(model, solve_mode="split", articulation_constraint_max=capacity)
-
-    def test_partial_reset_refreshes_only_selected_mass_factors(self):
-        """Preserve factor reuse in worlds outside a partial episode reset."""
-        devices = ["cpu", wp.get_cuda_device()] if wp.is_cuda_available() else ["cpu"]
-        for device in devices:
-            with self.subTest(device=str(device)):
-                model = _driven_model(worlds=2, device=device)
-                solver = SolverSteel(model, update_mass_matrix_interval=100)
-                state, output = model.state(), model.state()
-                control = model.control()
-                solver.step(state, output, control, None, 0.01)
-                mask = wp.array([True, False], dtype=wp.bool, device=device)
-                solver.reset(state, mask)
-                solver.step(state, output, control, None, 0.01)
-                np.testing.assert_array_equal(solver._mass_update_mask.numpy(), [1, 0])
-                if wp.get_device(device).is_cuda:
-                    first_mask = wp.empty_like(solver._mass_update_mask)
-                    with wp.ScopedCapture(device=device) as capture:
-                        solver.reset(state, mask)
-                        solver.step(state, output, control, None, 0.01)
-                        wp.copy(first_mask, solver._mass_update_mask)
-                        solver.step(state, output, control, None, 0.01)
-                    mask.assign(np.array([False, True]))
-                    wp.capture_launch(capture.graph)
-                    np.testing.assert_array_equal(first_mask.numpy(), [0, 1])
-                    # The request is consumed by the first step; the next reuses both factors.
-                    np.testing.assert_array_equal(solver._mass_update_mask.numpy(), [0, 0])
-
-    def test_unmatched_pipeline_clears_stale_contact_identity(self):
-        """Cold-start a matched buffer when its current producer disables matching."""
-        builder = newton.ModelBuilder()
-        _cylinder_foot(builder, wp.vec3(0.0, 0.0, 0.015))
-        builder.add_ground_plane()
-        model = builder.finalize(device="cpu")
-        config = newton.CollisionPipeline.ContactReductionConfig(body_pairs=True)
-        matched = newton.CollisionPipeline(model, contact_matching="latest")
-        unmatched = newton.CollisionPipeline(model, deterministic=True, reduce_contacts=config)
-        state, contacts = model.state(), matched.contacts()
-        matched.collide(state, contacts)
-        matched.collide(state, contacts)
-        count = int(contacts.rigid_contact_count.numpy()[0])
-        self.assertTrue(np.any(contacts.rigid_contact_match_index.numpy()[:count] >= 0))
-        unmatched.collide(state, contacts)
-        count = int(contacts.rigid_contact_count.numpy()[0])
-        self.assertGreater(count, 0)
-        self.assertTrue(np.all(contacts.rigid_contact_match_index.numpy()[:count] == -1))
-
-    def test_contact_reset_clears_reduction_without_matching(self):
-        """Clear selected patch history even when the matcher is disabled."""
-        template = newton.ModelBuilder()
-        _cylinder_foot(template, wp.vec3(0.0, 0.0, 0.015))
-        builder = newton.ModelBuilder()
-        builder.replicate(template, 2, spacing=(1.0, 0.0, 0.0))
-        builder.add_ground_plane()
-        model = builder.finalize(device="cpu")
-        pipeline = newton.CollisionPipeline(
-            model,
-            reduce_contacts=newton.CollisionPipeline.ContactReductionConfig(
-                body_pairs=True, body_pair_hysteresis=0.001
-            ),
-        )
-        contacts = pipeline.contacts()
-        pipeline.collide(model.state(), contacts)
-        before = pipeline._body_pair_reducer.history_generation.numpy().copy()
-        pipeline.reset_contact_matching(wp.array([True, False, False], dtype=wp.bool, device=model.device))
-        after = pipeline._body_pair_reducer.history_generation.numpy()
-        self.assertGreater(after[0], before[0])
-        self.assertEqual(after[1], before[1])
-
-
-def _build_model():
-    """Build one articulated body for contact-capacity tests."""
-    builder = newton.ModelBuilder()
-    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
-    joint = builder.add_joint_free(parent=-1, child=body)
-    builder.add_articulation([joint])
-    model = builder.finalize(device="cpu")
-    model.rigid_contact_max = 1
-    return model
-
-
-class TestSteelContactCapacity(unittest.TestCase):
-    def _assert_mixed_units_are_all_scheduled(
-        self,
-        *,
-        contact_phi: tuple[float, ...],
-        friction_gap_threshold: float,
-        patch_friction: bool,
+def test_auto_capacity_counts_contacts_in_their_solve_world(test, device):
+    """Count each pad contact in the world that solves it, whatever the worlds of the plate, its pads and the floor."""
+    local_pads = [world for world in range(6) for _ in range(2)]
+    for global_plate, pads, dynamic_floor in itertools.product(
+        (True, False), ("local", "global", "mixed"), (False, True)
     ):
-        """Build and color a row-capacity-filling mixture of contact units."""
-        device = wp.get_device("cuda:0")
-        contact_count = len(contact_phi)
-        row_capacity = 6
-        color_entries = contact_count + 2  # one color per unit, plus the tail and total entries
-        order_stride = 8  # power of two >= row_capacity
+        with test.subTest(global_plate=global_plate, pads=pads, dynamic_floor=dynamic_floor):
+            plate_world = 0 if global_plate else 1
+            local = local_pads if global_plate else [1] * 12
+            pad_worlds = {"local": local, "global": [-1] * 12, "mixed": local[:2] + [-1] * 10}[pads]
+            model = _pad_plate(device, global_plate, pad_worlds, dynamic_floor)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            solver = SolverSteel(model)
+            # Twelve primitive pairs, five contacts each, three rows per contact, all solved in the plate's world.
+            test.assertEqual(solver.articulation_constraint_max, 180)
+            _step(solver, model, pipeline, contacts, (model.state(), model.state()))
+            solver.check_constraint_capacity()
+            test.assertEqual(int(solver._constraint_count.numpy()[plate_world]), 36)
 
-        contact_count_array = wp.array([contact_count], dtype=wp.int32, device=device)
-        contact_shape0 = wp.zeros((contact_count,), dtype=wp.int32, device=device)
-        contact_shape1 = wp.full((contact_count,), -1, dtype=wp.int32, device=device)
-        contact_point0_np = np.zeros((contact_count, 3), dtype=np.float32)
-        contact_point0_np[:, 2] = contact_phi
-        contact_point0 = wp.array(contact_point0_np, dtype=wp.vec3, device=device)
-        contact_point1 = wp.zeros((contact_count,), dtype=wp.vec3, device=device)
-        contact_normal = wp.array(
-            np.tile(np.array([0.0, 0.0, -1.0], dtype=np.float32), (contact_count, 1)),
-            dtype=wp.vec3,
-            device=device,
+
+def test_default_step_reads_nothing_back(test, device):
+    """Copy nothing to the host and never synchronize in clean eager steps."""
+    core = wp._src.context.runtime.core
+    names = ("wp_memcpy_d2h", "wp_cuda_stream_synchronize", "wp_cuda_context_synchronize", "wp_cuda_event_synchronize")
+    calls = dict.fromkeys(names, 0)
+    stepping = False
+
+    def counted(name):
+        original = getattr(core, name)
+
+        def call(*args):
+            if stepping:
+                calls[name] += 1
+            return original(*args)
+
+        return call
+
+    model, pipeline, contacts = _pad_slider(device)
+    states = (model.state(), model.state())
+    solver = SolverSteel(model)
+    _step(solver, model, pipeline, contacts, states)
+    with contextlib.ExitStack() as stack:
+        for name in names:
+            stack.enter_context(unittest.mock.patch.object(core, name, counted(name)))
+        for _ in range(10):
+            pipeline.collide(states[0], contacts)
+            stepping = True
+            solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
+            stepping = False
+        wp.synchronize_device(device)
+    solver.check_constraint_capacity()
+    test.assertEqual(calls, dict.fromkeys(names, 0))
+
+
+for name, function in (
+    ("test_default_capacity_keeps_every_pad_contact", test_default_capacity_keeps_every_pad_contact),
+    ("test_explicit_capacity_drops_rows_and_names_it", test_explicit_capacity_drops_rows_and_names_it),
+    ("test_auto_capacity_counts_joint_rows", test_auto_capacity_counts_joint_rows),
+    ("test_auto_capacity_follows_the_contact_response", test_auto_capacity_follows_the_contact_response),
+    (
+        "test_auto_capacity_counts_global_articulation_contacts_in_world_zero",
+        test_auto_capacity_counts_global_articulation_contacts_in_world_zero,
+    ),
+    (
+        "test_auto_capacity_counts_contacts_in_their_solve_world",
+        test_auto_capacity_counts_contacts_in_their_solve_world,
+    ),
+    (
+        "test_auto_capacity_counts_dense_self_contacts_under_propagation",
+        test_auto_capacity_counts_dense_self_contacts_under_propagation,
+    ),
+):
+    add_function_test(TestSteelCapacityStatus, name, function, devices=get_test_devices())
+
+
+add_function_test(
+    TestSteelCapacityStatus,
+    "test_default_step_reads_nothing_back",
+    test_default_step_reads_nothing_back,
+    devices=devices,
+)
+
+
+def _driven_model(device, worlds=2):
+    """One driven slider per world plus one global (world -1) free body, without gravity."""
+    template = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    body = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    joint = template.add_joint_prismatic(
+        -1, body, axis=newton.Axis.X, target_ke=10000.0, target_kd=0.0, armature=0.0, damping=0.0
+    )
+    template.add_articulation([joint])
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    for _ in range(worlds):
+        builder.add_world(template)
+    builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    return builder.finalize(device=device)
+
+
+def test_partial_reset_refreshes_only_selected_mass_factors(test, device, solve_mode="serial"):
+    """Refresh only the selected world's (or the global slot's) factors, eagerly and under graph replay."""
+    model = _driven_model(device)
+    solver = SolverSteel(model, update_mass_matrix_interval=100)
+    state, output = model.state(), model.state()
+    control = model.control()
+    solver.step(state, output, control, None, 0.01)
+
+    mask = wp.array([True, False, False], dtype=wp.bool, device=device)
+    solver.reset(state, mask)
+    solver.step(state, output, control, None, 0.01)
+    np.testing.assert_array_equal(solver._mass_update_mask.numpy(), [1, 0, 0])
+    if not wp.get_device(device).is_cuda:
+        return
+
+    first_mask = wp.empty_like(solver._mass_update_mask)
+    with wp.ScopedCapture(device=device) as capture:
+        solver.reset(state, mask)
+        solver.step(state, output, control, None, 0.01)
+        wp.copy(first_mask, solver._mass_update_mask)
+        solver.step(state, output, control, None, 0.01)
+
+    for selected, expected in (([False, True, False], [0, 1, 0]), ([False, False, True], [0, 0, 1])):
+        with test.subTest(mask=selected):
+            mask.assign(np.array(selected))
+            wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(first_mask.numpy(), expected)
+            # The request is consumed by the first step; the second reuses every factor.
+            np.testing.assert_array_equal(solver._mass_update_mask.numpy(), [0, 0, 0])
+
+
+def _cylinder_foot(builder, pos, num_cyl=7, radius=0.02, half_height=0.015):
+    """Add one free body whose collision is ``num_cyl`` small cylinders in a row."""
+    body = builder.add_body(xform=wp.transform(wp.vec3(*pos), wp.quat_identity()), mass=1.0)
+    for i in range(num_cyl):
+        x = (i - (num_cyl - 1) / 2.0) * (2.2 * radius)
+        builder.add_shape_cylinder(
+            body, xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()), radius=radius, half_height=half_height
         )
-        contact_slot = wp.full((contact_count,), -1, dtype=wp.int32, device=device)
-        contact_path = wp.full((contact_count,), -1, dtype=wp.int32, device=device)
-        contact_world = wp.zeros((contact_count,), dtype=wp.int32, device=device)
-        contact_slots_needed = wp.zeros((contact_count,), dtype=wp.int32, device=device)
-        propagation_slot_counter = wp.zeros((1,), dtype=wp.int32, device=device)
+    return body
 
-        patches = FrictionPatches()
-        if patch_friction:
-            patches.enabled = 1
-            patches.weight = wp.array([1.0] + [0.0] * (contact_count - 1), dtype=float, device=device)
 
-        wp.launch(
-            allocate_world_contact_slots,
-            dim=contact_count,
-            inputs=[
-                contact_count_array,
-                contact_count,
-                contact_shape0,
-                contact_shape1,
-                contact_point0,
-                contact_point1,
-                contact_normal,
-                wp.zeros((contact_count,), dtype=wp.float32, device=device),
-                wp.zeros((contact_count,), dtype=wp.float32, device=device),
-                wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.array([6], dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.ones((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                0,
-                1,
-                1,
-                0,
-                float("inf"),
-                row_capacity,
-                row_capacity,
-                row_capacity,
-                friction_gap_threshold,
-                patches,
-                0,
-                wp.zeros((1,), dtype=wp.float32, device=device),
-                wp.zeros((1,), dtype=wp.float32, device=device),
-                wp.zeros((1,), dtype=wp.float32, device=device),
-                wp.zeros((1,), dtype=wp.float32, device=device),
-                0,
-                wp.zeros((1,), dtype=wp.float32, device=device),
-                0,
-                0,
-            ],
-            outputs=[
-                contact_world,
-                contact_slot,
-                wp.full((contact_count,), -1, dtype=wp.int32, device=device),
-                wp.full((contact_count,), -1, dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                contact_path,
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                propagation_slot_counter,
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                contact_slots_needed,
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.full((1,), 2**31 - 1, dtype=wp.int32, device=device),
-                wp.full((1,), 2**31 - 1, dtype=wp.int32, device=device),
-                wp.full((1,), 2**31 - 1, dtype=wp.int32, device=device),
-                wp.zeros((contact_count,), dtype=wp.int32, device=device),
-            ],
-            device=device,
-        )
+def test_unmatched_pipeline_clears_stale_contact_identity(test, device):
+    """Cold-start a matched buffer when its current producer disables matching.
 
-        unit_cursor = wp.zeros((1,), dtype=wp.int32, device=device)
-        unit_contact = wp.full((row_capacity,), -1, dtype=wp.int32, device=device)
-        unit_body_a = wp.full((row_capacity,), -1, dtype=wp.int32, device=device)
-        unit_body_b = wp.full((row_capacity,), -1, dtype=wp.int32, device=device)
-        unit_len = wp.zeros((row_capacity,), dtype=wp.int32, device=device)
-        wp.launch(
-            collect_propagation_units,
-            dim=contact_count,
-            inputs=[
-                contact_count_array,
-                contact_path,
-                contact_world,
-                contact_shape0,
-                contact_shape1,
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),  # body_prescribed: none here
-                contact_slots_needed,
-                row_capacity,
-            ],
-            outputs=[unit_cursor, unit_contact, unit_body_a, unit_body_b, unit_len],
-            device=device,
-        )
+    Warm starting reads ``rigid_contact_match_index``; a stale index left by an earlier
+    matching producer would seed impulses into unrelated contacts.
+    """
+    builder = newton.ModelBuilder()
+    _cylinder_foot(builder, wp.vec3(0.0, 0.0, 0.015))
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    matched = newton.CollisionPipeline(model, contact_matching="latest")
+    unmatched = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    state, contacts = model.state(), matched.contacts()
+    matched.collide(state, contacts)
+    matched.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertTrue(np.any(contacts.rigid_contact_match_index.numpy()[:count] >= 0))
+    unmatched.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
+    test.assertTrue(np.all(contacts.rigid_contact_match_index.numpy()[:count] == -1))
 
-        row_order = wp.full((row_capacity,), -1, dtype=wp.int32, device=device)
-        color_offsets = wp.full((color_entries,), -1, dtype=wp.int32, device=device)
-        sorted_contact = wp.full((row_capacity,), -1, dtype=wp.int32, device=device)
-        kernel = _get_color_propagation_prebuild_kernel(
-            row_capacity,
-            color_entries,
-            64,
-            order_stride,
-            str(device.arch),
-        )
-        wp.launch_tiled(
-            kernel,
-            dim=[1],
-            inputs=[
-                1,
-                unit_cursor,
-                unit_contact,
-                unit_body_a,
-                unit_body_b,
-                unit_len,
-                wp.zeros(((PROPAGATION_COLOR_TAIL + 31) // 32,), dtype=wp.int32, device=device),  # body 0 mask
-                wp.zeros((order_stride,), dtype=wp.int32, device=device),
-                wp.zeros((row_capacity,), dtype=wp.int32, device=device),
-                contact_slot,
-                row_order,
-                color_offsets,
-                sorted_contact,
-            ],
-            block_dim=64,
-            device=device,
-        )
 
-        slots_needed_np = contact_slots_needed.numpy()
-        self.assertEqual(sorted(slots_needed_np.tolist()), [1, 1, 1, 3])
-        np.testing.assert_array_equal(contact_path.numpy(), np.full(contact_count, 2, dtype=np.int32))
-        self.assertEqual(int(propagation_slot_counter.numpy()[0]), row_capacity)
-        self.assertEqual(int(unit_cursor.numpy()[0]), contact_count)
+def test_first_step_capture_survives_a_released_graph(test, device):
+    """Capture a new solver's first step with no warmup, release that graph, and replay a later capture."""
+    model = _box_on_ground(device)
+    solver = SolverSteel(model)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out, control = model.state(), model.state(), model.control()
+    pipeline.collide(state_in, contacts)
+    with wp.ScopedCapture(device) as first:
+        solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
+    with wp.ScopedCapture(device) as second:
+        for _ in range(3):
+            solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
+    del first
+    gc.collect()
+    wp.capture_launch(second.graph)
+    wp.synchronize_device(device)
+    test.assertTrue(np.all(np.isfinite(state_out.body_q.numpy())))
 
-        # Every unit is colored (no staging cap, so nothing spills into the tail). All
-        # units share body 0, so each takes its own color, in contact-index order.
-        offsets_np = color_offsets.numpy()
-        self.assertEqual(int(offsets_np[-1]), contact_count)
-        self.assertEqual(int(offsets_np[-1] - offsets_np[-2]), 0)
-        self.assertEqual(offsets_np[: contact_count + 1].tolist(), list(range(contact_count + 1)))
 
-        sorted_contact_np = sorted_contact.numpy()[:contact_count]
-        self.assertEqual(sorted_contact_np.tolist(), list(range(contact_count)))
-        contact_slot_np = contact_slot.numpy()
-        row_order_np = row_order.numpy()
-        row_acc = 0
-        for position, contact in enumerate(sorted_contact_np):
-            self.assertEqual(int(row_order_np[position]), row_acc)
-            self.assertEqual(int(contact_slot_np[contact]), row_acc)
-            row_acc += int(slots_needed_np[contact])
-        self.assertEqual(row_acc, row_capacity)
+class TestSteelSafety(unittest.TestCase):
+    pass
 
-    def test_allocator_rejects_incomplete_contact_frame(self):
-        """Ignore a frame whose reported contact count exceeds its materialized capacity."""
-        capacity = 2
-        device = "cpu"
-        contact_slot = wp.full((capacity,), -7, dtype=wp.int32, device=device)
-        contact_path = wp.full((capacity,), -7, dtype=wp.int32, device=device)
-        world_slot_counter = wp.zeros((1,), dtype=wp.int32, device=device)
 
-        wp.launch(
-            allocate_world_contact_slots,
-            dim=capacity,
-            inputs=[
-                wp.array([capacity + 1], dtype=wp.int32, device=device),
-                capacity,
-                wp.zeros((capacity,), dtype=wp.int32, device=device),
-                wp.full((capacity,), -1, dtype=wp.int32, device=device),
-                wp.zeros((capacity,), dtype=wp.vec3, device=device),
-                wp.zeros((capacity,), dtype=wp.vec3, device=device),
-                wp.array([wp.vec3(0.0, 0.0, 1.0)] * capacity, dtype=wp.vec3, device=device),
-                wp.zeros((capacity,), dtype=wp.float32, device=device),
-                wp.zeros((capacity,), dtype=wp.float32, device=device),
-                wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
-                wp.array([0], dtype=wp.int32, device=device),
-                wp.array([0], dtype=wp.int32, device=device),
-                wp.array([0], dtype=wp.int32, device=device),
-                wp.array([6], dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.ones((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                0,
-                0,
-                0,
-                0,
-                float("inf"),
-                8,
-                8,
-                8,
-                0.0,
-                FrictionPatches(),
-                0,
-                wp.zeros((1,), dtype=wp.float32, device=device),
-                wp.zeros((1,), dtype=wp.float32, device=device),
-                wp.zeros((1,), dtype=wp.float32, device=device),
-                wp.zeros((1,), dtype=wp.float32, device=device),
-                0,
-                wp.zeros((1,), dtype=wp.float32, device=device),
-                0,
-                0,
-            ],
-            outputs=[
-                wp.zeros((capacity,), dtype=wp.int32, device=device),
-                contact_slot,
-                wp.zeros((capacity,), dtype=wp.int32, device=device),
-                wp.zeros((capacity,), dtype=wp.int32, device=device),
-                world_slot_counter,
-                contact_path,
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.zeros((capacity,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.zeros((1,), dtype=wp.int32, device=device),
-                wp.full((1,), 2**31 - 1, dtype=wp.int32, device=device),
-                wp.full((1,), 2**31 - 1, dtype=wp.int32, device=device),
-                wp.full((1,), 2**31 - 1, dtype=wp.int32, device=device),
-                wp.zeros((capacity,), dtype=wp.int32, device=device),
-            ],
-            device=device,
-        )
+add_function_test(
+    TestSteelSafety,
+    "test_first_step_capture_survives_a_released_graph",
+    test_first_step_capture_survives_a_released_graph,
+    devices=get_cuda_test_devices(),
+)
 
-        np.testing.assert_array_equal(contact_slot.numpy(), np.full(capacity, -1, dtype=np.int32))
-        np.testing.assert_array_equal(contact_path.numpy(), np.full(capacity, -1, dtype=np.int32))
-        self.assertEqual(int(world_slot_counter.numpy()[0]), 0)
 
-    def test_step_rejects_contacts_larger_than_scratch(self):
-        """Reject oversized contact input before it can overwrite solver scratch."""
-        model = _build_model()
-        solver = SolverSteel(model)
-        contacts = newton.Contacts(rigid_contact_max=2, soft_contact_max=0, device=model.device)
+add_function_test(
+    TestSteelSafety,
+    "test_partial_reset_refreshes_only_selected_mass_factors",
+    test_partial_reset_refreshes_only_selected_mass_factors,
+    devices=get_test_devices(),
+)
 
-        with self.assertRaisesRegex(ValueError, "contact capacity"):
-            solver.step(model.state(), model.state(), model.control(), contacts, 1.0 / 60.0)
 
-    @unittest.skipUnless(wp.is_cuda_available(), "propagation_colored prebuild requires CUDA")
-    def test_colored_prebuild_preserves_mixed_contact_units(self):
-        """Schedule friction-gap and patch-selected one-row units alongside three-row units."""
-        scenarios = {
-            "friction_gap": ((-0.01, 0.01, 0.02, 0.03), 0.0, 0),
-            "patch_friction": ((-0.01, -0.01, -0.01, -0.01), float("inf"), 1),
-        }
-        for name, (contact_phi, friction_gap_threshold, patch_friction) in scenarios.items():
-            with self.subTest(name=name):
-                self._assert_mixed_units_are_all_scheduled(
-                    contact_phi=contact_phi,
-                    friction_gap_threshold=friction_gap_threshold,
-                    patch_friction=patch_friction,
-                )
+add_function_test(
+    TestSteelSafety,
+    "test_unmatched_pipeline_clears_stale_contact_identity",
+    test_unmatched_pipeline_clears_stale_contact_identity,
+    devices=get_test_devices(),
+)
 
 
 _UNBOUNDED = 2**31 - 1
 
 
-def _allocate_overflowing_contacts(device, contact_count, row_capacity):
-    """Route ``contact_count`` contacts into one world with ``row_capacity`` rows.
+def _point_friction(device):
+    """Return the disabled friction-patch view: every contact gets point friction rows."""
+    patches = FrictionPatches()
+    patches.enabled = 0
+    patches.weight = wp.zeros(0, dtype=float, device=device)
+    patches.next_contact = wp.zeros(0, dtype=int, device=device)
+    patches.point_a = wp.zeros(0, dtype=wp.vec3, device=device)
+    patches.point_b = wp.zeros(0, dtype=wp.vec3, device=device)
+    patches.phi = wp.zeros(1, dtype=wp.vec2, device=device)
+    return patches
 
-    Contacts alternate between penetrating (three rows: normal plus two friction) and
-    separated within the gap (one speculative normal row). Mixed reservation sizes are
-    what let a rolled-back counter re-admit a contact behind a rejected one.
-    """
-    contact_shape0 = wp.zeros((contact_count,), dtype=wp.int32, device=device)
-    contact_shape1 = wp.full((contact_count,), -1, dtype=wp.int32, device=device)
-    points = np.zeros((contact_count, 3), dtype=np.float32)
-    points[:, 2] = np.where(np.arange(contact_count) % 2 == 0, -0.01, 0.01)
-    contact_point0 = wp.array(points, dtype=wp.vec3, device=device)
-    contact_point1 = wp.zeros((contact_count,), dtype=wp.vec3, device=device)
-    contact_normal = wp.array(
-        np.tile([0.0, 0.0, -1.0], (contact_count, 1)).astype(np.float32), dtype=wp.vec3, device=device
+
+def test_allocator_rejects_incomplete_contact_frame(test, device):
+    """Route no contact of a frame whose reported count exceeds its materialized capacity."""
+    capacity = 2
+    contact_slot = wp.full((capacity,), -7, dtype=wp.int32, device=device)
+    contact_path = wp.full((capacity,), -7, dtype=wp.int32, device=device)
+    world_slot_counter = wp.zeros((1,), dtype=wp.int32, device=device)
+    wp.launch(
+        allocate_world_contact_slots,
+        dim=capacity,
+        inputs=[
+            wp.array([capacity + 1], dtype=wp.int32, device=device),
+            capacity,
+            wp.zeros((capacity,), dtype=wp.int32, device=device),
+            wp.full((capacity,), -1, dtype=wp.int32, device=device),
+            wp.zeros((capacity,), dtype=wp.vec3, device=device),
+            wp.zeros((capacity,), dtype=wp.vec3, device=device),
+            wp.zeros((capacity,), dtype=wp.vec3, device=device),
+            wp.zeros((capacity,), dtype=wp.float32, device=device),
+            wp.zeros((capacity,), dtype=wp.float32, device=device),
+            wp.zeros((1,), dtype=wp.transform, device=device),
+            wp.array([0], dtype=wp.int32, device=device),
+            wp.array([0], dtype=wp.int32, device=device),
+            wp.array([0], dtype=wp.int32, device=device),
+            wp.array([6], dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.ones((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            0,
+            0,
+            0,
+            0,
+            8,
+            8,
+            8,
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            float("inf"),
+            float("inf"),
+            _point_friction(device),
+            AngularFrictionStatus(),
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            0,
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            0,
+            None,
+        ],
+        outputs=[
+            wp.zeros((capacity,), dtype=wp.int32, device=device),
+            contact_slot,
+            wp.zeros((capacity,), dtype=wp.int32, device=device),
+            wp.zeros((capacity,), dtype=wp.int32, device=device),
+            wp.zeros((capacity,), dtype=wp.int32, device=device),
+            world_slot_counter,
+            contact_path,
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.full((1,), _UNBOUNDED, dtype=wp.int32, device=device),
+            wp.full((1,), _UNBOUNDED, dtype=wp.int32, device=device),
+            wp.full((1,), _UNBOUNDED, dtype=wp.int32, device=device),
+            wp.zeros((2,), dtype=wp.int32, device=device),
+        ],
+        device=device,
     )
+    np.testing.assert_array_equal(contact_slot.numpy(), np.full(capacity, -1, dtype=np.int32))
+    np.testing.assert_array_equal(contact_path.numpy(), np.full(capacity, -1, dtype=np.int32))
+    test.assertEqual(int(world_slot_counter.numpy()[0]), 0)
+
+
+def test_step_rejects_contacts_larger_than_scratch(test, device, solve_mode="serial"):
+    """Reject a contact buffer larger than the solver's contact scratch before it is read."""
+    builder = newton.ModelBuilder()
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    builder.add_articulation([builder.add_joint_free(parent=-1, child=body)])
+    model = builder.finalize(device=device)
+    model.rigid_contact_max = 1
+    solver = SolverSteel(model)
+    contacts = newton.Contacts(rigid_contact_max=2, soft_contact_max=0, device=model.device)
+    with test.assertRaisesRegex(ValueError, "contact capacity"):
+        solver.step(model.state(), model.state(), model.control(), contacts, 1.0 / 60.0)
+
+
+def test_overflowed_contact_count_invalidates_every_world(test, device, solve_mode="serial"):
+    """Flag every world when the narrow phase reports more contacts than the buffer holds."""
+    template = newton.ModelBuilder()
+    body = template.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+    template.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder = newton.ModelBuilder()
+    builder.replicate(template, 2, spacing=(1.0, 0.0, 0.0))
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out = model.state(), model.state()
+    pipeline.collide(state_in, contacts)
+    contacts.rigid_contact_count.fill_(contacts.rigid_contact_max + 1)
+    solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
+    np.testing.assert_array_equal(solver.constraint_overflow.numpy(), [True, True, True])
+    np.testing.assert_array_equal(solver._contact_path.numpy()[: contacts.rigid_contact_max], -1)
+
+
+class TestSteelContactCapacity(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelContactCapacity,
+    "test_allocator_rejects_incomplete_contact_frame",
+    test_allocator_rejects_incomplete_contact_frame,
+    devices=get_test_devices(),
+)
+
+
+add_function_test(
+    TestSteelContactCapacity,
+    "test_step_rejects_contacts_larger_than_scratch",
+    test_step_rejects_contacts_larger_than_scratch,
+    devices=get_test_devices(),
+)
+
+
+add_function_test(
+    TestSteelContactCapacity,
+    "test_overflowed_contact_count_invalidates_every_world",
+    test_overflowed_contact_count_invalidates_every_world,
+    devices=get_test_devices(),
+)
+
+
+def _allocate_overflowing_contacts(device, contact_count, row_capacity, propagation=False):
+    """Route ``contact_count`` free-body contacts into one world with ``row_capacity`` rows.
+
+    With ``propagation`` the contacts go to the propagation rows of the propagation response.
+    """
     contact_slot = wp.full((contact_count,), -1, dtype=wp.int32, device=device)
     contact_path = wp.full((contact_count,), -1, dtype=wp.int32, device=device)
-    contact_world = wp.zeros((contact_count,), dtype=wp.int32, device=device)
-    slots_needed = wp.zeros((contact_count,), dtype=wp.int32, device=device)
-    counter = wp.zeros((1,), dtype=wp.int32, device=device)
-    dropped = wp.zeros((1,), dtype=wp.int32, device=device)
-    first_rejected = wp.full((1,), _UNBOUNDED, dtype=wp.int32, device=device)
+    counters = [wp.zeros((1,), dtype=wp.int32, device=device) for _ in range(3)]
+    dropped = [wp.zeros((1,), dtype=wp.int32, device=device) for _ in range(3)]
+    first_rejected = [wp.full((1,), _UNBOUNDED, dtype=wp.int32, device=device) for _ in range(3)]
+    family = 2 if propagation else 1
     count = wp.zeros((1,), dtype=wp.int32, device=device)
     wp.launch(
         allocate_world_contact_slots,
@@ -626,227 +870,113 @@ def _allocate_overflowing_contacts(device, contact_count, row_capacity):
         inputs=[
             wp.array([contact_count], dtype=wp.int32, device=device),
             contact_count,
-            contact_shape0,
-            contact_shape1,
-            contact_point0,
-            contact_point1,
-            contact_normal,
+            wp.zeros((contact_count,), dtype=wp.int32, device=device),
+            wp.full((contact_count,), -1, dtype=wp.int32, device=device),
+            wp.zeros((contact_count,), dtype=wp.vec3, device=device),
+            wp.zeros((contact_count,), dtype=wp.vec3, device=device),
+            wp.full((contact_count,), wp.vec3(0.0, 0.0, 1.0), dtype=wp.vec3, device=device),
             wp.zeros((contact_count,), dtype=wp.float32, device=device),
             wp.zeros((contact_count,), dtype=wp.float32, device=device),
-            wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
+            wp.zeros((1,), dtype=wp.transform, device=device),
             wp.zeros((1,), dtype=wp.int32, device=device),
             wp.zeros((1,), dtype=wp.int32, device=device),
             wp.zeros((1,), dtype=wp.int32, device=device),
             wp.array([6], dtype=wp.int32, device=device),
             wp.zeros((1,), dtype=wp.int32, device=device),
             wp.ones((1,), dtype=wp.int32, device=device),
+            wp.ones((1,), dtype=wp.int32, device=device),
+            1,
+            int(propagation),
+            0,
+            int(propagation),
+            row_capacity,
+            row_capacity,
+            row_capacity,
             wp.zeros((1,), dtype=wp.int32, device=device),
-            0,
-            1,
-            1,
-            0,
             float("inf"),
-            row_capacity,
-            row_capacity,
-            row_capacity,
-            0.0,
-            FrictionPatches(),
-            0,
-            wp.zeros((1,), dtype=wp.float32, device=device),
+            float("inf"),
+            _point_friction(device),
+            AngularFrictionStatus(),
+            wp.zeros((1,), dtype=wp.int32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
-            0,
+            None,
         ],
         outputs=[
-            contact_world,
+            wp.zeros((contact_count,), dtype=wp.int32, device=device),
             contact_slot,
             wp.full((contact_count,), -1, dtype=wp.int32, device=device),
             wp.full((contact_count,), -1, dtype=wp.int32, device=device),
-            wp.zeros((1,), dtype=wp.int32, device=device),
-            contact_path,
-            wp.zeros((1,), dtype=wp.int32, device=device),
-            counter,
-            wp.zeros((1,), dtype=wp.int32, device=device),
-            slots_needed,
-            wp.zeros((1,), dtype=wp.int32, device=device),
-            wp.zeros((1,), dtype=wp.int32, device=device),
-            dropped,
-            wp.full((1,), _UNBOUNDED, dtype=wp.int32, device=device),
-            wp.full((1,), _UNBOUNDED, dtype=wp.int32, device=device),
-            first_rejected,
             wp.zeros((contact_count,), dtype=wp.int32, device=device),
+            counters[0],
+            contact_path,
+            counters[1],
+            counters[2],
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            dropped[0],
+            dropped[1],
+            dropped[2],
+            first_rejected[0],
+            first_rejected[1],
+            first_rejected[2],
+            wp.zeros((2,), dtype=wp.int32, device=device),
         ],
         device=device,
     )
     wp.launch(
         finalize_mf_constraint_counts,
         dim=1,
-        inputs=[counter, row_capacity, first_rejected],
+        inputs=[counters[family], row_capacity, 3, first_rejected[family]],
         outputs=[count],
         device=device,
     )
     return (
         contact_slot.numpy(),
-        slots_needed.numpy(),
+        contact_path.numpy(),
         int(count.numpy()[0]),
-        int(counter.numpy()[0]),
-        int(dropped.numpy()[0]),
+        int(counters[family].numpy()[0]),
+        int(dropped[family].numpy()[0]),
     )
 
 
-@unittest.skipUnless(wp.is_cuda_available(), "the allocation race needs concurrent GPU reservations")
+def test_overflow_keeps_every_accepted_contact_below_the_count(test, device, propagation=False):
+    """Keep every accepted contact's rows inside the finalized count while thousands overflow."""
+    row_capacity = 48
+    for _ in range(20):
+        slot, path, count, counter, dropped = _allocate_overflowing_contacts(device, 3000, row_capacity, propagation)
+        accepted = slot >= 0
+        test.assertTrue(np.all(path[accepted] == (2 if propagation else 1)))
+        test.assertTrue(np.all(path[~accepted] == -1))
+        test.assertEqual(count, 3 * int(accepted.sum()))
+        test.assertLessEqual(count, row_capacity)
+        test.assertEqual(counter, 3 * int(accepted.sum()) + dropped)
+        test.assertTrue(np.all(slot[accepted] + 3 <= count))
+        np.testing.assert_array_equal(np.sort(slot[accepted]), np.arange(0, count, 3))
+
+
 class TestSteelRowAllocation(unittest.TestCase):
-    def test_overflow_keeps_every_accepted_contact_below_the_count(self):
-        """No accepted contact may hold rows at or past the finalized count.
+    pass
 
-        Rolling the shared counter back for a rejected reservation raced with concurrent
-        reservations: a contact accepted at slot s could see the counter end below s, so
-        its rows were built but never solved while patch links still chained into them.
-        With 3000 mixed one- and three-row contacts into 48 rows nearly every reservation
-        is rejected, which makes the race easy to hit.
-        """
-        device = wp.get_device()
-        worst_excess = 0
-        for _ in range(40):
-            slot, needed, count, counter, dropped = _allocate_overflowing_contacts(device, 3000, 48)
-            accepted = slot >= 0
-            self.assertLessEqual(count, 48)
-            self.assertEqual(
-                counter,
-                int(needed[accepted].sum()) + dropped,
-                "counter must equal accepted rows plus rejected reservations",
-            )
-            excess = int(np.max(slot[accepted] + needed[accepted])) - count if accepted.any() else 0
-            worst_excess = max(worst_excess, excess)
-            self.assertEqual(int(np.sum(needed[accepted])), count, "accepted rows must fill exactly [0, count)")
-        self.assertLessEqual(worst_excess, 0, f"accepted rows reach {worst_excess} past the row count")
 
-    def test_dense_capacity_keeps_room_for_same_articulation_contacts(self):
-        """Propagation modes must not shrink the dense budget when contacts can still route there.
+add_function_test(
+    TestSteelRowAllocation,
+    "test_overflow_keeps_every_accepted_contact_below_the_count",
+    test_overflow_keeps_every_accepted_contact_below_the_count,
+    devices=get_test_devices(),
+)
 
-        Contacts between two links of one articulation stay on the dense family unless
-        ``propagation_same_articulation_rows`` routes them; a 16-row internal reserve
-        drops most of them every step.
-        """
-        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        builder.add_ground_plane()
-        root = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()))
-        builder.add_shape_box(root, hx=0.1, hy=0.1, hz=0.1)
-        j_root = builder.add_joint_revolute(parent=-1, child=root, axis=wp.vec3(0.0, 1.0, 0.0))
-        link = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.8), wp.quat_identity()))
-        builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
-        j_link = builder.add_joint_revolute(
-            parent=root,
-            child=link,
-            axis=wp.vec3(0.0, 1.0, 0.0),
-            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_identity()),
-        )
-        builder.add_articulation([j_root, j_link], label="chain")
-        model = builder.finalize()
-        model.rigid_contact_max = 256
-        dense_routed = newton.solvers.SolverSteel(
-            model,
-            solve_mode="matrix_free",
-            articulated_contact_response="propagation_colored",
-            articulation_constraint_max=320,
-            free_body_constraint_max=256,
-        )
-        self.assertEqual(int(dense_routed._articulation_constraint_max), 320)
-        propagation_routed = newton.solvers.SolverSteel(
-            model,
-            solve_mode="matrix_free",
-            articulated_contact_response="propagation_colored",
-            articulation_constraint_max=320,
-            free_body_constraint_max=256,
-            propagation_same_articulation_rows=True,
-        )
-        self.assertLess(int(propagation_routed._articulation_constraint_max), 320)
 
-    def test_propagation_constraint_max_sizes_the_propagation_family(self):
-        """``propagation_constraint_max`` sets the propagation row capacity on its own.
-
-        In the propagation responses every contact row lives on the propagation family, so its
-        capacity defaulted to the sum of the free-body and articulation budgets: shrinking the
-        matrix-free budget to the rows it still holds (joint velocity limits) also starved the
-        contact rows. The explicit capacity decouples the two.
-        """
-        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        builder.add_ground_plane()
-        box = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
-        builder.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1)
-        model = builder.finalize()
-        model.rigid_contact_max = 256
-        kwargs = {"solve_mode": "matrix_free", "articulated_contact_response": "propagation_colored"}
-        summed = newton.solvers.SolverSteel(
-            model, articulation_constraint_max=32, free_body_constraint_max=256, **kwargs
-        )
-        self.assertEqual(int(summed._propagation_max_constraints), 256 + 32)
-        self.assertIsNone(summed.propagation_constraint_max)
-        decoupled = newton.solvers.SolverSteel(
-            model,
-            articulation_constraint_max=32,
-            free_body_constraint_max=16,
-            propagation_constraint_max=288,
-            **kwargs,
-        )
-        self.assertEqual(int(decoupled._propagation_max_constraints), 288)
-        self.assertEqual(decoupled.propagation_constraint_max, 288)
-        self.assertEqual(int(decoupled._free_body_constraint_max), 16)
-        with self.assertRaises(ValueError):
-            newton.solvers.SolverSteel(model, propagation_constraint_max=0, **kwargs)
-        with self.assertRaises(ValueError):
-            newton.solvers.SolverSteel(
-                model, solve_mode="matrix_free", articulated_contact_response="immediate", propagation_constraint_max=64
-            )
-
-    def test_propagation_constraint_max_keeps_contact_rows_with_a_small_free_body_budget(self):
-        """With the propagation family sized to the contacts, a tiny free-body budget drops no contact rows."""
-        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        builder.add_ground_plane()
-        for i in range(3):
-            body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + 0.2 * i), wp.quat_identity()))
-            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-        model = builder.finalize()
-        model.rigid_contact_max = 256
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=256)
-        contacts = pipeline.contacts()
-        for name, value in (
-            ("rigid_contact_stiffness", 0.0),
-            ("rigid_contact_damping", 0.0),
-            ("rigid_contact_friction", 1.0),
-        ):
-            setattr(contacts, name, wp.full(256, value, dtype=float))
-
-        def dropped(**options):
-            solver = newton.solvers.SolverSteel(
-                model,
-                solve_mode="matrix_free",
-                articulated_contact_response="propagation_colored",
-                free_body_constraint_max=4,
-                row_watermark=True,
-                warn_constraint_overflow=False,
-                **options,
-            )
-            state, nxt = model.state(), model.state()
-            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
-            control = model.control()
-            for _ in range(5):
-                state.clear_forces()
-                pipeline.collide(state, contacts)
-                solver.step(state, nxt, control, contacts, 0.005)
-                state, nxt = nxt, state
-            marks = solver.constraint_row_watermarks()
-            return marks["propagation_dropped_contact_rows_high_water"], marks["propagation_high_water"]
-
-        starved, _ = dropped()
-        self.assertGreater(starved, 0, "a 4-row free-body budget must starve the summed propagation family")
-        sized, used = dropped(propagation_constraint_max=256)
-        self.assertEqual(sized, 0)
-        self.assertGreater(used, 4)
+add_function_test(
+    TestSteelRowAllocation,
+    "test_overflow_keeps_every_accepted_contact_below_the_count_propagation",
+    test_overflow_keeps_every_accepted_contact_below_the_count,
+    devices=get_cuda_test_devices(),
+    propagation=True,
+)
 
 
 def _scene(device):
@@ -874,8 +1004,101 @@ def _scene(device):
     return builder.finalize(device=device)
 
 
+def _run(model, solver, steps):
+    """Step and return the host-side per-step maxima of every row family and the contact count."""
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    observed = {"dense": 0, "dense_raw": 0, "mf": 0, "mf_raw": 0, "contact": 0}
+    for _ in range(steps):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+        observed["dense"] = max(observed["dense"], int(solver._constraint_count.numpy().max()))
+        observed["dense_raw"] = max(observed["dense_raw"], int(solver._slot_counter.numpy().max()))
+        observed["mf"] = max(observed["mf"], int(solver._mf_constraint_count.numpy().max()))
+        observed["mf_raw"] = max(observed["mf_raw"], int(solver._mf_slot_counter.numpy().max()))
+        observed["contact"] = max(observed["contact"], int(contacts.rigid_contact_count.numpy()[0]))
+        if solver._propagation_active:
+            observed["propagation"] = max(
+                observed.get("propagation", 0), int(solver._propagation_constraint_count.numpy().max())
+            )
+    return observed, state_0
+
+
+def test_watermarks_are_zero_when_disabled(test, device, solve_mode="serial"):
+    """Report zeros and allocate nothing without ``row_watermark``."""
+    model = _scene(device)
+    solver = SolverSteel(model)
+    _run(model, solver, 4)
+    test.assertIsNone(solver._row_watermarks)
+    marks = solver.constraint_row_watermarks()
+    test.assertEqual(len(marks), 16)
+    test.assertTrue(all(value == 0 for value in marks.values()))
+
+
+def test_watermarks_track_the_largest_row_counts(test, device, solve_mode="serial"):
+    """Match the per-step maxima of the retained and requested rows and the contact count."""
+    model = _scene(device)
+    solver = SolverSteel(model, row_watermark=True, friction_anchor_beta=0.0)
+    observed, state = _run(model, solver, 30)
+    marks = solver.constraint_row_watermarks()
+    test.assertGreater(observed["dense"], 0)
+    test.assertGreater(observed["mf"], 0)
+    test.assertEqual(marks["articulation_high_water"], observed["dense"])
+    test.assertEqual(marks["articulation_raw_high_water"], observed["dense_raw"])
+    test.assertEqual(marks["free_body_high_water"], observed["mf"])
+    test.assertEqual(marks["free_body_raw_high_water"], observed["mf_raw"])
+    test.assertEqual(marks["contact_high_water"], observed["contact"])
+    for family in ("articulation", "free_body", "propagation"):
+        with test.subTest(family=family):
+            test.assertEqual(marks[f"{family}_dropped_contact_rows_high_water"], 0)
+            test.assertEqual(marks[f"{family}_overflow_excess_high_water"], 0)
+            test.assertEqual(marks[f"{family}_overflow_world_steps"], 0)
+    # The marks survive a reset; they cover the whole run.
+    solver.reset(state)
+    test.assertEqual(solver.constraint_row_watermarks(), marks)
+
+
+def test_watermarks_track_propagation_rows(test, device):
+    """Track the propagation row family of the propagation response."""
+    model = _scene(device)
+    solver = SolverSteel(model, row_watermark=True, articulated_contact_response="propagation")
+    observed, _ = _run(model, solver, 10)
+    marks = solver.constraint_row_watermarks()
+    test.assertGreater(observed["propagation"], 0)
+    test.assertEqual(marks["propagation_high_water"], observed["propagation"])
+    test.assertEqual(marks["propagation_overflow_world_steps"], 0)
+
+
+def test_watermarks_record_capacity_overflow(test, device, solve_mode="serial"):
+    """Record the dropped rows, the excess over capacity and the overflowing world-steps."""
+    model = _scene(device)
+    capacity = 3
+    solver = SolverSteel(
+        model,
+        row_watermark=True,
+        friction_anchor_beta=0.0,
+        free_body_constraint_max=capacity,
+        warn_constraint_overflow=False,
+    )
+    steps = 5
+    observed, _ = _run(model, solver, steps)
+    marks = solver.constraint_row_watermarks()
+    test.assertGreater(observed["mf_raw"], capacity)
+    test.assertEqual(marks["free_body_high_water"], capacity)
+    test.assertEqual(marks["free_body_raw_high_water"], observed["mf_raw"])
+    test.assertEqual(marks["free_body_overflow_excess_high_water"], observed["mf_raw"] - capacity)
+    test.assertGreater(marks["free_body_dropped_contact_rows_high_water"], 0)
+    # Only the world with the resting box overflows, in every step.
+    test.assertEqual(marks["free_body_overflow_world_steps"], steps)
+    test.assertEqual(marks["articulation_overflow_world_steps"], 0)
+
+
 def test_watermarks_accumulate_in_captured_steps(test, device):
-    """Accumulate the same marks under CUDA graph replay as in eager steps."""
+    """Accumulate the same marks under CUDA graph replay as in eager steps; reading them during capture raises."""
     results = []
     for capture in (False, True):
         model = _scene(device)
@@ -900,6 +1123,8 @@ def test_watermarks_accumulate_in_captured_steps(test, device):
             substep()
             with wp.ScopedCapture(device) as capture_scope:
                 substep()
+                with test.assertRaisesRegex(RuntimeError, "outside CUDA graph capture"):
+                    solver.constraint_row_watermarks()
             for _ in range(9):
                 wp.capture_launch(capture_scope.graph)
         else:
@@ -915,6 +1140,22 @@ class TestSteelRowWatermark(unittest.TestCase):
 
 
 cuda_devices = get_cuda_test_devices()
+
+
+for _fn in (
+    test_watermarks_are_zero_when_disabled,
+    test_watermarks_track_the_largest_row_counts,
+    test_watermarks_record_capacity_overflow,
+):
+    add_function_test(TestSteelRowWatermark, _fn.__name__, _fn, devices=get_test_devices())
+
+
+add_function_test(
+    TestSteelRowWatermark,
+    "test_watermarks_track_propagation_rows",
+    test_watermarks_track_propagation_rows,
+    devices=cuda_devices,
+)
 
 
 add_function_test(
@@ -954,26 +1195,25 @@ def _make_chain_world(n_links: int, root_height: float = 1.0, free_box: bool = F
     return builder
 
 
-def _build_chain_worlds(world_link_counts: list[int], device, root_height=1.0, free_box=None) -> newton.Model:
-    """One chain world per entry in ``world_link_counts``, plus a ground plane.
-
-    ``root_height`` and ``free_box`` are either one value for every world or one entry per world.
-    """
-    count = len(world_link_counts)
-    heights = root_height if isinstance(root_height, list) else [root_height] * count
-    boxes = free_box if free_box is not None else [False] * count
+def _build_model(world_link_counts: list[int], device, root_height: float = 1.0, free_box=None) -> newton.Model:
+    """One chain world per entry in ``world_link_counts``, plus a ground plane."""
     scene = newton.ModelBuilder()
-    for n_links, height, box in zip(world_link_counts, heights, boxes, strict=True):
-        scene.add_world(_make_chain_world(n_links, height, box))
+    for world, n_links in enumerate(world_link_counts):
+        scene.add_world(_make_chain_world(n_links, root_height, free_box is not None and free_box[world]))
     scene.add_ground_plane()
     return scene.finalize(device=device)
 
 
-def _final_joint_q(model, steps=60, solve_mode="matrix_free", response="immediate", from_fk=False):
+def _final_joint_q(model, steps=60, solve_mode="serial", response="immediate", from_fk=False, deterministic=False):
     solver = SolverSteel(
-        model, solve_mode=solve_mode, articulation_constraint_max=64, articulated_contact_response=response
+        model,
+        articulation_constraint_max=64,
+        **steel_mode_options(response),
+        deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else None,
     )
-    pipeline = newton.CollisionPipeline(model)
+    pipeline = newton.CollisionPipeline(
+        model, deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
+    )
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     if from_fk:
@@ -987,47 +1227,36 @@ def _final_joint_q(model, steps=60, solve_mode="matrix_free", response="immediat
     return state_0.joint_q.numpy()
 
 
-def test_hetero_matrix_free_constructs(test, device):
+def test_hetero_serial_constructs(test, device):
     """Construct on worlds whose DOF counts differ."""
-    solver = SolverSteel(_build_chain_worlds([1, 3, 1, 3], device), solve_mode="matrix_free")
+    solver = SolverSteel(_build_model([1, 3, 1, 3], device))
     np.testing.assert_array_equal(solver._world_dof_count.numpy(), [1, 3, 1, 3])
-
-
-def test_homogeneous_matrix_free_constructs(test, device):
-    """Construct on worlds with identical DOF counts."""
-    solver = SolverSteel(_build_chain_worlds([3, 3, 3, 3], device), solve_mode="matrix_free")
-    np.testing.assert_array_equal(solver._world_dof_count.numpy(), [3, 3, 3, 3])
-
-
-def test_hetero_split_constructs(test, device):
-    """Construct the split solve on worlds whose DOF counts differ."""
-    solver = SolverSteel(_build_chain_worlds([1, 3, 1, 3], device), solve_mode="split")
-    test.assertEqual(solver._solve_mode, "split")
     test.assertEqual(solver._size_groups, [3, 1])
 
 
-def test_homogeneous_split_constructs(test, device):
-    """Construct the split solve on worlds with identical DOF counts."""
-    solver = SolverSteel(_build_chain_worlds([3, 3, 3, 3], device), solve_mode="split")
-    test.assertEqual(solver._solve_mode, "split")
+def test_homogeneous_serial_constructs(test, device):
+    """Construct on worlds with identical DOF counts."""
+    solver = SolverSteel(_build_model([3, 3, 3, 3], device))
+    np.testing.assert_array_equal(solver._world_dof_count.numpy(), [3, 3, 3, 3])
     test.assertEqual(solver._size_groups, [3])
 
 
-def test_hetero_worlds_match_isolated_worlds(test, device, solve_mode="matrix_free"):
+def test_hetero_worlds_match_isolated_worlds(test, device, solve_mode="serial"):
     """Simulate each world of a heterogeneous model exactly as it simulates alone."""
-    combined = _final_joint_q(_build_chain_worlds([1, 3], device), solve_mode=solve_mode)
-    single = _final_joint_q(_build_chain_worlds([1], device), solve_mode=solve_mode)
-    triple = _final_joint_q(_build_chain_worlds([3], device), solve_mode=solve_mode)
+    combined = _final_joint_q(_build_model([1, 3], device))
+    single = _final_joint_q(_build_model([1], device))
+    triple = _final_joint_q(_build_model([3], device))
     np.testing.assert_allclose(combined, np.concatenate([single, triple]), rtol=0.0, atol=1.0e-5)
 
 
 def test_homogeneous_propagation_constructs(test, device):
-    """Construct every propagation response on worlds with identical DOF counts."""
-    model = _build_chain_worlds([3, 3, 3, 3], device)
-    for response in ("propagation", "propagation_colored"):
-        with test.subTest(response=response):
-            solver = SolverSteel(model, solve_mode="matrix_free", articulated_contact_response=response)
-            test.assertEqual(solver._articulated_contact_response, response)
+    """Construct both propagation responses on worlds with identical DOF counts."""
+    model = _build_model([3, 3, 3, 3], device)
+    for solve_mode in ("serial", "colored"):
+        with test.subTest(solve_mode=solve_mode):
+            solver = SolverSteel(model, solve_mode=solve_mode, articulated_contact_response="propagation")
+            test.assertEqual(solver.solve_mode, solve_mode)
+            test.assertEqual(solver.articulated_contact_response, "propagation")
             np.testing.assert_array_equal(solver._world_dof_count.numpy(), [3, 3, 3, 3])
 
 
@@ -1037,12 +1266,13 @@ def test_hetero_propagation_matches_isolated_worlds(test, device):
     The chains hang low enough to hit the ground, so every world solves propagation contact rows.
     """
 
-    def run(link_counts, free_box, response):
-        model = _build_chain_worlds(link_counts, device, 0.35, free_box)
-        return _final_joint_q(model, response=response, from_fk=True)
+    def run(link_counts, free_box, solve_mode):
+        model = _build_model(link_counts, device, 0.35, free_box)
+        # Without a deterministic mode these chains can reach a different contact outcome from run to run.
+        return _final_joint_q(model, solve_mode=solve_mode, response="propagation", from_fk=True, deterministic=True)
 
-    for response in ("propagation", "propagation_colored"):
-        with test.subTest(response=response):
+    for response in ("serial", "colored"):
+        with test.subTest(solve_mode=response):
             combined = run([1, 3], None, response)
             single = run([1], None, response)
             triple = run([3], None, response)
@@ -1055,76 +1285,33 @@ def test_hetero_propagation_matches_isolated_worlds(test, device):
             np.testing.assert_allclose(combined, np.concatenate([plain, boxed]), rtol=0.0, atol=1.0e-4)
 
 
-def test_hetero_propagation_keeps_the_next_world_velocities(test, device):
-    """Keep a busy 3-DOF world from writing over the next, 9-DOF world in the propagation responses.
-
-    The first chain lies on the ground and solves many rows; the second hangs clear above a resting box.
-    """
-
-    def run(root_height, free_box, response):
-        model = _build_chain_worlds([3] * len(free_box), device, root_height, free_box)
-        return _final_joint_q(model, response=response, from_fk=True)
-
-    for response in ("propagation", "propagation_colored"):
-        with test.subTest(response=response):
-            combined = run([0.03, 2.0], [False, True], response)
-            lying = run([0.03], [False], response)
-            hanging = run([2.0], [True], response)
-            np.testing.assert_allclose(combined, np.concatenate([lying, hanging]), rtol=0.0, atol=1.0e-4)
-
-
-class TestSteelHeteroWorlds(unittest.TestCase):
+class TestSteelHeteroGuard(unittest.TestCase):
     pass
 
 
 add_function_test(
-    TestSteelHeteroWorlds, "test_hetero_matrix_free_constructs", test_hetero_matrix_free_constructs, devices=devices
+    TestSteelHeteroGuard, "test_hetero_serial_constructs", test_hetero_serial_constructs, devices=get_test_devices()
 )
 
 
 add_function_test(
-    TestSteelHeteroWorlds,
-    "test_homogeneous_matrix_free_constructs",
-    test_homogeneous_matrix_free_constructs,
-    devices=devices,
+    TestSteelHeteroGuard,
+    "test_homogeneous_serial_constructs",
+    test_homogeneous_serial_constructs,
+    devices=get_test_devices(),
 )
 
 
 add_function_test(
-    TestSteelHeteroWorlds,
+    TestSteelHeteroGuard,
     "test_hetero_worlds_match_isolated_worlds",
     test_hetero_worlds_match_isolated_worlds,
-    devices=devices,
-)
-
-
-split_devices = get_test_devices()
-
-
-add_function_test(
-    TestSteelHeteroWorlds, "test_hetero_split_constructs", test_hetero_split_constructs, devices=split_devices
+    devices=get_test_devices(),
 )
 
 
 add_function_test(
-    TestSteelHeteroWorlds,
-    "test_homogeneous_split_constructs",
-    test_homogeneous_split_constructs,
-    devices=split_devices,
-)
-
-
-add_function_test(
-    TestSteelHeteroWorlds,
-    "test_hetero_worlds_match_isolated_worlds_split",
-    test_hetero_worlds_match_isolated_worlds,
-    devices=split_devices,
-    solve_mode="split",
-)
-
-
-add_function_test(
-    TestSteelHeteroWorlds,
+    TestSteelHeteroGuard,
     "test_homogeneous_propagation_constructs",
     test_homogeneous_propagation_constructs,
     devices=devices,
@@ -1132,113 +1319,641 @@ add_function_test(
 
 
 add_function_test(
-    TestSteelHeteroWorlds,
+    TestSteelHeteroGuard,
     "test_hetero_propagation_matches_isolated_worlds",
     test_hetero_propagation_matches_isolated_worlds,
     devices=devices,
 )
 
 
+def test_propagation_constraint_max_sizes_the_propagation_family(test, device):
+    """Size the propagation rows from ``propagation_constraint_max`` instead of the summed budgets."""
+    model = _box_on_ground(device)
+    options = {"solve_mode": "colored", "articulated_contact_response": "propagation"}
+    summed = SolverSteel(model, articulation_constraint_max=32, free_body_constraint_max=256, **options)
+    test.assertIsNone(summed.propagation_constraint_max)
+    test.assertEqual(summed._propagation_max_constraints, 256 + 32)
+    decoupled = SolverSteel(
+        model, articulation_constraint_max=32, free_body_constraint_max=16, propagation_constraint_max=288, **options
+    )
+    test.assertEqual(decoupled.propagation_constraint_max, 288)
+    test.assertEqual(decoupled._propagation_max_constraints, 288)
+    test.assertEqual(decoupled.free_body_constraint_max, 16)
+    with test.assertRaisesRegex(ValueError, "propagation_constraint_max must be >= 1"):
+        SolverSteel(model, propagation_constraint_max=0, **options)
+    with test.assertRaisesRegex(ValueError, "propagation_constraint_max requires"):
+        SolverSteel(model, propagation_constraint_max=64)
+
+
+def test_propagation_constraint_max_keeps_contact_rows_with_a_small_free_body_budget(test, device):
+    """Keep every contact row when the propagation family is sized for them and the free-body budget is small."""
+    model = _box_on_ground(device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out = model.state(), model.state()
+    pipeline.collide(state_in, contacts)
+
+    def step(solve_mode, free_body_constraint_max=1, **options):
+        # A summed capacity of 1 + 1 rows is far below the rows of one resting box.
+        solver = SolverSteel(
+            model,
+            solve_mode=solve_mode,
+            articulated_contact_response="propagation",
+            free_body_constraint_max=free_body_constraint_max,
+            articulation_constraint_max=1,
+            row_watermark=True,
+            warn_constraint_overflow=False,
+            **options,
+        )
+        solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
+        return solver.constraint_row_watermarks(), state_out.body_qd.numpy()
+
+    for response in ("serial", "colored"):
+        with test.subTest(solve_mode=response):
+            summed, _ = step(response)
+            test.assertGreater(summed["propagation_dropped_contact_rows_high_water"], 0)
+            sized, sized_qd = step(response, propagation_constraint_max=16)
+            test.assertEqual(sized["propagation_dropped_contact_rows_high_water"], 0)
+            test.assertEqual(sized["propagation_high_water"], summed["propagation_raw_high_water"])
+            # The retained rows reach the solve: it matches a summed budget large enough for them.
+            _, ample_qd = step(response, free_body_constraint_max=15)
+            np.testing.assert_allclose(sized_qd, ample_qd, atol=1e-6)
+
+
+def _folding_chain(device, links=12):
+    """A chain hung from one end whose links fold onto each other, one articulation."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    capsule_rot = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * np.pi)
+    parent, joints = -1, []
+    for i in range(links):
+        link = builder.add_link(xform=wp.transform(wp.vec3(0.08 * i + 0.04, 0.0, 0.5), wp.quat_identity()))
+        builder.add_shape_capsule(
+            link, xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), capsule_rot), radius=0.025, half_height=0.02
+        )
+        anchor = wp.vec3(0.0, 0.0, 0.5) if parent < 0 else wp.vec3(0.04, 0.0, 0.0)
+        joints.append(
+            builder.add_joint_revolute(
+                parent,
+                link,
+                axis=(0.0, 1.0, 0.0) if i % 3 else (0.0, 0.3, 1.0),
+                parent_xform=wp.transform(anchor, wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(-0.04, 0.0, 0.0), wp.quat_identity()),
+                armature=0.002,
+                damping=0.002,
+            )
+        )
+        parent = link
+    builder.add_articulation(joints)
+    return builder.finalize(device=device)
+
+
+def test_deterministic_overflow_repeats(test, device):
+    """Repeat an overflowing colored propagation solve bitwise with the deterministic row order."""
+    finals = []
+    for _ in range(2):
+        model = _folding_chain(device)
+        solver = SolverSteel(
+            model,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            articulation_constraint_max=32,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        contacts = pipeline.contacts()
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        for _ in range(320):
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+            state_0, state_1 = state_1, state_0
+        test.assertTrue(bool(solver.constraint_overflow.numpy()[0]))
+        body_q = state_0.body_q.numpy()
+        test.assertTrue(np.isfinite(body_q).all())
+        finals.append(body_q)
+    np.testing.assert_array_equal(finals[1], finals[0])
+
+
 add_function_test(
-    TestSteelHeteroWorlds,
-    "test_hetero_propagation_keeps_the_next_world_velocities",
-    test_hetero_propagation_keeps_the_next_world_velocities,
-    devices=devices,
+    TestSteelRowAllocation,
+    "test_propagation_constraint_max_sizes_the_propagation_family",
+    test_propagation_constraint_max_sizes_the_propagation_family,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelRowAllocation,
+    "test_propagation_constraint_max_keeps_contact_rows_with_a_small_free_body_budget",
+    test_propagation_constraint_max_keeps_contact_rows_with_a_small_free_body_budget,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelRowAllocation,
+    "test_deterministic_overflow_repeats",
+    test_deterministic_overflow_repeats,
+    devices=get_cuda_test_devices(),
 )
 
 
-# Arm lengths and heaps differ per world, so DOF and body counts differ too.
-_HETERO_HEAPS = ({"links": 3, "heap": (2, 2, 1)}, {"links": 6, "heap": (4, 2, 1)})
-_HETERO_HEAP_STEPS = 90
-_HETERO_HEAP_FIELDS = ("body_q", "body_qd", "joint_q", "joint_qd")
+def test_propagation_contact_max_sizes_the_colored_units(test, device):
+    """Size the colored sweep's units per contact: ample capacity solves the same step, too little is reported."""
+    model = _box_on_ground(device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in = model.state()
+    pipeline.collide(state_in, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 1)
+    options = {"solve_mode": "colored", "articulated_contact_response": "propagation", "propagation_constraint_max": 64}
+    with test.assertRaisesRegex(ValueError, "propagation_contact_max must be >= 1"):
+        SolverSteel(model, propagation_contact_max=0, **options)
+    with test.assertRaisesRegex(ValueError, "propagation_contact_max requires"):
+        SolverSteel(model, propagation_contact_max=8)
+
+    def step(**extra):
+        solver = SolverSteel(model, warn_constraint_overflow=False, **options, **extra)
+        state_out = model.state()
+        solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
+        return solver, state_out.body_qd.numpy()
+
+    default, default_qd = step()
+    test.assertEqual(default._propagation_unit_max, 64)
+    default.check_constraint_capacity()
+    sized, sized_qd = step(propagation_contact_max=count)
+    test.assertEqual(sized._propagation_unit_max, count)
+    sized.check_constraint_capacity()
+    np.testing.assert_allclose(sized_qd, default_qd, atol=1e-6)
+    short, _ = step(propagation_contact_max=count - 1)
+    with test.assertRaisesRegex(RuntimeError, "dropped"):
+        short.check_constraint_capacity()
 
 
-def _build_hetero_heap_model(worlds: tuple[dict, ...]) -> newton.Model:
-    scene = newton.ModelBuilder(up_axis=newton.Axis.Z)
-    scene.rigid_gap = 0.005
-    for world_kwargs in worlds:
-        world = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        world.rigid_gap = 0.005
-        _add_arm_on_heap(world, **world_kwargs)
-        scene.add_world(world)
-    scene.add_ground_plane()
-    model = scene.finalize(device="cuda:0")
-    model.rigid_contact_max = 4096 * len(worlds)
-    set_torsion_radius(model, 0.01)
-    return model
+add_function_test(
+    TestSteelRowAllocation,
+    "test_propagation_contact_max_sizes_the_colored_units",
+    test_propagation_contact_max_sizes_the_colored_units,
+    devices=get_cuda_test_devices(),
+)
 
 
-def _hetero_heap_rollout(worlds: tuple[dict, ...], capture_at: int | None = None):
-    """Roll out the heap worlds with every colored contact feature on; return the final state and solver."""
-    stepper = _Stepper(
-        _build_hetero_heap_model(worlds),
-        contact_torsion_device=True,
-        free_rigid_torsional_friction=0.01,
-        free_rigid_rolling_friction=0.01,
-        enable_sleeping=True,
-        sleep_quiet_time=0.05,
+def _stacked_boxes(device):
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for i in range(4):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + 0.2 * i), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    return builder.finalize(device=device)
+
+
+def _rollout(model, steps=30, **options):
+    solver = SolverSteel(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, **options)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    for _ in range(steps):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, model.control(), contacts, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    return solver, state_0.body_q.numpy(), state_0.body_qd.numpy()
+
+
+def _sweep_block_bytes(solver):
+    mf_rows = solver._mf_meta_packed.shape[1] // 4
+    return _mfgs_block_shared_bytes(
+        solver._articulation_constraint_max,
+        mf_rows,
+        solver._max_world_dofs,
+        shared_metadata=solver._mfgs_shared_metadata,
+        has_drive_rows=solver._has_drive_rows,
+        fuse_vel_limits=solver._velocity_limits_fused,
+        pair_cache=solver._mfgs_pair_cache,
+        torsion_links=solver._mfgs_torsion_links,
+        velocity_limit_units=solver._enable_joint_velocity_limits,
+        stream_mf_lambda=solver._mfgs_stream_mf_lambda,
     )
-    graph = None
-    for step in range(_HETERO_HEAP_STEPS):
-        if step == capture_at:
-            with wp.ScopedCapture() as capture:
-                stepper.step()
-            graph = capture.graph
-        if graph is not None:
-            wp.capture_launch(graph)
-        else:
-            stepper.step()
-    return stepper.snapshot(), stepper.solver
 
 
-def _split_by_world(model: newton.Model, snapshot: dict) -> list[dict]:
-    body_world = model.body_world.numpy()
-    joint_world = model.joint_world.numpy()
-    q_start, qd_start = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
-    worlds = []
-    for world in range(model.world_count):
-        joints = np.flatnonzero(joint_world == world)
-        worlds.append(
-            {
-                "body_q": snapshot["body_q"][body_world == world],
-                "body_qd": snapshot["body_qd"][body_world == world],
-                "joint_q": np.concatenate([snapshot["joint_q"][q_start[j] : q_start[j + 1]] for j in joints]),
-                "joint_qd": np.concatenate([snapshot["joint_qd"][qd_start[j] : qd_start[j + 1]] for j in joints]),
-            }
+def test_free_body_capacity_past_sweep_shared_memory(test, device):
+    """Step with a free-body capacity whose impulses do not fit the sweep's shared memory, as a small capacity does."""
+    model = _stacked_boxes(device)
+    small, small_q, small_qd = _rollout(model, free_body_constraint_max=1024)
+    large, large_q, large_qd = _rollout(model, free_body_constraint_max=16384)
+    test.assertFalse(small._mfgs_stream_mf_lambda)
+    test.assertTrue(large._mfgs_stream_mf_lambda)
+    test.assertTrue(np.isfinite(large_q).all())
+    np.testing.assert_array_equal(large_q, small_q)
+    np.testing.assert_array_equal(large_qd, small_qd)
+
+
+def test_sweep_shared_memory_fits_static_limit(test, device):
+    """Keep the selected sweep layout within static shared memory on both sides of the free-body boundary."""
+    model = _stacked_boxes(device)
+    probe = SolverSteel(model)
+    dims = (probe._articulation_constraint_max, probe._max_world_dofs)
+    rows = {"has_drive_rows": probe._has_drive_rows, "fuse_vel_limits": probe._velocity_limits_fused}
+
+    def fits(mf_rows):
+        return _mfgs_block_shared_bytes(dims[0], mf_rows, dims[1], shared_metadata=False, **rows) <= (
+            _STATIC_SHARED_MEMORY_BYTES
         )
-    return worlds
+
+    boundary = next(n for n in range(_STATIC_SHARED_MEMORY_BYTES // 4, 0, -1) if fits(n))
+    for capacity, streamed in ((boundary, False), (boundary + 1, True)):
+        with test.subTest(free_body_constraint_max=capacity):
+            solver, body_q, _ = _rollout(model, steps=2, free_body_constraint_max=capacity)
+            test.assertEqual(solver._mfgs_stream_mf_lambda, streamed)
+            test.assertLessEqual(_sweep_block_bytes(solver), _STATIC_SHARED_MEMORY_BYTES)
+            test.assertTrue(np.isfinite(body_q).all())
+    with test.assertRaisesRegex(ValueError, "articulation_constraint_max=16384"):
+        SolverSteel(model, articulation_constraint_max=16384)
+    # Warp 1.19 adds 128 B of tile storage to each sweep block; later releases allocate only the sweep's arrays.
+    tile_storage = 128 if tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20) else 0
+    largest = (_STATIC_SHARED_MEMORY_BYTES - tile_storage) // 4 - dims[1]
+    _, body_q, _ = _rollout(model, steps=2, articulation_constraint_max=largest)
+    test.assertTrue(np.isfinite(body_q).all())
+    with test.assertRaisesRegex(ValueError, f"articulation_constraint_max={largest + 1} "):
+        SolverSteel(model, articulation_constraint_max=largest + 1)
+    # A 6-DOF world with 12,251 dense and 8 free-body rows needs 49,060 B, which fits without the tile storage.
+    box = _box_on_ground(device)
+    if tile_storage:
+        with test.assertRaisesRegex(ValueError, "articulation_constraint_max=12251 "):
+            SolverSteel(box, articulation_constraint_max=12251, free_body_constraint_max=8)
+    else:
+        solver, body_q, _ = _rollout(box, steps=2, articulation_constraint_max=12251, free_body_constraint_max=8)
+        test.assertFalse(solver._mfgs_stream_mf_lambda)
+        test.assertTrue(np.isfinite(body_q).all())
+    with test.assertRaisesRegex(ValueError, "articulation_constraint_max=16384"):
+        SolverSteel(model, iterations=0, velocity_iterations=1, articulation_constraint_max=16384)
+    # A solve without sweeps never compiles the sweep, so its shared memory does not limit the shape.
+    _, body_q, _ = _rollout(model, steps=2, iterations=0, articulation_constraint_max=16384)
+    test.assertTrue(np.isfinite(body_q).all())
 
 
-@unittest.skipUnless(wp.is_cuda_available(), "CUDA required")
-class TestSteelHeteroColored(unittest.TestCase):
-    """Deterministic colored propagation on worlds whose DOF and body counts differ."""
+def test_free_body_rows_past_16_bit_parent_index(test, device):
+    """Apply the sliding rows of free-body contacts whose normal row index is 32768 or more."""
+    # 900 bodies of nine boxes each: about 36,000 live rows from 5,400 DOFs.
+    builder = newton.ModelBuilder()
+    builder.rigid_gap = 0.002
+    builder.add_ground_plane()
+    for ix in range(30):
+        for iy in range(30):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.1 * ix, 0.1 * iy, 0.01), wp.quat_identity()))
+            for k in range(9):
+                offset = wp.vec3(0.025 * (k % 3), 0.025 * (k // 3), 0.0)
+                builder.add_shape_box(body, xform=wp.transform(offset, wp.quat_identity()), hx=0.01, hy=0.01, hz=0.01)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, free_body_constraint_max=65536)
+    pipeline = newton.CollisionPipeline(model, broad_phase="sap", shape_pairs_max=1 << 18)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[0::6] = 0.5
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    for _ in range(12):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, model.control(), contacts, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    test.assertFalse(solver.constraint_overflow.numpy().any())
+    live_rows = int(solver._mf_constraint_count.numpy()[0])
+    row_type = solver._mf_row_type.numpy()[0, :live_rows]
+    row_parent = solver._mf_row_parent.numpy()[0, :live_rows]
+    test.assertTrue((row_parent[row_type == PGS_CONSTRAINT_TYPE_FRICTION] >= 32768).any())
+    # Friction of mu 1 over 0.05 s stops every box; a box whose sliding rows were skipped keeps 0.5 m/s.
+    np.testing.assert_array_less(np.abs(state_0.body_qd.numpy()[:, 0]), 0.1)
+    with test.assertRaisesRegex(ValueError, "free_body_constraint_max must be at most 8388608 on CUDA"):
+        SolverSteel(model, free_body_constraint_max=(1 << 23) + 1)
+    # 43 worlds of 2**23 rows hold more than 2**31 floats in the six-wide free-body arrays.
+    with test.assertRaisesRegex(ValueError, "free-body row Jacobians.*at most 42 worlds fit.*free_body_constraint_max"):
+        SolverSteel(_box_on_ground(device, worlds=43), free_body_constraint_max=1 << 23)
 
-    def test_rollouts_match_isolated_worlds_bitwise(self):
-        """Match isolated worlds, a repeat and a captured replay bitwise, with torsion, angular rows and sleeping."""
-        combined, solver = _hetero_heap_rollout(_HETERO_HEAPS)
-        repeat, _ = _hetero_heap_rollout(_HETERO_HEAPS)
-        captured, _ = _hetero_heap_rollout(_HETERO_HEAPS, capture_at=2)
-        for name in _HETERO_HEAP_FIELDS:
-            np.testing.assert_array_equal(repeat[name], combined[name], err_msg=f"repeat {name}")
-            np.testing.assert_array_equal(captured[name], combined[name], err_msg=f"captured {name}")
-        for world, (world_state, world_kwargs) in enumerate(
-            zip(_split_by_world(solver.model, combined), _HETERO_HEAPS, strict=True)
-        ):
-            isolated, _ = _hetero_heap_rollout((world_kwargs,))
-            for name in _HETERO_HEAP_FIELDS:
-                np.testing.assert_array_equal(world_state[name], isolated[name], err_msg=f"world {world} {name}")
 
-        counts = solver._world_dof_count.numpy()
-        self.assertNotEqual(counts[0], counts[1], "worlds must differ in DOF count")
-        rows = solver._propagation_constraint_count.numpy()
-        row_types = np.concatenate([solver._propagation_row_type.numpy()[w, :n] for w, n in enumerate(rows)])
-        for row_type in (
-            PGS_CONSTRAINT_TYPE_TORSION,
-            PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
-            PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
-        ):
-            self.assertGreater(int(np.sum(row_types == row_type)), 0, f"row type {row_type} must be active")
-        self.assertGreater(int(np.sum(solver._sleeping.body_awake.numpy() == 0)), 0, "some bodies must sleep")
+def test_free_body_angular_rows_past_16_bit_parent_index(test, device):
+    """Bound the spin rows of free-body friction patches whose normal row index is 65536 or more by the pooled load."""
+    # 1,024 spinning bodies of 16 boxes each, one 64-contact patch per body: about 73,000 rows.
+    torsional, spin, dt, steps = 2.0e-3, 6.0, 1.0 / 240.0, 8
+    builder = newton.ModelBuilder()
+    builder.rigid_gap = 0.002
+    builder.default_shape_cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING
+    builder.default_shape_cfg.mu = 0.0
+    builder.default_shape_cfg.mu_torsional = torsional
+    builder.default_shape_cfg.mu_rolling = 1.0e-3
+    builder.add_ground_plane()
+    for ix in range(32):
+        for iy in range(32):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.16 * ix, 0.16 * iy, 0.01), wp.quat_identity()))
+            for k in range(16):
+                offset = wp.vec3(0.025 * (k % 4 - 1.5), 0.025 * (k // 4 - 1.5), 0.0)
+                builder.add_shape_box(body, xform=wp.transform(offset, wp.quat_identity()), hx=0.01, hy=0.01, hz=0.01)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, free_body_constraint_max=1 << 17, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model, broad_phase="sap", shape_pairs_max=1 << 18)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[5::6] = spin
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    for _ in range(steps):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, model.control(), contacts, dt)
+        state_0, state_1 = state_1, state_0
+    test.assertFalse(solver.constraint_overflow.numpy().any())
+    live_rows = int(solver._mf_constraint_count.numpy()[0])
+    row_type = solver._mf_row_type.numpy()[0, :live_rows]
+    row_parent = solver._mf_row_parent.numpy()[0, :live_rows]
+    for angular_type in (PGS_CONSTRAINT_TYPE_CONTACT_ROLLING, PGS_CONSTRAINT_TYPE_CONTACT_SPIN):
+        test.assertTrue((row_parent[row_type == angular_type] >= 65536).any())
+    # The spin row takes the whole patch's load; one anchor's load would barely slow the spin.
+    loss = torsional * 9.81 * model.body_mass.numpy() / model.body_inertia.numpy()[:, 2, 2] * steps * dt
+    np.testing.assert_allclose(state_0.body_qd.numpy()[:, 5], spin - loss, atol=0.25 * loss.min())
+
+
+def test_cpu_free_body_capacity_past_the_cuda_index_limit(test, device):
+    """Construct and step on CPU with a free-body capacity above the CUDA sweep's 8,388,608-row limit."""
+    builder = newton.ModelBuilder()
+    link = builder.add_link()
+    builder.add_shape_sphere(link, radius=0.1)
+    builder.add_articulation([builder.add_joint_revolute(-1, link, axis=(1.0, 0.0, 0.0))])
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, free_body_constraint_max=(1 << 23) + 1)
+    state_0, state_1 = model.state(), model.state()
+    for _ in range(3):
+        solver.step(state_0, state_1, model.control(), None, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    test.assertTrue(np.isfinite(state_0.joint_q.numpy()).all())
+
+
+class TestSteelSweepSharedMemory(unittest.TestCase):
+    pass
+
+
+def test_dense_row_offsets_do_not_wrap_at_large_world_counts(test, device):
+    """The sweep's dense row bases stay exact past 2**31 elements, where the old 32-bit products wrapped.
+
+    ``jy_world_base`` and every integer declaration derived from it, directly or through another one, are taken
+    from the generated sweep, including the pair cache, the velocity-limit passes, bisection friction and the
+    Nesterov response update. Every dense J/Y read must index through one of them. They are evaluated at the first
+    world counts that overflowed int32: the Hoberman flower at resolution 2 (921 rows x 360 DOFs, 6,477 worlds) and
+    the SMPL-X humanoid (320 rows x 159 DOFs, 42,207 worlds). Each must have a 64-bit type.
+    """
+    from newton._src.solvers.steel.solver_steel import _get_pgs_solve_mf_gs_kernel  # noqa: PLC0415
+
+    sweeps = (
+        {"friction_mode": "fixed_normal", "pair_cache": True, "fuse_vel_limits": True, "has_drive_rows": True},
+        {"friction_mode": "bisection"},
+    )
+    declaration = re.compile(
+        r"^\s*((?:const )?(?:unsigned )?(?:long long|long|int|auto|size_t|u?int(?:32|64)_t)) (\w+) = ([^;]*);",
+        re.MULTILINE,
+    )
+    for rows, dofs, world in ((921, 360, 6477), (320, 159, 42207)):
+        base, declarations = None, []
+        for options in sweeps:
+            sweep = _get_pgs_solve_mf_gs_kernel(
+                rows,
+                512,
+                dofs,
+                wp.get_device(device).arch,
+                has_dense_velocity_limit_rows=True,
+                shared_metadata=True,
+                nesterov_momentum=True,
+                **options,
+            )
+            source = inspect.getclosurevars(sweep.func).nonlocals["pgs_solve_mf_gs_native"].native_snippet
+            match = re.search(r"^\s*((?:const )?\w[\w ]*) jy_world_base = ([^;]*);", source, re.MULTILINE)
+            test.assertIsNotNone(match)
+            test.assertIn(base, (None, match.groups()))
+            base = match.groups()
+            # Follow the derived names to a fixed point; a value loaded from an array does not derive from its index.
+            names, found = {"jy_world_base"}, []
+            while True:
+                new = [
+                    d
+                    for d in dict.fromkeys(declaration.findall(source))
+                    if d not in found and set(re.findall(r"\w+", re.sub(r"\w+\.data\[[^\]]*\]", "", d[2]))) & names
+                ]
+                if not new:
+                    break
+                found += new
+                names |= {name for _, name, _ in new}
+            reads = re.findall(r"\b[JY]_world\.data\[([^\]]*)\]", source)
+            test.assertTrue(reads)
+            for index in reads:
+                test.assertTrue(set(re.findall(r"\w+", index)) & names, index)
+            declarations += [d for d in found if d not in declarations]
+
+        row = rows - 3
+        rows_by_name = {"i": row, "sib": row + 1, "parent_idx": row, "i_t1": row + 1, "i_t2": row + 2}
+        lines = [
+            "const int i = row, sib = row + 1, parent_idx = row, i_t1 = row + 1, i_t2 = row + 2;",
+            f"{base[0]} jy_world_base = {base[1]};",
+            'static_assert(sizeof(jy_world_base) == sizeof(long long), "jy_world_base formed in 32 bits");',
+            "out.data[0] = jy_world_base;",
+        ]
+        # Nested scopes keep earlier declarations visible to the ones derived from them.
+        for k, (declared_type, name, expression) in enumerate(declarations, 1):
+            lines.append(
+                f"{{ {declared_type} {name} = {expression}; "
+                f'static_assert(sizeof({name}) == sizeof(long long), "{name} formed in 32 bits"); '
+                f"out.data[{k}] = {name};"
+            )
+        lines.append("}" * len(declarations))
+        values = _evaluate_native_snippet("\n".join(lines), world, row, len(declarations) + 1, device)
+
+        jy_world_base = world * rows * dofs
+        test.assertGreater(jy_world_base, 2**31 - 1)
+        expected = [jy_world_base]
+        for _, _, expression in declarations:
+            terms = re.fullmatch(rf"jy_world_base \+ \(?(\w+)(?: \+ (\d+)\))? \* {dofs}", expression)
+            test.assertIsNotNone(terms, expression)
+            expected.append(jy_world_base + (rows_by_name[terms.group(1)] + int(terms.group(2) or 0)) * dofs)
+        test.assertEqual(values, expected)
+
+
+def _evaluate_native_snippet(snippet, world, row, count, device):
+    """Run a native snippet that writes ``count`` int64 values to ``out`` given ``world`` and ``row``."""
+
+    @wp.func_native(snippet)
+    def snippet_native(world: int, row: int, out: wp.array[wp.int64]): ...
+
+    def snippet_kernel(world: int, row: int, out: wp.array[wp.int64]):
+        snippet_native(world, row, out)
+
+    snippet_kernel.__name__ = f"native_snippet_{hashlib.sha1(snippet.encode()).hexdigest()[:12]}"
+    snippet_kernel.__qualname__ = snippet_kernel.__name__
+    kernel = wp.kernel(enable_backward=False, module="unique")(snippet_kernel)
+    out = wp.zeros(count, dtype=wp.int64, device=device)
+    wp.launch(kernel, dim=1, inputs=[world, row, out], device=device)
+    return [int(value) for value in out.numpy()]
+
+
+def _evaluate_native_index(expression, variable, value, device, constants=None):
+    """Evaluate a generated kernel's index expression with ``variable`` set to ``value`` in native code.
+
+    The expression must have a 64-bit type: a wrapping ``int`` product is undefined, so its value alone proves nothing.
+    ``constants`` maps further names in ``expression`` to 32-bit ``int`` values fixed in the source.
+    """
+    declarations = "".join(f"const int {name} = {number};\n" for name, number in (constants or {}).items())
+    snippet = f"""
+    {declarations}const int {variable} = value;
+    static_assert(sizeof({expression}) == sizeof(long long), "index formed in 32 bits");
+    const long long index = {expression};
+    out.data[0] = index;
+    """
+
+    @wp.func_native(snippet)
+    def index_native(value: int, out: wp.array[wp.int64]): ...
+
+    def index_kernel(value: int, out: wp.array[wp.int64]):
+        index_native(value, out)
+
+    index_kernel.__name__ = f"native_index_{hashlib.sha1(snippet.encode()).hexdigest()[:12]}"
+    index_kernel.__qualname__ = index_kernel.__name__
+    kernel = wp.kernel(enable_backward=False, module="unique")(index_kernel)
+    out = wp.zeros(1, dtype=wp.int64, device=device)
+    wp.launch(kernel, dim=1, inputs=[value, out], device=device)
+    return int(out.numpy()[0])
+
+
+def test_generated_block_offsets_do_not_wrap(test, device):
+    """Per-block bases that the generated kernels form outside ``offset64`` stay exact past 2**31 elements.
+
+    Each base is taken from the generated kernel source and evaluated at the first block index whose 32-bit
+    product wraps: the free-body L^-1 base of the sparse contact projection (6 x 6 per articulation group)
+    and the Nesterov momentum history of the matrix-free sweep (2 x (dense + free-body rows) per world, read
+    from the scratch array's ``int`` width).
+    CUDA only: both bases index CUDA kernels, and the CPU compiler may widen the overflowing product.
+    """
+    from newton._src.solvers.steel.solver_steel import _get_pgs_solve_mf_gs_kernel  # noqa: PLC0415
+    from newton._src.solvers.steel.sparse_contact import _get_sparse_contact_response_kernel  # noqa: PLC0415
+
+    contact = _get_sparse_contact_response_kernel(8)
+    source = inspect.getclosurevars(contact.func).nonlocals["project_native"].native_snippet
+    match = re.search(r"factor_base = ([^;]*\b36\b[^;]*);", source)
+    test.assertIsNotNone(match)
+    group = 2**31 // 36 + 1
+    test.assertEqual(_evaluate_native_index(match.group(1), "group", group, device), group * 36)
+
+    dense_rows, free_body_rows = 128, 512
+    sweep = _get_pgs_solve_mf_gs_kernel(
+        dense_rows,
+        free_body_rows,
+        12,
+        wp.get_device(device).arch,
+        has_dense_velocity_limit_rows=False,
+        shared_metadata=True,
+        nesterov_momentum=True,
+    )
+    source = inspect.getclosurevars(sweep.func).nonlocals["pgs_solve_mf_gs_native"].native_snippet
+    match = re.search(r"&momentum_scratch\.data\[(.*)\];", source)
+    test.assertIsNotNone(match)
+    stride = 2 * (dense_rows + free_body_rows)
+    world = 2**31 // stride + 1
+    # The kernel reads the history width from the scratch array's shape, an int.
+    base = match.group(1).replace("momentum_scratch.shape[1]", "scratch_width")
+    test.assertEqual(_evaluate_native_index(base, "world", world, device, {"scratch_width": stride}), world * stride)
+
+
+def test_capacity_past_the_32_bit_index_range_fails_at_construction(test, device):
+    """A capacity whose 32-bit indexed rows pass 2**31 elements raises before any row buffer is allocated."""
+    model = _box_on_ground(device)
+    rows = 2**31 // 6 + 1  # 6-wide rows of one world past 2**31 - 1 elements
+    with test.assertRaisesRegex(
+        ValueError, r"propagation row Jacobians.*not even one world.*propagation_constraint_max"
+    ):
+        SolverSteel(model, articulated_contact_response="propagation", propagation_constraint_max=rows)
+    SolverSteel(model)
+    # The CUDA sweep takes at most 2**23 free-body rows per world, so the free-body rows pass 2**31 across worlds.
+    free_rows = 1 << 23
+    worlds = 2**31 // (6 * free_rows) + 1
+    model = _box_on_ground(device, worlds=worlds)
+    with test.assertRaisesRegex(
+        ValueError, rf"free-body row Jacobians.*at most {worlds - 1} worlds fit.*free_body_constraint_max"
+    ):
+        SolverSteel(model, free_body_constraint_max=free_rows)
+
+
+class TestSteelIndexRange(unittest.TestCase):
+    def test_int32_index_guard_bounds_worlds_by_capacity(self):
+        """The guard admits the last world count whose 32-bit indexed buffers fit and rejects the next one.
+
+        The bounds follow from the per-world widths of the buffers: the DOF map of the largest world, 6-wide
+        free-body and propagation rows and 12-int colored unit records. The 64-bit dense J/Y blocks of large scenes are not bounded by it.
+        """
+        from newton._src.solvers.steel.solver_steel import _check_int32_index_range  # noqa: PLC0415
+
+        limit = 2**31 - 1
+        cases = (
+            ("per-world DOF maps", "the DOFs per world", 4096, {"world_dofs": 4096}),
+            ("free-body row Jacobians", "free_body_constraint_max", 512 * 6, {"free_body_rows": 512}),
+            ("propagation row Jacobians", "propagation_constraint_max", 544 * 6, {"propagation_rows": 544}),
+            (
+                "colored-sweep unit records",
+                "propagation_constraint_max",
+                544 * 12,
+                {"propagation_rows": 544, "colored": True},
+            ),
+        )
+        for buffer, option, per_world, case_sizes in cases:
+            fit = limit // per_world
+            sizes = {"dense_rows": 32, "world_dofs": 6, **case_sizes}
+            _check_int32_index_range(worlds=fit, **sizes)
+            with self.assertRaisesRegex(ValueError, rf"{buffer}.*at most {fit:,} worlds fit.*{option}"):
+                _check_int32_index_range(worlds=fit + 1, **sizes)
+        # SMPL-X (320 rows x 159 DOFs) at 65,536 worlds and the resolution-2 flower (921 x 360) at 8,192 worlds.
+        for worlds, rows, dofs in ((65536, 320, 159), (8192, 921, 360)):
+            _check_int32_index_range(worlds=worlds, dense_rows=rows, world_dofs=dofs, dense_group_articulations=worlds)
+
+
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_free_body_capacity_past_sweep_shared_memory",
+    test_free_body_capacity_past_sweep_shared_memory,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_sweep_shared_memory_fits_static_limit",
+    test_sweep_shared_memory_fits_static_limit,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_free_body_rows_past_16_bit_parent_index",
+    test_free_body_rows_past_16_bit_parent_index,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_free_body_angular_rows_past_16_bit_parent_index",
+    test_free_body_angular_rows_past_16_bit_parent_index,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_cpu_free_body_capacity_past_the_cuda_index_limit",
+    test_cpu_free_body_capacity_past_the_cuda_index_limit,
+    devices=["cpu"],
+)
+add_function_test(
+    TestSteelIndexRange,
+    "test_dense_row_offsets_do_not_wrap_at_large_world_counts",
+    test_dense_row_offsets_do_not_wrap_at_large_world_counts,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelIndexRange,
+    "test_generated_block_offsets_do_not_wrap",
+    test_generated_block_offsets_do_not_wrap,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelIndexRange,
+    "test_capacity_past_the_32_bit_index_range_fails_at_construction",
+    test_capacity_past_the_32_bit_index_range_fails_at_construction,
+    devices=get_cuda_test_devices(),
+)
 
 
 if __name__ == "__main__":

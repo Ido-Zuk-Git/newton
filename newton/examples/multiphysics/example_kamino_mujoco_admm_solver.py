@@ -1,18 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Kamino-MuJoCo ADMM Coupled Solver
-#
-# A closed four-bar linkage is split across two rigid solvers: two links are
-# owned by Kamino and two links are owned by MuJoCo (or Steel).
-# SolverCoupledADMM detects the model revolute joints that connect bodies owned
-# by different solvers and turns them into ADMM attachments.
-#
-# Command: python -m newton.examples kamino_mujoco_admm_solver
-#          python -m newton.examples kamino_mujoco_admm_solver --rigid-solver steel
-#
-###########################################################################
+"""Example Kamino-MuJoCo ADMM Coupled Solver
+
+A closed four-bar linkage is split across two rigid solvers: two links are
+owned by Kamino and two links are owned by MuJoCo. SolverCoupledADMM detects
+the model revolute joints that connect bodies owned by different solvers and
+turns them into ADMM attachments.
+
+Success criteria:
+- A closed four-bar linkage appears.
+- The scene is replicated across multiple worlds by default.
+- Two links are owned by Kamino and two links are owned by MuJoCo.
+- ADMM attachments keep the cross-solver revolute joints connected.
+- The linkage should remain assembled without excessive joint drift. It's expected that the colored
+  bars fall through the grey one.
+- The simulation should run without contact truncation warnings.
+
+Runs:
+- `python -m newton.examples kamino_mujoco_admm_solver`
+- `python -m newton.examples kamino_mujoco_admm_solver --rigid-solver steel`
+"""
 
 from __future__ import annotations
 
@@ -48,13 +56,11 @@ def _configure_kamino_rigid_view(view: ModelView) -> None:
 
 def _make_kamino_config() -> SolverKamino.Config:
     config = SolverKamino.Config()
-    config.use_collision_detector = False
     config.use_fk_solver = False
     config.dynamics.preconditioning = True
     config.padmm.max_iterations = 120
     config.padmm.primal_tolerance = 1.0e-5
     config.padmm.dual_tolerance = 1.0e-5
-    config.padmm.compl_tolerance = 1.0e-5
     config.padmm.rho_0 = 0.1
     config.padmm.use_acceleration = True
     config.padmm.warmstart_mode = "containers"
@@ -127,8 +133,8 @@ class Example:
         joints_per_world = template.joint_count
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-        builder.replicate(template, world_count=self.world_count)
         builder.add_ground_plane()
+        builder.replicate(template, copy_count=self.world_count)
         self._expand_world_indices(bodies_per_world, joints_per_world)
 
         builder.color()
@@ -144,7 +150,7 @@ class Example:
             rigid_name = "steel"
 
             def rigid_factory(v):
-                return SolverSteel(v, solve_mode="matrix_free")
+                return SolverSteel(v)
 
         else:
             rigid_name = "mjc"

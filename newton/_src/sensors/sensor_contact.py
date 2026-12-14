@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import warnings
 from typing import Literal
@@ -10,10 +11,13 @@ from typing import Literal
 import numpy as np
 import warp as wp
 
+from ..exceptions import NewtonDeprecationWarning
 from ..sim import Contacts, Model, State
 from ..sim.contacts import contact_surface_point
 from ..solvers.solver import SolverBase
 from ..utils.selection import match_labels
+
+logger = logging.getLogger(__name__)
 
 _SENSING_KIND_SHAPE = 1
 _SENSING_KIND_BODY = 2
@@ -72,7 +76,9 @@ def accumulate_contact_forces_kernel(
 
     shape0 = contact_shape0[contact_index]
     shape1 = contact_shape1[contact_index]
-    assert shape0 >= 0 and shape1 >= 0
+    # A side without a shape, such as a MuJoCo flex, has shape -1.
+    if shape0 < 0 or shape1 < 0:
+        return
     force = wp.spatial_top(contact_force[contact_index])
 
     # Decompose into normal and friction (tangential) components
@@ -322,7 +328,7 @@ class SensorContact:
             builder.add_shape_sphere(body, radius=0.1, label="ball")
             model = builder.finalize()
 
-            sensor = SensorContact(model, sensing_shapes="ball", request_contact_attributes=False)
+            sensor = SensorContact(model, sensing_shapes="ball")
             solver = newton.solvers.SolverMuJoCo(model)
             state = model.state()
             collision_pipeline = newton.CollisionPipeline(
@@ -401,7 +407,7 @@ class SensorContact:
         counterpart_shapes: str | list[str] | re.Pattern[str] | list[int] | None = None,
         measure_total: bool = True,
         verbose: bool | None = None,
-        request_contact_attributes: bool = True,
+        request_contact_attributes: bool | None = None,
     ):
         """Initialize the SensorContact.
 
@@ -422,17 +428,34 @@ class SensorContact:
                 against shape labels, or list of shape indices. Regular expressions use full matching.
             measure_total: If True (default), :attr:`total_force` and :attr:`total_force_friction` are allocated.
                 If False, both are None.
-            verbose: If True, print details. If False, suppress details. If None, print details when
+            verbose: If True, log details. If False, suppress details. If None, log details when
                 ``wp.config.log_level`` is configured for debug logging.
-            request_contact_attributes: If True, request the deprecated ``contacts.force`` extended attribute
-                for compatibility. Defaults to True during the deprecation period.
-                Pass False and supply solver observables to :meth:`update` instead.
+            request_contact_attributes: Has no effect; omit it.
 
-                .. deprecated:: 1.7
-                    Passing True is deprecated. Allocate :attr:`solver_observable_kinds`
-                    through the solver and pass :class:`~newton.solvers.SolverBase.Observables`
-                    to :meth:`update` instead.
+                .. deprecated:: 1.9
+                    Passing ``False`` emits a :class:`~newton.NewtonDeprecationWarning`.
+                    ``True`` requested ``Contacts.force``, which Newton 1.9 removes, and
+                    now raises :class:`ValueError`.
+
+        Raises:
+            ValueError: If the configuration of sensing/counterpart objects is invalid,
+                or if ``request_contact_attributes`` is True.
         """
+        if request_contact_attributes is not None:
+            if request_contact_attributes:
+                raise ValueError(
+                    "SensorContact(request_contact_attributes=True) is no longer supported because Contacts.force "
+                    "was removed in Newton 1.9. Allocate SolverBase.Observables with "
+                    "solver.observables(kinds=sensor.solver_observable_kinds, contacts=contacts), pass them to "
+                    "solver.step(observables=...), and pass them to update(..., observables=...)."
+                )
+            warnings.warn(
+                "SensorContact(request_contact_attributes=False) is deprecated and has no effect; "
+                "remove the argument. It will be removed in a future release.",
+                NewtonDeprecationWarning,
+                stacklevel=2,
+            )
+
         if (sensing_bodies is None) == (sensing_shapes is None):
             raise ValueError("Exactly one of `sensing_bodies` and `sensing_shapes` must be specified")
 
@@ -441,17 +464,6 @@ class SensorContact:
 
         self.device = model.device
         self.verbose = verbose if verbose is not None else wp.config.log_level <= wp.LOG_DEBUG
-
-        # Retain an explicit compatibility path during the deprecation period.
-        if request_contact_attributes:
-            warnings.warn(
-                "SensorContact(request_contact_attributes=True) is deprecated in Newton 1.7; "
-                "allocate SolverBase.Observables with solver.observables(kinds=sensor.solver_observable_kinds, contacts=contacts) "
-                "and pass them to update(..., observables=...).",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            model._request_contact_attributes("force")
 
         if sensing_bodies is not None:
             s_bodies = match_labels(model.body_label, sensing_bodies)
@@ -598,15 +610,17 @@ class SensorContact:
         self.counterpart_indices = [counterparts_by_world[w] for w in worlds]
 
         if self.verbose:
-            print("SensorContact initialized:")
-            print(f"  Sensing objects: {n_rows} ({self.sensing_type}s)")
-            print(
-                f"  Counterpart columns: {max_readings}"
-                + (f" ({self.counterpart_type}s)" if self.counterpart_type else "")
-            )
-            print(
-                f"  total_force: {'yes' if measure_total else 'no'}, "
-                f"force_matrix: {'yes' if max_readings > 0 else 'no'}"
+            logger.info(
+                "SensorContact initialized:\n"
+                "  Sensing objects: %s (%ss)\n"
+                "  Counterpart columns: %s%s\n"
+                "  total_force: %s, force_matrix: %s",
+                n_rows,
+                self.sensing_type,
+                max_readings,
+                f" ({self.counterpart_type}s)" if self.counterpart_type else "",
+                "yes" if measure_total else "no",
+                "yes" if max_readings > 0 else "no",
             )
 
         self._model = model
@@ -615,7 +629,7 @@ class SensorContact:
         self._sensing_kinds = wp.full(n_rows, sensing_kind, dtype=wp.int32, device=self.device)
         self.sensing_transforms = wp.zeros(n_rows, dtype=wp.transform, device=self.device)
 
-    def update(self, state: State | None, contacts: Contacts, *, observables: SolverBase.Observables | None = None):
+    def update(self, state: State | None, contacts: Contacts, *, observables: SolverBase.Observables):
         """Update the contact sensor readings based on the provided state and contacts.
 
         Computes world-frame transforms for all sensing objects and evaluates contact forces and their friction
@@ -628,29 +642,27 @@ class SensorContact:
                 Contact-force outputs are updated in either case.
             contacts: The contact data to evaluate.
             observables: Solver observable arrays containing :attr:`~newton.solvers.SolverBase.Observables.contact_f`.
-                If omitted, the deprecated ``contacts.force`` array is used when available.
-                Must use the same contacts supplied to :meth:`~newton.solvers.SolverBase.observables`.
+                ``contacts`` must be the buffer that produced ``contact_f`` (``observables.contacts``).
                 Before the first solver step, newly allocated observables report zero contact forces.
                 See :ref:`solver_observables` for allocation and usage examples.
 
         Raises:
             ValueError: If ``observables`` belong to a different model, no contact-force
-                output is available, or the observables are bound to a different ``contacts`` instance.
-            ValueError: If legacy contacts are on a different device from the sensor.
+                output is available, or ``contact_f`` was produced with a different ``contacts`` instance.
         """
-        if observables is not None and observables.model is not self._model:
+        if observables.model is not self._model:
             raise ValueError("Solver observables must belong to the sensor's model.")
-        contact_f = observables.contact_f if observables is not None else contacts.force
+        contact_f = observables.contact_f
         if contact_f is None:
             raise ValueError(
                 "SensorContact requires contact-force solver observables. Request "
                 "SolverBase.ObservableKind.CONTACT_F and pass the SolverBase.Observables to update()."
             )
-        if observables is not None:
-            if observables.contacts is not contacts:
-                raise ValueError("Contact solver observables must use the Contacts instance supplied at allocation.")
-        elif contacts.device != self.device:
-            raise ValueError(f"Contacts device ({contacts.device}) does not match sensor device ({self.device}).")
+        if observables.contacts is not contacts:
+            raise ValueError(
+                "Contact solver observables were produced with a different Contacts instance; "
+                "pass the Contacts used by the step that produced them."
+            )
 
         # update sensing transforms
         n = len(self._sensing_indices)
@@ -683,9 +695,12 @@ class SensorContact:
             self.position_matrix.zero_()
             self._position_weight.zero_()
         update_contact_positions = self.position_matrix is not None and state is not None and state.body_q is not None
+        contact_count = contacts.rigid_contact_max
+        if self.device.is_cpu and not self.device.is_capturing:
+            contact_count = min(contact_count, int(contacts.rigid_contact_count.numpy()[0]))
         wp.launch(
             accumulate_contact_forces_kernel,
-            dim=contacts.rigid_contact_max,
+            dim=contact_count,
             inputs=[
                 contacts.rigid_contact_count,
                 contacts.rigid_contact_shape0,

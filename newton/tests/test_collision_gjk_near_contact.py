@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Test convex contact normals near the GJK convergence tolerance."""
+"""Test convex contact normals near the GJK near-contact threshold."""
 
 import itertools
 import unittest
@@ -49,7 +49,7 @@ def test_transformed_convex_contacts(test, device):
         pipeline = newton.CollisionPipeline(
             model,
             reduce_contacts=False,
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             contact_matching=matching,
             rigid_contact_max=32 * len(cases),
         )
