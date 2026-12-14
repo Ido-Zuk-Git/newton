@@ -263,6 +263,23 @@ def test_tendon_motor_lifts_a_mass(test, device):
             test.assertAlmostEqual(float(run.solver.tendon_actuator_forces().numpy()[0]), -pull, delta=1.0e-3)
 
 
+def test_tendon_anchor_on_a_world_fixed_body_is_static(test, device):
+    """A tendon anchored on a separate body welded to the world acts like one anchored on a world site."""
+    pull, dt, steps = 14.715, 1.0e-3, 300
+    mjcf = _winch_mjcf('<motor tendon="rope" ctrlrange="-100 100"/>').replace(
+        '<site name="top" pos="0 0 2.5"/>',
+        '<body name="mount" pos="0 0 2.5"><geom type="box" size="0.05 0.05 0.05" mass="1"/>'
+        '<site name="top" pos="0 0 0"/></body>',
+    )
+    for mode in _MODES:
+        with test.subTest(solve_mode=mode):
+            with warnings.catch_warnings():
+                warnings.filterwarnings("error", message="SolverSteel: tendon", category=newton.NewtonWarning)
+                run = _Run(mjcf, device, solve_mode=mode, ctrl=[-pull], iterations=32)
+            run.step(dt, steps)
+            test.assertAlmostEqual(run.qd("m"), (pull - G) * steps * dt, delta=2.0e-3)
+
+
 def test_tendon_servo_saturates_at_its_force_range(test, device):
     """A saturated tendon servo reports its force-range bound and accelerates just below the bound's rate.
 
@@ -1289,6 +1306,7 @@ for _name in (
     "test_tendon_friction_loss_sticks_and_slips",
     "test_tendon_across_articulations_is_ignored",
     "test_tendon_motor_lifts_a_mass",
+    "test_tendon_anchor_on_a_world_fixed_body_is_static",
     "test_tendon_servo_saturates_at_its_force_range",
     "test_tendon_armature_couples_joint_inertia",
     "test_tendon_implicit_spring_survives_large_steps",

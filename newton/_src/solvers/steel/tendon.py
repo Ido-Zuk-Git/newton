@@ -1687,9 +1687,11 @@ class TendonPlan:
         bad_divisor = np.zeros(n, dtype=bool)
         bad_divisor[owner_s[pulley & (wrap_prm[entry_s] <= 0.0)]] = True
         body = np.where(pulley, -1, shape_body[np.where(pulley, 0, wrap_shape[entry_s])])
-        moving = (body >= 0) & ~kinematic[np.maximum(body, 0)]
+        body_art = np.where(body >= 0, body_to_articulation[np.maximum(body, 0)], -1)
+        # A body welded to the world, or one whose articulation has no response DOFs, is a static anchor.
+        moving = (body_art >= 0) & ~kinematic[np.maximum(body, 0)] & (response_dof_count[np.maximum(body_art, 0)] > 0)
         owner = np.concatenate((owner_f, owner_s[moving]))
-        art_of = np.concatenate((joint_articulation[joints], body_to_articulation[body[moving]])).astype(np.int64)
+        art_of = np.concatenate((joint_articulation[joints], body_art[moving])).astype(np.int64)
         touches = np.bincount(owner, minlength=n)
         lowest = np.full(n, np.iinfo(np.int64).max, dtype=np.int64)
         highest = np.full(n, np.iinfo(np.int64).min, dtype=np.int64)
