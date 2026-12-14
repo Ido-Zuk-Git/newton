@@ -22,6 +22,7 @@ from newton._src.solvers.steel.friction_patches import _CARRIED_HISTORY_FIELDS
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_MIMIC,
     integrate_generalized_joints,
     remove_free_root_transport_from_qdd,
@@ -6316,7 +6317,16 @@ _LANDING_STATE_FIELDS = ("joint_q", "joint_qd", "body_q", "body_qd")
 
 
 def _four_bar_landing_steps(
-    device, overrides, starts=None, steps=240, nesterov_momentum=None, iterations=2, loads=None, build=None, **kwargs
+    device,
+    overrides,
+    starts=None,
+    steps=240,
+    nesterov_momentum=None,
+    iterations=2,
+    loads=None,
+    build=None,
+    impulses=None,
+    **kwargs,
 ):
     """Record the landing of :func:`_build_landing_four_bar`, or take one step from each of its recorded states.
 
@@ -6325,7 +6335,8 @@ def _four_bar_landing_steps(
     poses), the only solver state that crosses steps here (elim has no contact warm start, and the mass matrix is
     refreshed every step). With ``starts``, each recorded state is restored and stepped once; contacts are regenerated
     from it by a run-to-run deterministic pipeline, so a step depends only on the state it starts from. A ``loads``
-    list receives each step's loop-closure impulses (both worlds, concatenated) and ``body_parent_f`` [N, N m].
+    list receives each step's loop-closure impulses (both worlds, concatenated) and ``body_parent_f`` [N, N m]; an
+    ``impulses`` list each step's row types and impulses [N s or N m s], one pair per world.
     Returns the solver, the recorded states and ``joint_qd`` [rad/s or m/s, depending on joint type] after each step.
     ``build`` replaces the scene (two worlds), ``kwargs`` go to the solver.
     """
@@ -6369,6 +6380,9 @@ def _four_bar_landing_steps(
             rows, types, impulses = solver._constraint_count.numpy(), solver._row_type.numpy(), solver._impulses.numpy()
             closure = [impulses[w, : rows[w]][types[w, : rows[w]] == PGS_CONSTRAINT_TYPE_CONNECT] for w in range(2)]
             loads.append((np.concatenate(closure), observables.body_parent_f.numpy()))
+        if impulses is not None:
+            rows, types, values = solver._constraint_count.numpy(), solver._row_type.numpy(), solver._impulses.numpy()
+            impulses.append([(types[w, : rows[w]], values[w, : rows[w]]) for w in range(len(rows))])
         if record:
             state_0, state_1 = state_1, state_0
     if solver._closure_direct_sparse is not None:
@@ -6595,6 +6609,73 @@ def test_sparse_direct_contact_sweep_follows_the_serial_sweep_per_step(test, dev
             test.assertLess(parent_f, 2.0e-3, msg=msg)
             test.assertLess(far, 2.0e-2, msg=msg)
             test.assertLess(near, 5.0e-2 * far, msg=msg)
+
+
+def _build_sliding_landing_four_bar(device):
+    """The four-bar of :func:`_build_landing_four_bar` thrown along x at 1 m/s, so that its feet slide as they land."""
+    model = _build_landing_four_bar(device)
+    qd, qd_start = model.joint_qd.numpy(), model.joint_qd_start.numpy()
+    for j in np.flatnonzero(model.joint_type.numpy() == newton.JointType.FREE):
+        qd[qd_start[j]] = 1.0
+    model.joint_qd.assign(qd)
+    return model
+
+
+def test_sparse_direct_contact_sweeps_count_late_friction_from_their_last_sweep(test, device):
+    """elim and sweep: ``contact_friction_position_iterations`` counts back from the last contact sweep.
+
+    The direct closure solve takes ``iterations`` (2 here); the rows it does not factor then get
+    ``closure_direct_contact_sweeps`` (16) sweeps, and the late-friction setting counts in those. The landing of
+    :func:`_build_sliding_landing_four_bar` is recorded in sweep mode; from every recorded state one step is taken in
+    each mode, on the dense and on the block solve, with warm start, compliance and velocity iterations off:
+
+    - ``0``: every friction row's impulse is exactly zero, while the feet carry the weight. Starting friction at
+      ``iterations`` instead let sweeps 2-15 solve it: the friction impulses then matched the default's to 2e-6
+      (largest 0.13 N s).
+    - ``1`` with one sweep: that sweep is the last, so the step equals the default's bit for bit (starting at
+      ``iterations - 1`` skipped it and left friction at zero).
+    - ``1`` with 16 sweeps: friction comes from the last sweep only, so its impulses stay more than 5% from the
+      default's, which solves friction in every sweep (RTX PRO 6000, Warp 1.20.0: 10%, on every mode and solve; 15
+      friction sweeps from a start at ``iterations - 1`` came within 2e-6).
+    - ``16`` (every sweep) equals the default ``-1`` bit for bit.
+    """
+    common = {"build": _build_sliding_landing_four_bar, "steps": 60, "nesterov_momentum": False}
+    _, starts, _ = _four_bar_landing_steps(device, _SPARSE_SWEEP, **common)
+
+    def step_each(overrides, friction_iterations, sweeps):
+        impulses = []
+        _, _, joint_qd = _four_bar_landing_steps(
+            device,
+            {**overrides, "closure_direct_contact_sweeps": sweeps},
+            starts,
+            impulses=impulses,
+            contact_friction_position_iterations=friction_iterations,
+            **common,
+        )
+        rows = [pair for step in impulses for pair in step]
+        normal, friction = (
+            np.concatenate([values[types == kind] for types, values in rows])
+            for kind in (PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION)
+        )
+        return joint_qd, normal, friction
+
+    for mode, overrides in (("elim", _SPARSE_ELIM), ("sweep", _SPARSE_SWEEP)):
+        for solve, extra in (("dense", {}), ("block", {"closure_direct_dense_max_dofs": 0})):
+            with test.subTest(mode=mode, solve=solve):
+                base = {**overrides, **extra}
+                default = step_each(base, -1, 16)
+                test.assertGreater(np.abs(default[2]).max(), 0.0)
+                _, normal, friction = step_each(base, 0, 16)
+                test.assertGreater(len(friction), 0)
+                test.assertGreater(normal.max(), 0.0)
+                np.testing.assert_array_equal(friction, 0.0)
+                for a, b in zip(step_each(base, 1, 1), step_each(base, -1, 1), strict=True):
+                    np.testing.assert_array_equal(a, b)
+                last = step_each(base, 1, 16)[2]
+                test.assertGreater(np.abs(last).max(), 0.0)
+                test.assertGreater(np.linalg.norm(last - default[2]), 5.0e-2 * np.linalg.norm(default[2]))
+                for a, b in zip(step_each(base, 16, 16), default, strict=True):
+                    np.testing.assert_array_equal(a, b)
 
 
 def test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction(test, device):
@@ -8041,6 +8122,7 @@ for _name in (
     "test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor",
     "test_sparse_direct_contact_sweep_matches_the_serial_sweep",
     "test_sparse_direct_contact_sweep_follows_the_serial_sweep_per_step",
+    "test_sparse_direct_contact_sweeps_count_late_friction_from_their_last_sweep",
     "test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction",
     "test_sparse_direct_contact_sweep_with_free_bodies_matches_the_serial_sweep",
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
