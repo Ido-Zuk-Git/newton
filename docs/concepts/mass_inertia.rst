@@ -182,8 +182,9 @@ For format-specific details, see:
   overrides geom-derived mass. With ``true``, geoms supply the inertia.
   With ``false``, a moving body needs positive mass and principal moments on
   itself or a descendant connected entirely by fixed joints. Newton checks
-  these values after applying ``boundmass`` and ``boundinertia``, even when
-  the body has no ``<inertial>`` element. Each body retains its own mass.
+  these values after applying ``boundmass``, ``boundinertia``, and
+  ``balanceinertia``, even when the body has no ``<inertial>`` element. Each
+  body retains its own mass.
   Mesh geoms use the ``inertia`` mode of their ``<mesh>`` asset:
   MuJoCo's default ``legacy`` sums absolute tetrahedron volumes, ``exact`` uses
   the signed volume, ``convex`` the convex hull (limited by ``maxhullvert`` as

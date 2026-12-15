@@ -487,6 +487,7 @@ class TestImportMjcfBasic(unittest.TestCase):
             ('boundinertia="0.02"', 'mass="1" diaginertia="-0.01 0.02 0.03"', "auto"),
             ('boundmass="0.5"', 'mass="0" diaginertia="1 1 1"', "false"),
             ('boundinertia="0.01"', 'mass="1" diaginertia="0 1 1"', "false"),
+            ('balanceinertia="true"', 'mass="2" diaginertia="0 .02 .05"', "false"),
             ('boundmass="0.5" boundinertia="0.01"', None, "false"),
         )
         for compiler, inertial, mode in cases:

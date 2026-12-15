@@ -3322,13 +3322,17 @@ def parse_mjcf(
                 I_m[2, 1] = I_m[1, 2]
 
             m = float(inertial_attrib.get("mass", "0"))
-            # Use the compiler bounds here too, before rotation can perturb a zero principal moment.
-            if (
-                require_explicit_inertia
-                and max(m, bound_mass) >= _MJ_MINVAL
-                and max(np.linalg.eigvalsh(I_m)[0], bound_inertia) >= _MJ_MINVAL
-            ):
-                bodies_with_welded_inertia.add(link)
+            # Apply compiler bounds and balanceinertia before rotation can perturb a zero principal moment.
+            if require_explicit_inertia:
+                principal_inertia = np.maximum(np.linalg.eigvalsh(I_m), bound_inertia)
+                triangle_tolerance = 8.0 * np.finfo(np.float32).eps * principal_inertia[2]
+                if (
+                    balance_inertia
+                    and principal_inertia[0] + principal_inertia[1] < principal_inertia[2] - triangle_tolerance
+                ):
+                    principal_inertia[:] = np.mean(principal_inertia)
+                if max(m, bound_mass) >= _MJ_MINVAL and principal_inertia[0] >= _MJ_MINVAL:
+                    bodies_with_welded_inertia.add(link)
 
             rot = wp.quat_to_matrix(inertial_frame.q)
             rot_np = np.array(rot).reshape(3, 3)
