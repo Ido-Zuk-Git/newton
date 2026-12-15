@@ -101,14 +101,51 @@ def warp_momentum(
     fields: list[SweepField],
     *,
     lanes: int = 32,
+    virtual_lanes: int = 1,
     iteration: str = "iteration",
     restart: str = "false",
     check_response_roundoff: bool = False,
     patch_anchors: bool = False,
 ) -> tuple[str, str]:
-    """Emit a projected sweep's gradient restart and update its impulses and affine images together."""
+    """Emit a projected sweep's gradient restart and update its impulses and affine images together.
+
+    ``virtual_lanes`` ``V > 1`` reproduces the sums of a ``lanes * V``-lane sweep on ``lanes`` lanes bit for bit: each
+    lane keeps the ``V`` partial sums of lanes ``lane + v * lanes`` of the wider sweep and folds them in its butterfly
+    order before its own ``lanes``-lane butterfly (the general sweep's world packing).
+    """
     if not enabled:
         return "", ""
+    V = virtual_lanes
+
+    def partial(name: str, v: int) -> str:
+        return f"{name}_v{v}" if v else name
+
+    def summed(count: str, guard: str, body: str) -> str:
+        """A lane-strided loop over ``i < count`` whose sums go to partial ``j % V`` (``{s}`` in ``body``)."""
+        if V == 1:
+            raise AssertionError("summed() is for virtual lanes")
+        steps = "\n".join(
+            f"""{{ const int i = i0 + {v * lanes}, j = j0 + {v};
+                    if (i < {count}{guard}) {{ {body.replace("{s}", f"_v{v}" if v else "")} }} }}"""
+            for v in range(V)
+        )
+        # The stride stays an expression: a literal 32 would read as a one-world lane stride to a later rewrite.
+        return f"for (int i0 = lane, j0 = 0; i0 < {count}; i0 += {lanes} * {V}, j0 += {V}) {{\n{steps}\n}}"
+
+    def fold(names: list[str]) -> str:
+        lines = []
+        w = V // 2
+        while w:
+            # Rounded adds, as the wider sweep's shuffled partials are: no FMA contraction into the fold.
+            lines.extend(
+                f"{partial(n, j)} = __fadd_rn({partial(n, j)}, {partial(n, j + w)});" for n in names for j in range(w)
+            )
+            w //= 2
+        return "\n".join(lines)
+
+    def declare(names: list[str]) -> str:
+        return " ".join(f"float {partial(n, v)} = 0.0f;" for n in names for v in range(1, V))
+
     declarations = ["int momentum_age = 0;"]
     anchor_load = []
     products = []
@@ -126,7 +163,18 @@ def warp_momentum(
         loop = f"for (int i = lane, j = 0; i < {field.count}; i += {lanes}, ++j)"
         if patch_anchors and field.patch_rows:
             kind, parent = field.patch_rows
-            anchor_load.append(f"""{loop} if (({kind}) == {int(PGS_CONSTRAINT_TYPE_FRICTION)}) {{
+            if V > 1:
+                anchor_load.append(
+                    summed(
+                        field.count,
+                        f" && ({kind}) == {int(PGS_CONSTRAINT_TYPE_FRICTION)}",
+                        f"""const int normal = {parent.format(row="i")};
+                if (normal >= 0 && ({parent.format(row="normal")}) >= 0)
+                    anchor_sq{{s}} += {field.value} * {field.value};""",
+                    )
+                )
+            else:
+                anchor_load.append(f"""{loop} if (({kind}) == {int(PGS_CONSTRAINT_TYPE_FRICTION)}) {{
                 const int normal = {parent.format(row="i")};
                 if (normal >= 0 && ({parent.format(row="normal")}) >= 0)
                     anchor_sq += {field.value} * {field.value};
@@ -138,7 +186,21 @@ def warp_momentum(
                     torque_correction_sq += correction * correction;
                     torque_move_sq += move * move;
                 }}"""
-            products.append(f"""{loop} {{
+            if V > 1:
+                products.append(
+                    summed(
+                        field.count,
+                        f" && ({field.movable})" if field.movable != "true" else "",
+                        f"""const float move = {field.value} - {previous};
+                const float correction = move - {extrap};
+                dot{{s}} += correction * {extrap};
+                correction_sq{{s}} += correction * correction;
+                lookahead_sq{{s}} += {extrap} * {extrap};
+                {torque_progress.replace("_sq +=", "_sq{s} +=")}""",
+                    )
+                )
+            else:
+                products.append(f"""{loop} {{
                 {f"if (!({field.movable})) continue;" if field.movable != "true" else ""}
                 const float move = {field.value} - {previous};
                 const float correction = move - {extrap};
@@ -168,8 +230,11 @@ def warp_momentum(
     declarations.append("float anchor_sq = 0.0f;" if anchor_load else "constexpr float anchor_sq = 0.0f;")
     seed = ""
     if anchor_load:
+        loads = chr(10).join(anchor_load)
+        if V > 1:
+            loads = f"{declare(['anchor_sq'])}\n{loads}\n{fold(['anchor_sq'])}"
         seed = f"""if ({iteration} == 0) {{
-            {chr(10).join(anchor_load)}
+            {loads}
             for (int d = {lanes // 2}; d; d >>= 1)
                 anchor_sq += __shfl_xor_sync(MASK, anchor_sq, d, {lanes});
         }}"""
@@ -177,6 +242,9 @@ def warp_momentum(
     if any(field.torque for field in fields):
         metrics.extend(("torque_correction_sq", "torque_move_sq"))
     reductions = "\n".join(f"{name} += __shfl_xor_sync(MASK, {name}, d, {lanes});" for name in metrics)
+    product_sums = chr(10).join(products)
+    if V > 1:
+        product_sums = f"{declare(metrics)}\n{product_sums}\n{fold(metrics)}"
     step = f"""
         {"bool reapply_impulses = false;" if check_response_roundoff else ""}
         float beta = 0.0f;
@@ -185,7 +253,7 @@ def warp_momentum(
             float dot = 0.0f, correction_sq = 0.0f, lookahead_sq = 0.0f;
             float torque_correction_sq = 0.0f, torque_move_sq = 0.0f;
             if (momentum_age > 1) {{
-                {chr(10).join(products)}
+                {product_sums}
                 for (int d = {lanes // 2}; d; d >>= 1) {{ {reductions} }}
             }}
             // In a redundant system the impulses can still move in a null direction
@@ -3526,6 +3594,7 @@ def hinv_jt_articulated_body(
     max_constraints: int,
     rows_launch: int,
     write_world: int,
+    row0: int,
     # outputs
     scratch: wp.array3d[wp.spatial_vector],
     Y_group: wp.array3d[float],
@@ -3534,8 +3603,9 @@ def hinv_jt_articulated_body(
 ):
     """Compute the row responses ``Y = H^-1 J^T``.
 
-    ``rows_launch`` threads per articulation each solve the rows ``lane, lane + rows_launch, ...``
-    below the world's row count, so the launch is sized by the GPU rather than by the row capacity.
+    ``rows_launch`` threads per articulation each solve the rows ``row0 + lane, row0 + lane + rows_launch, ...``
+    below the world's row count, so the launch is sized by the GPU rather than by the row capacity. ``row0``: first
+    stored row (the direct solve's row offset; 0 otherwise).
     """
     tid = wp.tid()
     idx = tid // rows_launch
@@ -3547,7 +3617,7 @@ def hinv_jt_articulated_body(
     end = articulation_joint_end[art]
     dof0 = articulation_dof_start[art]
     offset = articulation_world_dof_offset[art]
-    for row in range(lane, count, rows_launch):
+    for row in range(row0 + lane, count, rows_launch):
         _articulated_body_solve(
             idx,
             row,
@@ -9643,10 +9713,14 @@ def apply_world_impulses_to_velocity(
     max_world_dofs: int,
     Y_world: wp.array3d[float],
     world_impulses: wp.array2d[float],
+    row0: int,
     # in/out
     velocity: wp.array[float],
 ):
-    """Add the velocity ``Y lambda`` of the seeded dense impulses to the world velocity."""
+    """Add the velocity ``Y lambda`` of the seeded dense impulses to the world velocity.
+
+    Rows below ``row0`` (the direct solve's unstored factored rows, which carry no seeded impulse) are skipped.
+    """
     tid = wp.tid()
     world = tid // max_world_dofs
     d = tid - world * max_world_dofs
@@ -9654,7 +9728,7 @@ def apply_world_impulses_to_velocity(
     if global_dof < 0:
         return
     delta_v = float(0.0)
-    for i in range(world_constraint_count[world]):
+    for i in range(row0, world_constraint_count[world]):
         delta_v += Y_world[world, i, d] * world_impulses[world, i]
     velocity[global_dof] += delta_v
 
@@ -9755,12 +9829,14 @@ def diag_from_JY_par_art(
     n_dofs: int,
     max_constraints: int,
     n_arts: int,
+    row0: int,
     # output
     world_diag: wp.array2d[float],
 ):
     """Compute diagonal of Delassus from J and Y without assembling the full matrix.
 
-    diag[w,c] += sum_k J[idx,c,k] * Y[idx,c,k]. Thread dim: n_arts * max_constraints.
+    diag[w,c] += sum_k J[idx,c,k] * Y[idx,c,k]. Thread dim: n_arts * max_constraints. Rows below ``row0`` (the
+    direct solve's unstored factored rows) are skipped.
     """
     tid = wp.tid()
     c = tid % max_constraints
@@ -9769,7 +9845,7 @@ def diag_from_JY_par_art(
         return
     art = group_to_art[idx]
     world = art_to_world[art]
-    if c >= world_constraint_count[world]:
+    if c >= world_constraint_count[world] or c < row0:
         return
     val = float(0.0)
     for k in range(n_dofs):
@@ -9847,10 +9923,14 @@ def diag_from_JY_world(
     J_world: wp.array3d[float],
     Y_world: wp.array3d[float],
     max_constraints: int,
+    row0: int,
     # output
     world_diag: wp.array2d[float],
 ):
-    """Compute the matrix-free Delassus diagonal from world-indexed J/Y buffers."""
+    """Compute the matrix-free Delassus diagonal from world-indexed J/Y buffers.
+
+    Rows below ``row0`` (the direct solve's unstored factored rows, whose J and Y are zero) get a zero diagonal.
+    """
     tid = wp.tid()
     row = tid % max_constraints
     world = tid // max_constraints
@@ -9858,6 +9938,9 @@ def diag_from_JY_world(
         return
     # Local owners compute their response diagonals in their fused solve.
     if local_solve_owner[world] != PGS_LOCAL_SOLVE_OWNER_GENERAL:
+        return
+    if row < row0:
+        world_diag[world, row] = 0.0
         return
 
     value = float(0.0)
@@ -11274,6 +11357,7 @@ def hinv_jt_par_row(
     max_constraints: int,
     n_arts: int,
     write_world: int,
+    row0: int,
     # Output: Y = H^-1 * J^T [n_arts_of_size, max_constraints, n_dofs]
     Y_group: wp.array3d[float],
     J_world: wp.array3d[float],
@@ -11309,8 +11393,8 @@ def hinv_jt_par_row(
     world = art_to_world[art]
     n_constraints = world_constraint_count[world]
 
-    # Early exit if this constraint is beyond the actual count
-    if c >= n_constraints:
+    # Early exit if this constraint is beyond the actual count (or below the first stored row)
+    if c >= n_constraints or c < row0:
         return
 
     # ----------------------------------------------------------------
@@ -11574,6 +11658,7 @@ def hinv_jt_diagonal(
     max_constraints: int,
     n_arts: int,
     write_world: int,
+    row0: int,
     # outputs
     Y_group: wp.array3d[float],
     J_world: wp.array3d[float],
@@ -11581,7 +11666,7 @@ def hinv_jt_diagonal(
 ):
     """Compute ``Y = H^-1 J^T`` for a diagonal factor, one thread per row.
 
-    The same outputs and division order as :func:`hinv_jt_par_row`, without its
+    The same outputs and division order as :func:`hinv_jt_par_row` (and its ``row0``), without its
     triangular substitutions.
     """
     tid = wp.tid()
@@ -11591,7 +11676,7 @@ def hinv_jt_diagonal(
         return
     art = group_to_art[idx]
     world = art_to_world[art]
-    if c >= world_constraint_count[world]:
+    if c >= world_constraint_count[world] or c < row0:
         return
     dof_offset = int(0)
     if write_world != 0:
