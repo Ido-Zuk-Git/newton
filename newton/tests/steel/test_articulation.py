@@ -5900,6 +5900,55 @@ def test_sparse_direct_closure_solve_matches_the_serial_sweep(test, device):
     np.testing.assert_array_equal(again.joint_qd.numpy(), sparse.joint_qd.numpy())
 
 
+def _ladder_kick_gaps(device, steps, kick, **solver_kwargs):
+    """Kick the closure ladder (two worlds) to random joint speeds up to ``kick`` [rad/s or m/s] and step it.
+
+    Returns the largest float64 closure gap [m] after every step and the final state.
+    """
+    model = _build_closure_ladder(device, offsets=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    with kernel_overrides(_SPARSE_DIRECT):
+        solver = SolverSteel(model, iterations=2, update_mass_matrix_interval=1, **solver_kwargs)
+    state_0, state_1 = model.state(), model.state()
+    state_0.joint_qd.assign(np.random.default_rng(3).uniform(-kick, kick, model.joint_dof_count).astype(np.float32))
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    gaps = []
+    for _ in range(steps):
+        solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+        state_0, state_1 = state_1, state_0
+        gaps.append(_float64_closure_gaps(model, state_0.joint_q.numpy()).max())
+    return np.array(gaps), state_0
+
+
+def test_sparse_direct_closure_position_projection_is_opt_in(test, device):
+    """The closure position projection is off by default and needs the sparse direct closure solve."""
+    model = _build_closure_ladder(device, offsets=[(0.0, 0.0, 0.0)])
+    test.assertFalse(SolverSteel(model).closure_position_projection)
+    with test.assertRaisesRegex(ValueError, "closure_position_projection"):
+        SolverSteel(model, closure_position_projection=True)
+    with kernel_overrides(_SPARSE_DIRECT):
+        solver = SolverSteel(model)
+    test.assertIsNone(solver._closure_projection)
+
+
+def test_sparse_direct_closure_position_projection_closes_the_gap_a_kick_opens(test, device):
+    """After a kick, the post-step projection removes the closure drift the step adds within itself.
+
+    Joint speeds up to 6 rad/s at 60 Hz turn links by about 0.1 rad per step; Baumgarte stabilization corrects the
+    gap that opens along the arc only on the next step, so every step ends with a gap of about ``(omega dt)^2`` times
+    the link length. The projection evaluates that gap at the integrated pose and removes it through the step's closure
+    factor. It leaves joint velocities alone, so the motion it settles into keeps the same speeds.
+    """
+    plain, plain_state = _ladder_kick_gaps(device, steps=8, kick=6.0)
+    projected, state = _ladder_kick_gaps(device, steps=8, kick=6.0, closure_position_projection=True)
+    test.assertTrue(np.all(np.isfinite(state.joint_q.numpy())))
+    test.assertTrue(np.all(np.isfinite(state.joint_qd.numpy())))
+    test.assertGreater(plain.max(), 1.0e-4)
+    test.assertLess(projected.max(), 0.1 * plain.max())
+    speed, plain_speed = np.linalg.norm(state.joint_qd.numpy()), np.linalg.norm(plain_state.joint_qd.numpy())
+    test.assertLess(abs(speed - plain_speed), 0.1 * plain_speed)
+
+
 def test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve(test, device):
     """The sparse direct solve steps alike on the Cholesky and the articulated-body mass solves.
 
@@ -9190,6 +9239,8 @@ for _name in (
     "test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants",
     "test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts",
     "test_packed_contact_sweep_sizes_shared_memory_from_the_device",
+    "test_sparse_direct_closure_position_projection_is_opt_in",
+    "test_sparse_direct_closure_position_projection_closes_the_gap_a_kick_opens",
 ):
     add_function_test(TestSteelSparseDirectClosureSolve, _name, globals()[_name], devices=get_cuda_test_devices())
 
@@ -9217,6 +9268,7 @@ for _name in (
     "test_sparse_direct_sweep_row_offset_matches_the_full_layout",
     "test_sparse_direct_sweep_row_offset_keeps_disabled_factored_rows_in_place",
     "test_sparse_direct_default_pivot_floor_follows_eps",
+    "test_sparse_direct_closure_position_projection_closes_the_gap_a_kick_opens",
 ):
     add_function_test(
         TestSteelSparseDirectClosureSolve,
