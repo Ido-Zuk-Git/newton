@@ -9253,11 +9253,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_slots_needed = wp.zeros((max_contacts,), dtype=wp.int32, device=device)
         # Friction patches own their history, independently of collision contact matching.
         # Row builders read a zero anchor displacement when patches are off (and no per-contact displacements).
+        patch_vmm = bool(
+            self._virtual_memory_buffers
+            and self._friction_anchors_enabled
+            and max_contacts >= 393216
+            and _vmm.is_vmm_supported(device)
+        )
         self._friction_patches = _FrictionPatchState(
             model,
             max_contacts,
             self._friction_anchors_enabled,
-            wp.zeros(max_contacts if self._friction_anchors_enabled else 1, dtype=wp.vec2, device=device),
+            None if patch_vmm else wp.zeros(max_contacts if self._friction_anchors_enabled else 1, dtype=wp.vec2, device=device),
+            virtual_memory=patch_vmm,
         )
         if self._contact_warmstart:
             # Previous step's first row of each (sorted) contact per row family, and its normal.
@@ -9429,6 +9436,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._vmm_mf_demand = wp.zeros((1,), dtype=wp.int32, device=device)
             self._vmm_mf_sticky_demand = wp.zeros((1,), dtype=wp.int32, device=device)
             self._vmm_mf_sticky_overflow = wp.zeros((1,), dtype=wp.int32, device=device)
+            self._vmm_pinned_demand = _vmm.CudaPinnedInt32(1, device)
             vlim_extra = np.zeros(worlds, dtype=np.int32)
             if self._has_rigid_body_velocity_limits and self._free_rigid_body_count > 0:
                 fb_idx = self._free_rigid_body_indices.numpy()
@@ -9519,37 +9527,53 @@ class SolverSteel(SolverBase, CouplingInterface):
     def virtual_memory_stats(self) -> dict[str, int | bool | str]:
         """Return virtual/physical memory statistics (Policy B ``sticky_demand_mf`` records actual slot demand)."""
         group = self._vmm_mf_group
+        patch_stats = self._friction_patches.vmm_stats() if self._friction_patches is not None else {}
+        mf_virt = int(group.virtual_bytes) if group is not None else 0
+        mf_res = int(group.resident_bytes) if group is not None else 0
+        patch_virt = int(patch_stats.get("patch_virtual_bytes", 0))
+        patch_res = int(patch_stats.get("patch_resident_bytes", 0))
         sticky_demand = int(self._vmm_mf_sticky_demand.numpy()[0]) if self._vmm_mf_sticky_demand is not None else 0
         sticky_overflow = (
             bool(self._vmm_mf_sticky_overflow.numpy()[0]) if self._vmm_mf_sticky_overflow is not None else False
         )
         return {
-            "enabled": bool(self._vmm_mf_enabled),
+            "enabled": bool(self._vmm_mf_enabled or patch_stats.get("patch_vmm_enabled", False)),
             "growth_policy": self._virtual_memory_growth,
-            "virtual_bytes": int(group.virtual_bytes) if group is not None else 0,
-            "resident_bytes": int(group.resident_bytes) if group is not None else 0,
+            "virtual_bytes": mf_virt + patch_virt,
+            "resident_bytes": mf_res + patch_res,
+            "mf_virtual_bytes": mf_virt,
+            "mf_resident_bytes": mf_res,
             "mapped_mf_rows": int(self._vmm_mapped_mf_rows),
             "max_mf_rows": int(self._free_body_constraint_max),
             "sticky_demand_mf": sticky_demand,
             "sticky_overflow_mf": sticky_overflow,
+            **patch_stats,
         }
 
     def ensure_virtual_memory_rows(self, *, mf_rows: int | None = None, full: bool = False) -> int:
         """Ensure at least ``mf_rows`` (or full virtual capacity when ``full=True``) are mapped."""
-        if not self._vmm_mf_enabled or self._vmm_mf_group is None:
-            return 0
         if self._vmm_closed:
             raise RuntimeError("Cannot grow virtual memory on a closed SolverSteel.")
         if self._vmm_is_stream_capturing():
             raise RuntimeError("Cannot mutate CUDA VMM mappings during stream capture.")
+        delta = 0
+        if full and self._friction_patches is not None and self._friction_patches._vmm_enabled:
+            prev_res = self._friction_patches.vmm_stats()["patch_resident_bytes"]
+            self._friction_patches.ensure_capacity(
+                self._friction_patches.capacity,
+                consumer_streams=self._vmm_consumer_streams(),
+            )
+            delta += self._friction_patches.vmm_stats()["patch_resident_bytes"] - prev_res
+        if not self._vmm_mf_enabled or self._vmm_mf_group is None:
+            return delta
         target = self._free_body_constraint_max if full else int(mf_rows or 0)
         target = min(self._free_body_constraint_max, target)
         if target <= self._vmm_mapped_mf_rows:
-            return 0
+            return delta
         block = self._virtual_memory_row_block
         aligned = min(self._free_body_constraint_max, ((target + block - 1) // block) * block)
         stream = wp.get_stream(self.model.device)
-        delta = self._vmm_mf_group.ensure_mapped_elements(
+        delta += self._vmm_mf_group.ensure_mapped_elements(
             self._world_count * aligned,
             stream=stream,
             consumer_streams=self._vmm_consumer_streams(),
@@ -9563,7 +9587,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             return False
         if self._vmm_mf_sticky_demand is None or self._vmm_is_stream_capturing():
             return False
-        demand = int(self._vmm_mf_sticky_demand.numpy()[0])
+        demand = (
+            self._vmm_pinned_demand.read_from_device(self._vmm_mf_sticky_demand)[0]
+            if getattr(self, "_vmm_pinned_demand", None) is not None
+            else int(self._vmm_mf_sticky_demand.numpy()[0])
+        )
         if demand <= self._vmm_mapped_mf_rows:
             return False
         self.ensure_virtual_memory_rows(mf_rows=demand)
@@ -9595,16 +9623,38 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._vmm_mf_demand],
             device=self.model.device,
         )
-        demand = int(self._vmm_mf_demand.numpy()[0])
+        demand = (
+            self._vmm_pinned_demand.read_from_device(self._vmm_mf_demand)[0]
+            if getattr(self, "_vmm_pinned_demand", None) is not None
+            else int(self._vmm_mf_demand.numpy()[0])
+        )
         if demand > self._vmm_mapped_mf_rows:
             self.ensure_virtual_memory_rows(mf_rows=demand)
 
     def close(self) -> None:
         """Release any CUDA VMM mappings owned by this solver after quiescing streams."""
         self._vmm_closed = True
+        first_err: Exception | None = None
+        streams = self._vmm_consumer_streams()
+        pinned = getattr(self, "_vmm_pinned_demand", None)
+        if pinned is not None:
+            pinned.close()
+            self._vmm_pinned_demand = None
         if self._vmm_mf_group is not None:
-            self._vmm_mf_group.close(streams=self._vmm_consumer_streams())
-            self._vmm_mf_group = None
+            try:
+                self._vmm_mf_group.close(streams=streams)
+                self._vmm_mf_group = None
+            except Exception as exc:
+                first_err = exc
+        fp = getattr(self, "_friction_patches", None)
+        if fp is not None:
+            try:
+                fp.close(streams=streams)
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
 
     def _init_tiled_kernels(self, model):
         """Resolve size-specialized Warp kernels once for this solver shape."""

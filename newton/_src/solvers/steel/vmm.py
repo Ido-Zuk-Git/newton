@@ -62,6 +62,13 @@ def _load_libcuda():
                 "cuMemUnmap",
                 "cuMemRelease",
                 "cuMemsetD8Async",
+                "cuMemHostAlloc",
+                "cuMemFreeHost",
+                "cuMemcpyDtoHAsync_v2",
+                "cuEventCreate",
+                "cuEventDestroy_v2",
+                "cuEventRecord",
+                "cuEventSynchronize",
             ):
                 getattr(lib, sym)
             return lib
@@ -437,6 +444,71 @@ class CudaVmmBufferGroup:
                     first_err = exc
         if first_err is not None and not best_effort:
             raise first_err
+
+
+class CudaPinnedInt32:
+    """Pinned host int32 buffer for low-latency D2H demand readback without NumPy/Warp allocation."""
+
+    def __init__(self, count: int, device: wp.Device):
+        self._lib = _load_libcuda()
+        if self._lib is None:
+            raise RuntimeError("CUDA driver library unavailable for CudaPinnedInt32.")
+        self.device = device
+        self.count = int(count)
+        self._nbytes = self.count * 4
+        self._ptr = ctypes.c_void_p(0)
+        self._event = ctypes.c_void_p(0)
+        self._closed = False
+        with wp.ScopedDevice(device):
+            _cu_check(
+                self._lib.cuMemHostAlloc(ctypes.byref(self._ptr), ctypes.c_size_t(self._nbytes), ctypes.c_uint(0)),
+                "cuMemHostAlloc",
+            )
+            # CU_EVENT_DISABLE_TIMING = 0x2 for minimal overhead.
+            rc = self._lib.cuEventCreate(ctypes.byref(self._event), ctypes.c_uint(0x2))
+            if rc != 0:
+                self._lib.cuMemFreeHost(self._ptr)
+                self._ptr = ctypes.c_void_p(0)
+                _cu_check(rc, "cuEventCreate")
+        self._arr = (ctypes.c_int32 * self.count).from_address(int(self._ptr.value))
+
+    def read_from_device(self, dev_arr: wp.array, *, stream: wp.Stream | None = None) -> tuple[int, ...]:
+        """Copy ``count`` int32 values from ``dev_arr`` asynchronously on ``stream`` and wait on an event."""
+        if self._closed:
+            raise RuntimeError("Cannot read into a closed CudaPinnedInt32.")
+        st = stream if stream is not None else wp.get_stream(self.device)
+        st_ptr = ctypes.c_void_p(int(st.cuda_stream))
+        with wp.ScopedDevice(self.device):
+            _cu_check(
+                self._lib.cuMemcpyDtoHAsync_v2(
+                    self._ptr,
+                    ctypes.c_uint64(int(dev_arr.ptr)),
+                    ctypes.c_size_t(self._nbytes),
+                    st_ptr,
+                ),
+                "cuMemcpyDtoHAsync_v2",
+            )
+            _cu_check(self._lib.cuEventRecord(self._event, st_ptr), "cuEventRecord")
+            _cu_check(self._lib.cuEventSynchronize(self._event), "cuEventSynchronize")
+        return tuple(int(self._arr[i]) for i in range(self.count))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with wp.ScopedDevice(self.device):
+            if self._event.value:
+                self._lib.cuEventDestroy_v2(self._event)
+                self._event = ctypes.c_void_p(0)
+            if self._ptr.value:
+                self._lib.cuMemFreeHost(self._ptr)
+                self._ptr = ctypes.c_void_p(0)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def _make_alloc_prop(ordinal: int) -> _CUmemAllocationProp:
