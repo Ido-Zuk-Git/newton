@@ -387,9 +387,9 @@ def ds_sweep_count_velocity_limit_violations(
     """Count the worlds whose joint velocity limits still fail after the sweep (``status[7]``).
 
     A velocity-limit row fails when ``J v + rhs < -tol rhs`` (``rhs`` is its bound), a fused drive clamp when
-    ``|J v| > (1 + tol) qdot_max``. The limits are stateless projections; with the closures already solved they act
-    only along the mechanism's free motion, so they cannot hold where the closures' own correction needs a faster
-    joint rate (a large closure gap): the projections then undo each other.
+    ``|J v| > (1 + tol) qdot_max``. With the closures already solved the limits act only along the mechanism's free
+    motion, so they cannot hold where the closures' own correction needs a faster joint rate (a large closure gap):
+    the projections then undo each other.
     """
     world = wp.tid()
     count = wp.min(constraint_count[world], max_constraints)
