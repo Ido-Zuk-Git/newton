@@ -21,7 +21,9 @@ and each world runs one thread block that keeps its whole factor in shared memor
   left-looking supernodal Cholesky level by level of the supernodal elimination tree (a warp per supernode; the
   whole block on single-supernode levels, such as the dense root separator). A world whose factor meets a pivot at
   or below ``closure_direct_pivot_floor * K_jj`` (a nearly singular ``K`` that float32 cannot factor, such as a
-  scissor linkage at its flat pose) is factored once more with ``closure_direct_pivot_shift * diag(K)`` added.
+  scissor linkage at its flat pose) is factored once more with ``closure_direct_pivot_shift * diag(K)`` added. The
+  weights put about ``H_jj / eps`` on ``K``'s diagonal, so a sound factor's pivots along the mechanism's free motion
+  are ``O(eps)`` of ``K_jj``; the default floor is ``1e-4 * min(1, eps / 1e-3)``.
   (4) Forward/backward solves and refinements. (5) ``v`` and the impulses.
 
 With ``closure_direct_contacts="elim"`` the same block then forms each contact row's response ``Y = K^-1 J^T``
