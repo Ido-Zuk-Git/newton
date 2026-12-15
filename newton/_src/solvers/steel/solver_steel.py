@@ -323,6 +323,7 @@ from .kernels import (
     solve_diagonal_mass,
     solve_propagation_tree_dynamics,
     stash_body_velocities,
+    store_mimic_coupling_inputs,
     store_propagation_connect_impulses,
     subtract_arrays,
     trisolve_loop,
@@ -5375,6 +5376,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # The mimic rows read these every step; follow arrays replaced on the model.
                 self._equality_enabled = self.model.mujoco.equality_constraint_enabled
                 self._equality_polycoef = self.model.mujoco.equality_constraint_polycoef
+            if self._mimic_count and self.model.joint_mimic_coeffs is not None:
+                self._joint_mimic_coeffs = self.model.joint_mimic_coeffs
         self._coupling_history_snapshot_pending = False
         self._coupling_history_restore_pending = False
         if self._sleeping is not None:
@@ -6708,7 +6711,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     name,
                     wp.array(word, dtype=int, device=device),
                     wp.array(word_member, dtype=int, device=device),
-                    wp.empty(word.shape[0], dtype=wp.int32, device=device),
+                    wp.zeros(word.shape[0], dtype=wp.int32, device=device),
+                    source.size,
                 )
             )
         self._mimic_coupling_changed = wp.zeros(max(member_count, 1), dtype=int, device=device)
@@ -6721,26 +6725,41 @@ class SolverSteel(SolverBase, CouplingInterface):
             return self.model.mujoco.equality_constraint_polycoef
         return getattr(self.model, name)
 
+    def _mimic_coupling_words(self, name: str, size: int) -> tuple[wp.array, wp.array]:
+        """Return an input of the mimic row coupling as contiguous 32-bit words, and the array that owns them."""
+        source = self._mimic_coupling_source(name)
+        if source.size != size:
+            raise ValueError(f"SolverSteel: model {name} has {source.size} entries, not {size}; reconstruct the solver")
+        if not source.is_contiguous:
+            contiguous = wp.empty(source.shape, dtype=source.dtype, device=source.device)
+            wp.copy(contiguous, source)
+            source = contiguous
+        return _int32_words(source), source
+
     def _update_mimic_coupling(self, flags: int | None = None) -> None:
         """Recount the coupling of the articulations whose inputs of ``D`` changed, and rewrite the world flags.
 
-        ``flags`` selects the notified inputs to compare on the device; ``None`` compares and recounts every one.
+        ``flags`` selects the notified inputs to compare on the device; ``None`` recounts every articulation.
         """
         model = self.model
-        self._mimic_coupling_changed.zero_()
-        for input_flags, name, word, member, previous in self._mimic_coupling_compare:
-            if flags is None or flags & input_flags:
-                wp.launch(
-                    compare_mimic_coupling_inputs,
-                    word.shape[0],
-                    inputs=[_int32_words(self._mimic_coupling_source(name)), word, member],
-                    outputs=[previous, self._mimic_coupling_changed],
-                    device=model.device,
-                )
+        member_count = len(self._mimic_coupling_arts)
+        changed = self._mimic_coupling_changed
         if flags is None:
-            members = np.arange(len(self._mimic_coupling_arts))
+            members = np.arange(member_count)
         else:
-            members = np.flatnonzero(self._mimic_coupling_changed.numpy()[: len(self._mimic_coupling_arts)])
+            changed.zero_()
+            sources = []
+            for input_flags, name, word, member, previous, size in self._mimic_coupling_compare:
+                if flags & input_flags:
+                    sources.append(self._mimic_coupling_words(name, size))
+                    wp.launch(
+                        compare_mimic_coupling_inputs,
+                        word.shape[0],
+                        inputs=[sources[-1][0], word, member, previous],
+                        outputs=[changed],
+                        device=model.device,
+                    )
+            members = np.flatnonzero(changed.numpy()[:member_count])
             if members.size == 0:
                 return
         equality, owner = self._mimic_equality_np, self._mimic_owner_np
@@ -6773,6 +6792,20 @@ class SolverSteel(SolverBase, CouplingInterface):
             star_worlds = np.zeros(max(self._world_count, 1), dtype=np.int32)
             star_worlds[self._mimic_row_world_np[coupled]] = 1
             self._world_symmetric_momentum.assign(star_worlds)
+        # The recount read every current input of these articulations, notified or not; compare against those next.
+        recounted = np.zeros(member_count, dtype=np.int32)
+        recounted[members] = 1
+        changed.assign(recounted)
+        sources = [self._mimic_coupling_words(name, size) for _, name, _, _, _, size in self._mimic_coupling_compare]
+        for (_, _, word, member, previous, _), (words, _) in zip(self._mimic_coupling_compare, sources, strict=True):
+            wp.launch(
+                store_mimic_coupling_inputs,
+                word.shape[0],
+                inputs=[words, word, member, changed],
+                outputs=[previous],
+                device=model.device,
+            )
+        wp.synchronize_device(model.device)
 
     def _mimic_coupling_weights(
         self, model, coefficient: np.ndarray, members: np.ndarray

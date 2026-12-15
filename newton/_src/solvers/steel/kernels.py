@@ -5838,16 +5838,29 @@ def compare_mimic_coupling_inputs(
     source: wp.array[wp.int32],
     source_word: wp.array[int],
     member: wp.array[int],
-    # outputs
     previous: wp.array[wp.int32],
+    # outputs
     changed: wp.array[int],
 ):
-    """Mark the coupled articulations whose gathered input words changed bitwise, and store the new words."""
+    """Mark the coupled articulations whose input words differ bitwise from those of their last count."""
     i = wp.tid()
-    word = source[source_word[i]]
-    if word != previous[i]:
-        changed[member[i]] = 1
-        previous[i] = word
+    if source[source_word[i]] != previous[i]:
+        wp.atomic_max(changed, member[i], 1)
+
+
+@wp.kernel(enable_backward=False)
+def store_mimic_coupling_inputs(
+    source: wp.array[wp.int32],
+    source_word: wp.array[int],
+    member: wp.array[int],
+    recounted: wp.array[int],
+    # outputs
+    previous: wp.array[wp.int32],
+):
+    """Keep the input words of the recounted articulations for the next comparison."""
+    i = wp.tid()
+    if recounted[member[i]] != 0:
+        previous[i] = source[source_word[i]]
 
 
 @wp.kernel(enable_backward=False)

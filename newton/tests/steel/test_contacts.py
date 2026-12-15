@@ -5194,6 +5194,69 @@ def test_nesterov_momentum_mimic_coupling_compares_the_notified_inputs(test, dev
     test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0, 1])
 
 
+def test_nesterov_momentum_mimic_coupling_matches_a_fresh_solver_after_edits(test, device):
+    """After notified edits, reverts and replaced arrays, the counts and rows match a solver built on the edited model."""
+    model = _light_leader_mimic_star_worlds(device, 3)
+    model.joint_armature.zero_()
+    solver = SolverSteel(model, iterations=8, nesterov_momentum=True)
+    flags = newton.ModelFlags
+
+    def check(expected: list[int]):
+        fresh = SolverSteel(model, iterations=8, nesterov_momentum=True)
+        test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), expected)
+        test.assertEqual(fresh._world_symmetric_momentum.numpy().tolist(), expected)
+        np.testing.assert_array_equal(solver._mimic_row_coupling_np, fresh._mimic_row_coupling_np)
+        return fresh
+
+    check([1, 1, 1])
+    # A body inertial recount of world 0 also reads its unnotified armature edit; the armature notification of the
+    # revert must still see it.
+    armature = model.joint_armature.numpy()
+    armature[0] = 50.0
+    model.joint_armature.assign(armature)
+    mass, inv_mass = model.body_mass.numpy(), model.body_inv_mass.numpy()
+    mass[1], inv_mass[1] = 1.1, 1.0 / 1.1
+    model.body_mass.assign(mass)
+    model.body_inv_mass.assign(inv_mass)
+    solver.notify_model_changed(flags.BODY_INERTIAL_PROPERTIES)
+    check([0, 1, 1])
+    armature[0] = 0.0
+    model.joint_armature.assign(armature)
+    solver.notify_model_changed(flags.JOINT_DOF_INERTIAL_PROPERTIES)
+    check([1, 1, 1])
+
+    # A strided replacement array: load world 2's leader.
+    backing = wp.zeros(2 * model.joint_dof_count, dtype=float, device=device)
+    model.joint_armature = backing[::2]
+    solver.notify_model_changed(flags.JOINT_DOF_INERTIAL_PROPERTIES)
+    values = backing.numpy()
+    values[2 * 8] = 50.0
+    backing.assign(values)
+    solver.notify_model_changed(flags.JOINT_DOF_INERTIAL_PROPERTIES)
+    check([1, 1, 0])
+
+    # A replaced coefficient array reaches the count and the rows of the solve.
+    coefficients = wp.clone(model.joint_mimic_coeffs)
+    values = coefficients.numpy()
+    values[1:4, 1] = 0.0
+    coefficients.assign(values)
+    model.joint_mimic_coeffs = coefficients
+    solver.notify_model_changed(flags.CONSTRAINT_PROPERTIES)
+    fresh = check([0, 1, 0])
+    trajectories = []
+    for stepper in (solver, fresh):
+        s0, s1 = model.state(), model.state()
+        s0.joint_qd.assign(np.full(model.joint_dof_count, 4.8333, dtype=np.float32))
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        control = model.control()
+        control.joint_f.assign(np.tile(np.array([0.0, -145.0, 140.0, 5.0], dtype=np.float32), 3))
+        for _ in range(8):
+            stepper.step(s0, s1, control, None, 1.0 / 60.0)
+            s0, s1 = s1, s0
+        trajectories.append(s0.joint_qd.numpy())
+    np.testing.assert_allclose(trajectories[0], trajectories[1], rtol=1.0e-5, atol=1.0e-5)
+
+
 def test_nesterov_momentum_mimic_star_is_per_world(test, device):
     """A mimic star in one world must not change an independent chain world's numerical result."""
     inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
@@ -5500,6 +5563,7 @@ for _name in (
     "test_nesterov_momentum_mimic_coupling_follows_notified_inertia",
     "test_nesterov_momentum_mimic_coupling_recounts_only_edited_articulations",
     "test_nesterov_momentum_mimic_coupling_compares_the_notified_inputs",
+    "test_nesterov_momentum_mimic_coupling_matches_a_fresh_solver_after_edits",
     "test_nesterov_momentum_mimic_star_is_per_world",
     "test_nesterov_momentum_tracks_runtime_equality_enabled",
     "test_nesterov_momentum_deferred_rebuild_cadence_is_per_world",
