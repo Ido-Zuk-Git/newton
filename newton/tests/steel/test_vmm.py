@@ -827,7 +827,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             parent = -1
             arm_joints = []
             for k in range(8):
-                b = tmpl.add_body(xform=wp.transform((arm_x, 0.0, 0.09 + 0.08 * k), wp.quat_identity()))
+                b = tmpl.add_link(xform=wp.transform((arm_x, 0.0, 0.09 + 0.08 * k), wp.quat_identity()))
                 tmpl.add_shape_box(b, hx=0.06, hy=0.06, hz=0.04)
                 j = tmpl.add_joint_revolute(
                     parent=parent,
@@ -918,7 +918,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 parent = -1
                 arm_joints = []
                 for k in range(8):
-                    b = tmpl.add_body(xform=wp.transform((bx, 0.0, 0.1 + 0.12 * k), wp.quat_identity()))
+                    b = tmpl.add_link(xform=wp.transform((bx, 0.0, 0.1 + 0.12 * k), wp.quat_identity()))
                     if k == 0:
                         tmpl.add_shape_box(
                             b,
@@ -975,7 +975,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         parent = -1
         big_joints = []
         for k in range(130):
-            b = tmpl_big.add_body(xform=wp.transform((0.0, 0.0, 0.1 + 0.02 * k), wp.quat_identity()))
+            b = tmpl_big.add_link(xform=wp.transform((0.0, 0.0, 0.1 + 0.02 * k), wp.quat_identity()))
             tmpl_big.add_shape_box(b, hx=0.01, hy=0.01, hz=0.008)
             j = tmpl_big.add_joint_revolute(
                 parent=parent,
@@ -987,7 +987,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             big_joints.append(j)
             parent = b
         tmpl_big.add_articulation(big_joints)
-        b2 = tmpl_big.add_body(xform=wp.transform((0.5, 0.0, 0.1), wp.quat_identity()))
+        b2 = tmpl_big.add_link(xform=wp.transform((0.5, 0.0, 0.1), wp.quat_identity()))
         tmpl_big.add_shape_box(b2, hx=0.05, hy=0.05, hz=0.05)
         j2 = tmpl_big.add_joint_revolute(
             parent=-1,
