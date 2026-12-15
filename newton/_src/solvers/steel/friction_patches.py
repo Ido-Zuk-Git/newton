@@ -1690,9 +1690,11 @@ class _FrictionPatchState:
                 setattr(owner, attr, buf.view((pair_cap,), dtype))
             else:
                 setattr(owner, attr, buf.view((target * mult,), dtype))
-        # Initialize newly exposed key slots to the radix-sort sentinel (0x7FFFFFFFFFFFFFFF).
+        # Initialize [old_cap, 2 * target) of keys to the radix-sort sentinel (0x7FFFFFFFFFFFFFFF):
+        # [old_cap, 2 * old_cap) held the previous step's radix-sort ping-pong scratch and [2 * old_cap, 2 * target)
+        # are the newly exposed tail slots; [0, old_cap) preserves the carried sorted keys.
         for buf, mult in self._vmm_key_bufs:
-            start = old_cap * mult
+            start = old_cap
             end = target * mult
             if end > start:
                 wp.launch(
