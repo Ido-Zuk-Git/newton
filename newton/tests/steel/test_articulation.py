@@ -6930,6 +6930,67 @@ def _joint_rows_scene(device, case):
 _JOINT_ROWS_SERIAL_REFERENCES = {}
 
 
+def test_sparse_direct_default_pivot_floor_follows_eps(test, device):
+    """The default pivot floor is ``1e-4 * min(1, eps / 1e-3)`` of ``K_jj``: a sound factor's pivots stay above it.
+
+    The rows' weights put about ``H_jj / eps`` on ``K``'s diagonal, so pivots along the mechanism's free motion are
+    ``O(eps)`` of ``K_jj``; implicit drive terms on ``H`` lift them, an undriven loop has none. The landing four-bar
+    with its drives off, elim at ``eps = 3e-5``: under the former fixed 1e-4 floor every factor was shifted (480 of
+    480) and the landing ended 410 mm off 1,024 serial iterations; with the floor at 3e-6 none is, and it stays within
+    12 mm on the dense solve and 37 mm on the block solve (the undriven landing tumbles: 7 mm at ``eps = 1e-4``, RTX
+    PRO 6000). An explicit floor is kept, and eps at or above 1e-3 keeps the 1e-4 default.
+    """
+
+    def land(overrides, iterations, steps=240):
+        model = _build_landing_four_bar(device)
+        model.joint_target_ke.zero_()
+        model.joint_target_kd.zero_()
+        with kernel_overrides(overrides):
+            solver = SolverSteel(
+                model,
+                iterations=iterations,
+                update_mass_matrix_interval=1,
+                articulation_constraint_max=256,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            )
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        control = model.control()
+        pipe = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        contacts = pipe.contacts()
+        bodies = []
+        for _ in range(steps):
+            state_0.clear_forces()
+            pipe.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+            state_0, state_1 = state_1, state_0
+            bodies.append(state_0.body_q.numpy()[:, :3].copy())
+        return solver, np.asarray(bodies)
+
+    _, serial = land({}, 1024)
+    solver, direct = land({**_SPARSE_ELIM, "closure_direct_eps": 3.0e-5}, 2)
+    test.assertAlmostEqual(solver._closure_direct_pivot_floor, 3.0e-6, delta=1.0e-12)
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    test.assertLess(np.linalg.norm(direct - serial, axis=2).max(), 0.1)
+    model = _build_landing_four_bar(device)
+    for eps, floor in ((1.0e-3, 1.0e-4), (1.0e-2, 1.0e-4), (1.0e-4, 1.0e-5)):
+        with kernel_overrides({**_SPARSE_ELIM, "closure_direct_eps": eps}):
+            built = SolverSteel(model, iterations=2, articulation_constraint_max=256)
+        test.assertAlmostEqual(built._closure_direct_pivot_floor, floor, delta=1.0e-12)
+    with kernel_overrides({**_SPARSE_ELIM, "closure_direct_eps": 1.0e-5, "closure_direct_pivot_floor": 1.0e-4}):
+        built = SolverSteel(model, iterations=2, articulation_constraint_max=256)
+    test.assertEqual(built._closure_direct_pivot_floor, 1.0e-4)
+    # The default floor is derived from eps, so a non-positive or non-finite eps is named as such rather than
+    # surfacing as a floor / shift error.
+    for eps in (0.0, -1.0e-4, float("nan"), float("inf")):
+        with (
+            test.subTest(eps=eps),
+            kernel_overrides({**_SPARSE_ELIM, "closure_direct_eps": eps}),
+            test.assertRaisesRegex(ValueError, "closure_direct_eps must be positive and finite"),
+        ):
+            SolverSteel(model, iterations=2, articulation_constraint_max=256)
+
+
 def _joint_rows_serial_reference(device, case):
     """The 256-iteration serial run of a :func:`_joint_rows_scene` case, computed once per device and case.
 
@@ -8500,6 +8561,7 @@ for _name in (
     "test_sparse_direct_contact_elim_refined_responses_follow_the_serial_sweep_per_step",
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
+    "test_sparse_direct_default_pivot_floor_follows_eps",
     "test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor",
     "test_sparse_direct_contact_sweep_matches_the_serial_sweep",
     "test_sparse_direct_contact_sweep_follows_the_serial_sweep_per_step",
@@ -8538,6 +8600,7 @@ for _name in (
     "test_sparse_direct_sweep_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_sweep_row_offset_matches_the_full_layout",
     "test_sparse_direct_sweep_row_offset_keeps_disabled_factored_rows_in_place",
+    "test_sparse_direct_default_pivot_floor_follows_eps",
 ):
     add_function_test(
         TestSteelSparseDirectClosureSolve,
