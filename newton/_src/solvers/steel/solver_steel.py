@@ -5528,8 +5528,6 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _clear_warmstart_history(self, world_mask: wp.array[wp.bool] | None) -> None:
         """Discard the carried contact impulses of the selected worlds (all worlds for ``None``)."""
-        if self._vmm_mf_sticky_overflow is not None:
-            self._vmm_mf_sticky_overflow.zero_()
         if not self._contact_warmstart or self._world_count == 0:
             return
         families = [(self._ws_prev_impulses, self._ws_prev_row_type, self._ws_prev_row_parent)]
@@ -5716,6 +5714,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if self._friction_anchors_enabled:
             self._friction_patches.reset(world_mask, int(self.model.world_count))
+        if world_mask is None:
+            if self._vmm_mf_sticky_overflow is not None:
+                self._vmm_mf_sticky_overflow.zero_()
+            if self._vmm_mf_sticky_demand is not None:
+                self._vmm_mf_sticky_demand.zero_()
         self._clear_warmstart_history(world_mask)
         self._retake_status_snapshot()
 
@@ -9406,6 +9409,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         if vmm_eligible:
             self._vmm_mf_enabled = True
+            # Suppress residual local-solve classification so worlds never route to the unaudited residual kernel.
+            self._local_residual_max_rows = 0
+            self._local_residual_mf_max_rows = 0
             init_rows = self._virtual_memory_initial_rows
             if init_rows is None:
                 init_rows = min(rows, 32 if worlds >= 256 else 128)
@@ -9487,7 +9493,15 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _vmm_consumer_streams(self) -> tuple[wp.Stream, ...]:
         streams = []
-        for attr in ("_stream_main", "_stream_contacts", "_stream_mass", "_stream_aux"):
+        size_streams = getattr(self, "_size_streams", None)
+        if isinstance(size_streams, dict):
+            streams.extend(st for st in size_streams.values() if isinstance(st, wp.Stream))
+        for attr in (
+            "_memset_stream",
+            "_local_internal_stream",
+            "_local_residual_stream",
+            "_local_pair_stream",
+        ):
             st = getattr(self, attr, None)
             if isinstance(st, wp.Stream):
                 streams.append(st)
@@ -9506,7 +9520,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
 
     def virtual_memory_stats(self) -> dict[str, int | bool | str]:
-        """Return virtual and physical memory statistics for SolverSteel VMM buffers."""
+        """Return virtual/physical memory statistics (Policy B ``sticky_demand_mf`` records actual slot demand)."""
         group = self._vmm_mf_group
         sticky_demand = int(self._vmm_mf_sticky_demand.numpy()[0]) if self._vmm_mf_sticky_demand is not None else 0
         sticky_overflow = (
@@ -15431,8 +15445,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._local_pair_articulation,
                 self._local_residual_pair_articulation,
                 self._local_solve_max_rows,
-                self._local_residual_max_rows,
-                self._local_residual_mf_max_rows,
+                0 if self._vmm_mf_enabled else self._local_residual_max_rows,
+                0 if self._vmm_mf_enabled else self._local_residual_mf_max_rows,
             ],
             outputs=[self._local_solve_owner],
             device=model.device,

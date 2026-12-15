@@ -254,26 +254,43 @@ class CudaVmmBuffer:
             device=self.device,
         )
 
-    def close(self, *, streams: Sequence[wp.Stream] = ()) -> None:
+    def close(self, *, streams: Sequence[wp.Stream] = (), best_effort: bool = False) -> None:
         if self._closed:
             return
-        self._closed = True
+        first_err: Exception | None = None
         with wp.ScopedDevice(self.device):
             for st in streams:
                 wp.synchronize_stream(st)
             wp.synchronize_device(self.device)
+            remaining = []
             for offset_ptr, delta, handle in reversed(self._chunks):
-                self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
-                self._lib.cuMemRelease(handle)
-            self._chunks.clear()
-            self._mapped_bytes = 0
-            if self.base_ptr:
-                self._lib.cuMemAddressFree(ctypes.c_uint64(self.base_ptr), ctypes.c_size_t(self.virtual_bytes))
-                self.base_ptr = 0
+                rc_unmap = self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
+                rc_rel = self._lib.cuMemRelease(handle)
+                if rc_unmap != 0 or rc_rel != 0:
+                    remaining.append((offset_ptr, delta, handle))
+                    if first_err is None:
+                        if rc_unmap != 0:
+                            first_err = RuntimeError(f"cuMemUnmap failed with CUDA error {rc_unmap}")
+                        else:
+                            first_err = RuntimeError(f"cuMemRelease failed with CUDA error {rc_rel}")
+            self._chunks = list(reversed(remaining))
+            self._mapped_bytes = sum(delta for _, delta, _ in self._chunks)
+            if self.base_ptr and not self._chunks:
+                rc_free = self._lib.cuMemAddressFree(
+                    ctypes.c_uint64(self.base_ptr), ctypes.c_size_t(self.virtual_bytes)
+                )
+                if rc_free == 0:
+                    self.base_ptr = 0
+                elif first_err is None:
+                    first_err = RuntimeError(f"cuMemAddressFree failed with CUDA error {rc_free}")
+        if first_err is not None and not best_effort:
+            raise first_err
+        if first_err is None:
+            self._closed = True
 
     def __del__(self) -> None:
         try:
-            self.close()
+            self.close(best_effort=True)
         except Exception:
             pass
 

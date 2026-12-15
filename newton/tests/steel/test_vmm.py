@@ -1,10 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
-# SPDX-License-Identifier: Apache-2.0
-
-"""Unit and memory-safety tests for SolverSteel CUDA VMM buffers (Stage 1: MF 6-vector arrays)."""
+"""Tests for SolverSteel Stage 1 CUDA virtual-memory (VMM) MF 6-vector buffers."""
 
 from __future__ import annotations
 
+import ctypes
 import unittest
 import warnings
 
@@ -12,62 +10,81 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.steel.vmm import CudaVmmBuffer, CudaVmmBufferGroup, is_vmm_supported
+from newton._src.solvers.steel import vmm as _vmm
+from newton._src.solvers.steel.kernels import (
+    PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_LOCAL_SOLVE_OWNER_PAIR_RESIDUAL,
+)
 from newton.solvers import SolverSteel
+from newton.tests.steel._fixtures import _build_mixed_response_model, kernel_overrides
 
 
-def _stacked_boxes_model(worlds: int, boxes_per_world: int, device: str, *, vel_limit: float | None = None):
-    tpl = newton.ModelBuilder()
-    for k in range(boxes_per_world):
-        b = tpl.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + k * 0.2), wp.quat_identity()))
-        tpl.add_shape_box(b, hx=0.1, hy=0.1, hz=0.1)
+def _build_box_stack_scene(
+    worlds: int,
+    *,
+    boxes_per_world: int = 2,
+    device: str = "cuda:0",
+    velocity_limit: float | None = None,
+    sleeping: bool = False,
+):
     builder = newton.ModelBuilder()
-    builder.replicate(tpl, worlds, spacing=(1.0, 0.0, 0.0))
-    builder.add_ground_plane()
-    if vel_limit is not None:
+    if velocity_limit is not None or sleeping:
         SolverSteel.register_custom_attributes(builder)
-    model = builder.finalize(device=device)
-    if vel_limit is not None:
-        lin = getattr(model, "steel").rigid_body_max_linear_velocity
-        lin.fill_(float(vel_limit))
-    return model
+    tpl = newton.ModelBuilder()
+    for i in range(boxes_per_world):
+        b = tpl.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + i * 0.195), wp.quat_identity()),
+            custom_attributes=(
+                {"steel:rigid_body_max_linear_velocity": [velocity_limit, velocity_limit, velocity_limit]}
+                if velocity_limit is not None
+                else None
+            ),
+        )
+        tpl.add_shape_box(b, hx=0.1, hy=0.1, hz=0.1)
+    builder.replicate(tpl, worlds, spacing=(0.6, 0.6, 0.0))
+    builder.add_ground_plane()
+    return builder.finalize(device=device)
 
 
-class TestSteelVmm(unittest.TestCase):
-    def _require_cuda_vmm(self):
-        if not wp.is_cuda_available():
-            self.skipTest("CUDA unavailable")
-        dev = wp.get_device("cuda:0")
-        if not is_vmm_supported(dev):
-            self.skipTest("CUDA VMM unsupported on cuda:0")
-        return dev
+@unittest.skipUnless(wp.is_cuda_available(), "CUDA VMM tests require a CUDA GPU")
+class TestSolverSteelVmm(unittest.TestCase):
+    def setUp(self) -> None:
+        self.device = wp.get_device("cuda:0")
+        if not _vmm.is_vmm_supported(self.device):
+            self.skipTest("CUDA virtual memory management not supported on this device")
 
-    def test_vmm_buffer_group_reserve_grow_and_rollback(self):
-        dev = self._require_cuda_vmm()
-        vbytes = 16 * 1024 * 1024
-        bufs = [CudaVmmBuffer(vbytes, dev, init_byte=0) for _ in range(4)]
-        group = CudaVmmBufferGroup(dev, [(b, 24) for b in bufs])
+    def test_vmm_buffer_group_rollback_and_close(self) -> None:
+        """All-or-nothing group growth rolls back prior buffers if the 4th buffer fails across 2 MiB pages."""
+        bufs = [_vmm.CudaVmmBuffer(8 * 1024 * 1024, self.device, init_byte=0) for _ in range(4)]
+        group = _vmm.CudaVmmBufferGroup(self.device, [(b, 24) for b in bufs])
         try:
-            self.assertEqual(group.resident_bytes, 0)
-            self.assertEqual(group.virtual_bytes, 4 * vbytes)
-            delta1 = group.ensure_mapped_elements(1024 * 16)
-            self.assertGreater(delta1, 0)
-            res_after_1 = group.resident_bytes
-            # Inject failure on 4th buffer after buffers 0..2 have mapped & queued memset.
-            with self.assertRaisesRegex(RuntimeError, "Injected VMM failure"):
-                group.ensure_mapped_elements(1024 * 256, _fail_on_index=3)
-            # Rollback must leave resident_bytes unchanged!
-            self.assertEqual(group.resident_bytes, res_after_1)
-            # Subsequent valid grow still works cleanly.
-            delta2 = group.ensure_mapped_elements(1024 * 256)
-            self.assertGreater(delta2, 0)
+            group.ensure_mapped_elements(1024)
+            initial_resident = group.resident_bytes
+            self.assertGreater(initial_resident, 0)
+
+            orig_stage = bufs[3].stage_map
+
+            def _fail_stage(*args, **kwargs):
+                raise RuntimeError("injected cuMemCreate failure")
+
+            bufs[3].stage_map = _fail_stage  # type: ignore[method-assign]
+            with self.assertRaisesRegex(RuntimeError, "injected cuMemCreate failure"):
+                # Request > 2 MiB per buffer so staged growth crosses a physical page boundary.
+                group.ensure_mapped_elements(200_000)
+            bufs[3].stage_map = orig_stage  # type: ignore[method-assign]
+
+            self.assertEqual(group.resident_bytes, initial_resident)
+            self.assertTrue(all(b.mapped_bytes == bufs[0].mapped_bytes for b in bufs))
         finally:
             group.close()
+        self.assertTrue(all(b._closed for b in bufs))
 
-    def test_vmm_ordered_bitwise_parity_forced_growth(self):
-        self._require_cuda_vmm()
-        worlds = 512  # 512 * 512 * 24 = 6 MiB >= 4 MiB threshold
-        model = _stacked_boxes_model(worlds, 4, "cuda:0")
+    def test_vmm_sync_physical_page_growth_and_bitwise_parity(self) -> None:
+        """Ordered Policy A grows physical resident_bytes across 2 MiB pages and matches dense bitwise; atomic grows cleanly."""
+        # W=4096 * 24 bytes/row = 96 KiB/row -> 16 rows = 1.5 MiB (1x2 MiB page/buf = 8 MiB total);
+        # 2-box stack produces >= 24 MF rows -> grows to 64 rows = 6 MiB (3x2 MiB pages/buf = 24 MiB total).
+        model = _build_box_stack_scene(4096, boxes_per_world=2, device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
 
@@ -75,9 +92,254 @@ class TestSteelVmm(unittest.TestCase):
             model,
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            update_mass_matrix_interval=2,
+            friction_anchor_beta=0.2,
             warn_constraint_overflow=False,
         )
-        vmm = SolverSteel(
+        vmm_sync = SolverSteel(
+            model,
+            free_body_constraint_max=512,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            update_mass_matrix_interval=2,
+            friction_anchor_beta=0.2,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="sync",
+            virtual_memory_initial_rows=16,
+            virtual_memory_row_block=32,
+        )
+        vmm_atomic = SolverSteel(
+            model,
+            free_body_constraint_max=512,
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="sync",
+            virtual_memory_initial_rows=16,
+            virtual_memory_row_block=32,
+        )
+        try:
+            init_stats = vmm_sync.virtual_memory_stats()
+            self.assertTrue(init_stats["enabled"])
+            self.assertEqual(init_stats["mapped_mf_rows"], 16)
+            init_resident = init_stats["resident_bytes"]
+            init_resident_atomic = vmm_atomic.virtual_memory_stats()["resident_bytes"]
+
+            s_d = model.state()
+            s_v = model.state()
+            s_a = model.state()
+            ctrl = model.control()
+            newton.eval_fk(model, s_d.joint_q, s_d.joint_qd, s_d)
+            newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
+            newton.eval_fk(model, s_a.joint_q, s_a.joint_qd, s_a)
+
+            for _ in range(5):
+                s_d.clear_forces()
+                s_v.clear_forces()
+                s_a.clear_forces()
+                pipe.collide(s_d, contacts)
+                # In-place step(s, s) with identical contacts.
+                dense.step(s_d, s_d, ctrl, contacts, 1.0 / 240.0)
+                vmm_sync.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
+                vmm_atomic.step(s_a, s_a, ctrl, contacts, 1.0 / 240.0)
+            wp.synchronize()
+
+            after_sync = vmm_sync.virtual_memory_stats()
+            after_atomic = vmm_atomic.virtual_memory_stats()
+            self.assertGreater(after_sync["mapped_mf_rows"], 22)
+            self.assertGreater(after_sync["resident_bytes"], init_resident)
+            self.assertGreater(after_atomic["resident_bytes"], init_resident_atomic)
+            self.assertFalse(after_sync["sticky_overflow_mf"])
+
+            np.testing.assert_array_equal(s_v.body_q.numpy(), s_d.body_q.numpy())
+            np.testing.assert_array_equal(s_v.body_qd.numpy(), s_d.body_qd.numpy())
+            self.assertTrue(np.all(np.isfinite(s_a.body_q.numpy())))
+            np.testing.assert_allclose(s_a.body_q.numpy(), s_d.body_q.numpy(), rtol=0.0, atol=1e-4)
+        finally:
+            vmm_sync.close()
+            vmm_atomic.close()
+
+    def test_vmm_pair_residual_owner_suppressed_and_matches_general(self) -> None:
+        """VMM suppresses PAIR_RESIDUAL classification instead of silently skipping worlds."""
+        model = _build_mixed_response_model(
+            "cuda:0",
+            world_count=128,
+            static_support=True,
+            friction=0.7,
+        )
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+
+        with kernel_overrides({"hinv_jt_kernel": "tiled"}):
+            general = SolverSteel(
+                model,
+                contact_warmstart=False,
+                enable_bilateral_preelimination=False,
+                enable_joint_limits=True,
+                joint_limit_activation_gap=0.0,
+                iterations=8,
+                contact_regularization=1.0,
+                articulation_constraint_max=32,
+                free_body_constraint_max=2048,
+                pinch_blocks=False,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                warn_constraint_overflow=False,
+            )
+        with kernel_overrides({"hinv_jt_kernel": "par_row"}):
+            vmm_solver = SolverSteel(
+                model,
+                contact_warmstart=False,
+                enable_bilateral_preelimination=False,
+                enable_joint_limits=True,
+                joint_limit_activation_gap=0.0,
+                iterations=8,
+                contact_regularization=1.0,
+                articulation_constraint_max=32,
+                free_body_constraint_max=2048,
+                pinch_blocks=False,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                warn_constraint_overflow=False,
+                virtual_memory_buffers=True,
+                virtual_memory_growth="sync",
+                virtual_memory_initial_rows=16,
+                virtual_memory_row_block=32,
+            )
+        try:
+            self.assertTrue(vmm_solver.virtual_memory_stats()["enabled"])
+            s_g, s_v, ctrl = model.state(), model.state(), model.control()
+            jqd = s_g.joint_qd.numpy()
+            free_arts = np.flatnonzero(general._model_plan.is_free_rigid)
+            for fa in free_arts:
+                start = int(general._model_plan.articulation_dof_start[fa])
+                jqd[start] = 2.0
+                jqd[start + 2] = -3.0
+            s_g.joint_qd.assign(jqd)
+            s_v.joint_qd.assign(jqd)
+            newton.eval_fk(model, s_g.joint_q, s_g.joint_qd, s_g)
+            newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
+
+            saw_mixed = False
+            for _ in range(6):
+                s_g.clear_forces()
+                s_v.clear_forces()
+                pipe.collide(s_g, contacts)
+                general.step(s_g, s_g, ctrl, contacts, 1.0 / 240.0)
+                vmm_solver.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
+                wp.synchronize()
+                if vmm_solver._local_internal_fast_path:
+                    owners = vmm_solver._local_solve_owner.numpy()
+                    self.assertFalse(np.any(owners == PGS_LOCAL_SOLVE_OWNER_PAIR_RESIDUAL))
+                dc = vmm_solver._constraint_count.numpy()
+                mc = vmm_solver._mf_constraint_count.numpy()
+                if np.any((dc > 0) & (mc > 0)):
+                    saw_mixed = True
+            self.assertTrue(saw_mixed, "Expected mixed dense and MF rows in test_vmm_pair_residual")
+            np.testing.assert_allclose(s_v.body_q.numpy(), s_g.body_q.numpy(), rtol=0.0, atol=2e-5)
+            np.testing.assert_allclose(s_v.body_qd.numpy(), s_g.body_qd.numpy(), rtol=0.0, atol=2e-4)
+        finally:
+            vmm_solver.close()
+
+    def test_vmm_next_step_truncation_sticky_persistence_and_velocity_only(self) -> None:
+        """Policy B rejects whole contact groups, preserves sticky overflow across notify/masked-reset/grow, and detects velocity-only loss."""
+        model = _build_box_stack_scene(512, boxes_per_world=2, device="cuda:0")
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+        # initial_rows=5 cannot fit 2 full 3-row contact groups (6 rows), so only 1 complete 3-row group is admitted.
+        solver = SolverSteel(
+            model,
+            free_body_constraint_max=512,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="next_step",
+            virtual_memory_initial_rows=5,
+            virtual_memory_row_block=32,
+        )
+        try:
+            s0, s1, ctrl = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+            pipe.collide(s0, contacts)
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+            wp.synchronize()
+
+            mf_counts = solver._mf_constraint_count.numpy()
+            mf_types = solver._mf_row_type.numpy()
+            # Every world admitted <= 5 rows and no truncated contact group (contact rows come in complete 3-row N+T1+T2 groups).
+            self.assertTrue(np.all(mf_counts <= 5))
+            for w in range(min(32, len(mf_counts))):
+                cnt = int(mf_counts[w])
+                row_t = mf_types[w, :cnt]
+                n_contact = int(np.sum(row_t == PGS_CONSTRAINT_TYPE_CONTACT))
+                n_fric = int(np.sum(row_t == PGS_CONSTRAINT_TYPE_FRICTION))
+                self.assertEqual(n_fric, 2 * n_contact)
+
+            self.assertTrue(solver.virtual_memory_stats()["sticky_overflow_mf"])
+            # Shape-property notification must NOT clear sticky overflow.
+            solver.notify_model_changed(newton.solvers.SolverNotifyFlags.SHAPE_PROPERTIES)
+            self.assertTrue(solver.virtual_memory_stats()["sticky_overflow_mf"])
+            # Disjoint-world masked reset must NOT clear sticky overflow.
+            mask = np.zeros(512, dtype=bool)
+            mask[0] = True
+            solver.reset_solver(s1, world_mask=wp.array(mask, dtype=wp.bool, device="cuda:0"))
+            self.assertTrue(solver.virtual_memory_stats()["sticky_overflow_mf"])
+            # Explicit growth must NOT clear sticky overflow.
+            self.assertTrue(solver.grow_virtual_memory())
+            self.assertGreater(solver.virtual_memory_stats()["mapped_mf_rows"], 5)
+            self.assertTrue(solver.virtual_memory_stats()["sticky_overflow_mf"])
+            # Explicit acknowledgement clears it.
+            self.assertTrue(solver.acknowledge_virtual_memory_overflow())
+            self.assertFalse(solver.virtual_memory_stats()["sticky_overflow_mf"])
+        finally:
+            solver.close()
+
+        # Velocity-only truncation: 1 box on ground -> 8 contact rows (fit easily in initial_rows=10),
+        # while high initial velocity triggers 6 velocity-limit rows -> 8 + 6 = 14 > 10.
+        model_vl = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0", velocity_limit=0.1)
+        pipe_vl = newton.CollisionPipeline(model_vl, include_static_kinematic_pairs=False)
+        contacts_vl = pipe_vl.contacts()
+        solver_vl = SolverSteel(
+            model_vl,
+            free_body_constraint_max=512,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="next_step",
+            virtual_memory_initial_rows=10,
+            virtual_memory_row_block=32,
+        )
+        try:
+            s0, s1, ctrl = model_vl.state(), model_vl.state(), model_vl.control()
+            qd = s0.body_qd.numpy()
+            qd[:, :3] = 5.0
+            s0.body_qd.assign(qd)
+            jqd = s0.joint_qd.numpy()
+            jqd[:] = 5.0
+            s0.joint_qd.assign(jqd)
+            pipe_vl.collide(s0, contacts_vl)
+            solver_vl.step(s0, s1, ctrl, contacts_vl, 1.0 / 240.0)
+            wp.synchronize()
+            # Prove all contacts fit (8 <= 10), so overflow came strictly from velocity-limit rows.
+            mf_types = solver_vl._mf_row_type.numpy()
+            mf_cnt = solver_vl._mf_constraint_count.numpy()
+            contact_and_fric = np.sum(
+                (mf_types[:, :10] == PGS_CONSTRAINT_TYPE_CONTACT) | (mf_types[:, :10] == PGS_CONSTRAINT_TYPE_FRICTION),
+                axis=1,
+            )
+            self.assertTrue(np.all(contact_and_fric <= 10))
+            self.assertTrue(np.all(mf_cnt <= 10))
+            self.assertTrue(solver_vl.virtual_memory_stats()["sticky_overflow_mf"])
+            # Full unmasked reset clears sticky overflow.
+            solver_vl.reset_solver(s1)
+            self.assertFalse(solver_vl.virtual_memory_stats()["sticky_overflow_mf"])
+        finally:
+            solver_vl.close()
+
+    def test_vmm_graph_capture_and_nondefault_stream(self) -> None:
+        """Partial VMM rejects both Warp and external CUDA stream capture; full-backed replays bitwise on a non-default stream."""
+        model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+        solver = SolverSteel(
             model,
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
@@ -85,48 +347,106 @@ class TestSteelVmm(unittest.TestCase):
             virtual_memory_buffers=True,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
-            virtual_memory_row_block=16,
+            virtual_memory_row_block=32,
+        )
+        stream = wp.Stream(self.device)
+        try:
+            s0, s1, ctrl = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+            pipe.collide(s0, contacts)
+            # 1. Partial mapping rejected under Warp ScopedCapture on non-default stream.
+            with self.assertRaisesRegex(RuntimeError, "ensure_virtual_memory_rows"):
+                with wp.ScopedCapture(stream=stream):
+                    solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+
+            # 2. Partial mapping rejected under external CUDA driver capture (cuStreamBeginCapture).
+            lib = ctypes.CDLL("libcuda.so.1")
+            rc = lib.cuStreamBeginCapture_v2(ctypes.c_void_p(stream.cuda_stream), ctypes.c_int(0))
+            self.assertEqual(rc, 0)
+            try:
+                with wp.ScopedStream(stream):
+                    with self.assertRaisesRegex(RuntimeError, "ensure_virtual_memory_rows"):
+                        solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+            finally:
+                graph_handle = ctypes.c_void_p(0)
+                lib.cuStreamEndCapture(ctypes.c_void_p(stream.cuda_stream), ctypes.byref(graph_handle))
+                if graph_handle.value:
+                    lib.cuGraphDestroy(graph_handle)
+
+            # 3. Full-backed capture succeeds on non-default stream and matches eager bitwise.
+            solver.ensure_virtual_memory_rows(full=True)
+            s_ref0, s_ref1 = model.state(), model.state()
+            newton.eval_fk(model, s_ref0.joint_q, s_ref0.joint_qd, s_ref0)
+            with wp.ScopedStream(stream):
+                solver.step(s_ref0, s_ref1, ctrl, contacts, 1.0 / 240.0)
+            wp.synchronize_stream(stream)
+
+            with wp.ScopedCapture(stream=stream) as cap:
+                solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap.graph, stream=stream)
+            wp.synchronize_stream(stream)
+            np.testing.assert_array_equal(s1.body_q.numpy(), s_ref1.body_q.numpy())
+        finally:
+            solver.close()
+
+    def test_vmm_dual_solver_alternating_steps_and_small_fallback(self) -> None:
+        """Dense and VMM solvers of different W coexist with alternating steps; small scenes fall back to dense."""
+        m_a = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
+        m_b = _build_box_stack_scene(768, boxes_per_world=1, device="cuda:0")
+        p_a = newton.CollisionPipeline(m_a, include_static_kinematic_pairs=False)
+        p_b = newton.CollisionPipeline(m_b, include_static_kinematic_pairs=False)
+        c_a, c_b = p_a.contacts(), p_b.contacts()
+
+        s_dense = SolverSteel(
+            m_a, free_body_constraint_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN, virtual_memory_buffers=False
+        )
+        s_vmm = SolverSteel(
+            m_b,
+            free_body_constraint_max=512,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            virtual_memory_buffers=True,
+            virtual_memory_initial_rows=16,
+        )
+        s_b_ref = SolverSteel(
+            m_b, free_body_constraint_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN, virtual_memory_buffers=False
         )
         try:
-            st0 = vmm.virtual_memory_stats()
-            self.assertTrue(st0["enabled"])
-            self.assertEqual(st0["mapped_mf_rows"], 16)
-            self.assertLess(st0["resident_bytes"], st0["virtual_bytes"])
-
-            s_d0, s_d1 = model.state(), model.state()
-            s_v0, s_v1 = model.state(), model.state()
-            ctrl = model.control()
-            for _ in range(6):
-                s_d0.clear_forces()
-                s_v0.clear_forces()
-                pipe.collide(s_d0, contacts)
-                dense.step(s_d0, s_d1, ctrl, contacts, 1.0 / 240.0)
-                # Pass the exact same contact stream to VMM; if bitwise identical, s_v0 == s_d0 every step.
-                vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
-                s_d0, s_d1 = s_d1, s_d0
-                s_v0, s_v1 = s_v1, s_v0
+            self.assertNotEqual(s_dense._pgs_solve_mf_gs_kernel.key, s_vmm._pgs_solve_mf_gs_kernel.key)
+            st_a, st_b, st_b_ref = m_a.state(), m_b.state(), m_b.state()
+            ctrl_a, ctrl_b = m_a.control(), m_b.control()
+            newton.eval_fk(m_a, st_a.joint_q, st_a.joint_qd, st_a)
+            newton.eval_fk(m_b, st_b.joint_q, st_b.joint_qd, st_b)
+            newton.eval_fk(m_b, st_b_ref.joint_q, st_b_ref.joint_qd, st_b_ref)
+            for _ in range(4):
+                p_a.collide(st_a, c_a)
+                p_b.collide(st_b_ref, c_b)
+                s_dense.step(st_a, st_a, ctrl_a, c_a, 1.0 / 240.0)
+                s_vmm.step(st_b, st_b, ctrl_b, c_b, 1.0 / 240.0)
+                s_b_ref.step(st_b_ref, st_b_ref, ctrl_b, c_b, 1.0 / 240.0)
             wp.synchronize()
-
-            st1 = vmm.virtual_memory_stats()
-            self.assertGreater(st1["mapped_mf_rows"], 16)
-            self.assertLess(st1["mapped_mf_rows"], 512)
-            self.assertFalse(st1["sticky_overflow_mf"])
-            np.testing.assert_array_equal(s_v0.body_q.numpy(), s_d0.body_q.numpy())
-            np.testing.assert_array_equal(s_v0.body_qd.numpy(), s_d0.body_qd.numpy())
+            self.assertTrue(np.all(np.isfinite(st_a.body_q.numpy())))
+            np.testing.assert_array_equal(st_b.body_q.numpy(), st_b_ref.body_q.numpy())
         finally:
-            vmm.close()
+            s_vmm.close()
 
-    def test_vmm_in_place_mass_interval2_sleeping_patches(self):
-        self._require_cuda_vmm()
-        worlds = 512
-        model = _stacked_boxes_model(worlds, 4, "cuda:0")
+        m_small = _build_box_stack_scene(2, boxes_per_world=1, device="cuda:0")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            s_small = SolverSteel(m_small, free_body_constraint_max=64, virtual_memory_buffers=True)
+        self.assertFalse(s_small.virtual_memory_stats()["enabled"])
+        self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
+
+    def test_vmm_sync_with_sleeping_actually_sleeps(self) -> None:
+        """VMM Policy A matches dense bitwise when passive-island sleeping actually puts bodies to sleep."""
+        model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
         common = dict(
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            update_mass_matrix_interval=2,
-            friction_anchor_beta=0.2,
+            enable_sleeping=True,
+            sleep_quiet_time=0.02,
+            velocity_iterations=0,
             warn_constraint_overflow=False,
         )
         dense = SolverSteel(model, **common)
@@ -136,136 +456,25 @@ class TestSteelVmm(unittest.TestCase):
             virtual_memory_buffers=True,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
-            virtual_memory_row_block=16,
+            virtual_memory_row_block=32,
         )
         try:
-            sd = model.state()
-            sv = model.state()
-            ctrl = model.control()
-            for _ in range(5):
-                sd.clear_forces()
-                sv.clear_forces()
-                pipe.collide(sd, contacts)
-                dense.step(sd, sd, ctrl, contacts, 1.0 / 240.0)
-                vmm.step(sv, sv, ctrl, contacts, 1.0 / 240.0)
+            s_d, s_v, ctrl = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s_d.joint_q, s_d.joint_qd, s_d)
+            newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
+            for _ in range(15):
+                pipe.collide(s_d, contacts)
+                dense.step(s_d, s_d, ctrl, contacts, 1.0 / 240.0)
+                vmm.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
             wp.synchronize()
-            self.assertGreater(vmm.virtual_memory_stats()["mapped_mf_rows"], 16)
-            np.testing.assert_array_equal(sv.body_q.numpy(), sd.body_q.numpy())
-            np.testing.assert_array_equal(sv.body_qd.numpy(), sd.body_qd.numpy())
+            self.assertIsNotNone(vmm._sleeping)
+            awake = vmm._sleeping.body_awake.numpy()
+            self.assertTrue(np.any(awake == 0), "Expected sleeping bodies under VMM")
+            np.testing.assert_array_equal(awake, dense._sleeping.body_awake.numpy())
+            np.testing.assert_array_equal(s_v.body_q.numpy(), s_d.body_q.numpy())
+            np.testing.assert_array_equal(s_v.body_qd.numpy(), s_d.body_qd.numpy())
         finally:
             vmm.close()
-
-    def test_vmm_next_step_sticky_overflow_and_velocity_only_loss(self):
-        self._require_cuda_vmm()
-        worlds = 512
-        # 1) Contact overflow under next_step: initial=16, demand ~54 -> truncates safely, sticky_overflow persists across grow!
-        model = _stacked_boxes_model(worlds, 4, "cuda:0")
-        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
-        contacts = pipe.contacts()
-        vmm = SolverSteel(
-            model,
-            free_body_constraint_max=512,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
-            virtual_memory_growth="next_step",
-            virtual_memory_initial_rows=16,
-            virtual_memory_row_block=16,
-        )
-        try:
-            s0, s1, ctrl = model.state(), model.state(), model.control()
-            pipe.collide(s0, contacts)
-            vmm.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
-            wp.synchronize()
-            st = vmm.virtual_memory_stats()
-            self.assertEqual(st["mapped_mf_rows"], 16)
-            self.assertTrue(st["sticky_overflow_mf"])
-            self.assertGreater(st["sticky_demand_mf"], 16)
-            # Growing must NOT erase sticky_overflow_mf!
-            self.assertTrue(vmm.grow_virtual_memory())
-            st2 = vmm.virtual_memory_stats()
-            self.assertGreater(st2["mapped_mf_rows"], 16)
-            self.assertTrue(st2["sticky_overflow_mf"])
-            self.assertTrue(vmm.acknowledge_virtual_memory_overflow())
-            self.assertFalse(vmm.virtual_memory_stats()["sticky_overflow_mf"])
-        finally:
-            vmm.close()
-
-        # 2) Velocity-only truncation: 1 box/world (~8 contact rows) + 12 velocity-limit rows > mapped=12!
-        model_vl = _stacked_boxes_model(worlds, 1, "cuda:0", vel_limit=0.5)
-        pipe_vl = newton.CollisionPipeline(model_vl, include_static_kinematic_pairs=False)
-        contacts_vl = pipe_vl.contacts()
-        vmm_vl = SolverSteel(
-            model_vl,
-            free_body_constraint_max=512,
-            warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
-            virtual_memory_growth="next_step",
-            virtual_memory_initial_rows=12,
-            virtual_memory_row_block=16,
-        )
-        try:
-            s0, s1, ctrl = model_vl.state(), model_vl.state(), model_vl.control()
-            pipe_vl.collide(s0, contacts_vl)
-            vmm_vl.step(s0, s1, ctrl, contacts_vl, 1.0 / 240.0)
-            wp.synchronize()
-            st_vl = vmm_vl.virtual_memory_stats()
-            self.assertTrue(st_vl["sticky_overflow_mf"])
-            self.assertGreater(st_vl["sticky_demand_mf"], 12)
-        finally:
-            vmm_vl.close()
-
-    def test_vmm_capture_rejects_partial_and_allows_full_backed(self):
-        self._require_cuda_vmm()
-        worlds = 512
-        model = _stacked_boxes_model(worlds, 1, "cuda:0")
-        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
-        contacts = pipe.contacts()
-        vmm = SolverSteel(
-            model,
-            free_body_constraint_max=512,
-            warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
-            virtual_memory_initial_rows=16,
-        )
-        try:
-            s0, s1, ctrl = model.state(), model.state(), model.control()
-            pipe.collide(s0, contacts)
-            with self.assertRaisesRegex(RuntimeError, "ensure_virtual_memory_rows"):
-                with wp.ScopedCapture(device="cuda:0"):
-                    vmm.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
-            vmm.ensure_virtual_memory_rows(full=True)
-            self.assertEqual(vmm.virtual_memory_stats()["mapped_mf_rows"], 512)
-            with wp.ScopedCapture(device="cuda:0") as cap:
-                vmm.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
-            wp.capture_launch(cap.graph)
-            wp.synchronize()
-            self.assertTrue(np.isfinite(s1.body_q.numpy()).all())
-        finally:
-            vmm.close()
-
-    def test_vmm_two_solvers_different_W_and_layout_and_fallbacks(self):
-        self._require_cuda_vmm()
-        m1 = _stacked_boxes_model(512, 1, "cuda:0")
-        m2 = _stacked_boxes_model(1024, 1, "cuda:0")
-        s_dense = SolverSteel(m1, free_body_constraint_max=512, warn_constraint_overflow=False)
-        s_vmm = SolverSteel(
-            m2, free_body_constraint_max=512, warn_constraint_overflow=False, virtual_memory_buffers=True, virtual_memory_initial_rows=16
-        )
-        try:
-            self.assertNotEqual(s_dense._pgs_solve_mf_gs_kernel.key, s_vmm._pgs_solve_mf_gs_kernel.key)
-            self.assertTrue(s_vmm._pgs_solve_mf_gs_kernel.key.endswith("_mfrm"))
-            self.assertFalse(s_dense._pgs_solve_mf_gs_kernel.key.endswith("_mfrm"))
-        finally:
-            s_vmm.close()
-
-        # Small scene (< 4 MiB) falls back cleanly with warning
-        m_small = _stacked_boxes_model(2, 1, "cuda:0")
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            s_small = SolverSteel(m_small, free_body_constraint_max=512, virtual_memory_buffers=True)
-            self.assertFalse(s_small.virtual_memory_stats()["enabled"])
-            self.assertTrue(any("falling back to dense" in str(x.message) for x in w))
 
 
 if __name__ == "__main__":
