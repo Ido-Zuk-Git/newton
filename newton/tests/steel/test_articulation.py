@@ -6771,7 +6771,9 @@ def test_sparse_direct_sweep_drive_rows_keep_the_implicit_joint_damping(test, de
     test.assertLess(np.abs(sweep - serial).max(), 1.0e-3 * np.abs(serial).max())
 
 
-def _four_bar_velocity_limit_run(device, overrides, iterations, limit, closed=True, steps=240):
+def _four_bar_velocity_limit_run(
+    device, overrides, iterations, limit, closed=True, steps=240, velocity_limit_mode="releasable"
+):
     """The landing four-bar with joint velocity limits [rad/s] on its hinges; ``closed`` starts the loop closed.
 
     Returns the solver, the body origins [m] per step, the largest hinge rate [rad/s] per step and the loop-closing
@@ -6801,6 +6803,7 @@ def _four_bar_velocity_limit_run(device, overrides, iterations, limit, closed=Tr
             articulation_constraint_max=256,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             enable_joint_velocity_limits=True,
+            velocity_limit_mode=velocity_limit_mode,
         )
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -6832,18 +6835,18 @@ def _four_bar_velocity_limit_run(device, overrides, iterations, limit, closed=Tr
 def test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop(test, device):
     """sweep: joint velocity limits on the loop's hinges hold with the closures solved, and a conflict is counted.
 
-    The limits are stateless projections in the regular sweep; their mechanism responses ``K^-1 J^T`` move only the
-    loop's free motion, so the loop stays closed. Landing with the loop closed and the hinges limited to 1 rad/s
-    (unlimited they reach 3.4 rad/s): every step ends within the limit, the anchors within 0.02 mm, and 64 sweeps
-    match 256 to 0.5 mm (RTX PRO 6000: 0.27 mm dense, 0.05 mm block). Serial 256 iterations differ by up to 12 mm on
-    this landing: its limit pass also fires on the unconverged loop's transient rates, and those stateless impulses
-    are never released (from one state, where the limit does not bind at the end of the step the sweep returns the
-    unlimited velocity and serial does not). A limit that never binds (10 rad/s, sheared start) follows the serial
-    sweep to 1 mm, the landing's direct-solve deviation without limits (RTX PRO 6000 in the closure rows' eigenbasis:
-    0.48 mm dense, 0.35 mm block; world-axis rows 0.09 / 0.25 mm). With the
-    parallelogram sheared at start (a 0.1 m closure gap) the closures' own correction needs hinge rates beyond
-    2 rad/s along the loop's one free motion; the projections then undo each other, and ``status[7]`` counts those
-    worlds.
+    The limits are projections in the regular sweep; their mechanism responses ``K^-1 J^T`` move only the loop's free
+    motion, so the loop stays closed. Landing with the loop closed and the hinges limited to 1 rad/s (unlimited they
+    reach 3.4 rad/s): every step ends within the limit, the anchors within 0.02 mm, and 64 sweeps match 256 to 0.5 mm
+    (RTX PRO 6000: 0.27 mm dense, 0.05 mm block). Serial 256 iterations follow the sweep to 0.22 mm (dense) with the
+    default releasable limits; with ``velocity_limit_mode="stateless"`` they differ by up to 12 mm on this landing: the
+    serial limit pass also fires on the unconverged loop's transient rates, and those stateless impulses are never
+    released (from one state, where the limit does not bind at the end of the step the sweep returns the unlimited
+    velocity and serial does not). A limit that never binds (10 rad/s, sheared start) follows the serial sweep to
+    1 mm, the landing's direct-solve deviation without limits (RTX PRO 6000 in the closure rows' eigenbasis: 0.48 mm
+    dense, 0.35 mm block; world-axis rows 0.09 / 0.25 mm). With the parallelogram sheared at start (a 0.1 m closure
+    gap) the closures' own correction needs hinge rates beyond 2 rad/s along the loop's one free motion; the
+    projections then undo each other, and ``status[7]`` counts those worlds.
     """
     sweep = {**_SPARSE_SWEEP, "closure_direct_contact_sweeps": 64}
     solver, bodies, rates, gaps = _four_bar_velocity_limit_run(device, sweep, 2, 1.0)
@@ -6865,24 +6868,25 @@ def test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop(test, devic
 def test_sparse_direct_sweep_velocity_limit_impulses_balance_the_step(test, device):
     """sweep: the step's impulses, velocity-limit and closure rows alike, account for its velocity change.
 
-    A velocity limit is a stateless correction: each visit applies only the impulse of the current overshoot. A limit
-    row must store its net correction rather than its last one (zero once the row holds): the row's own impulse
+    A releasable limit row (the default ``velocity_limit_mode``) stores its accumulated impulse. A stateless one
+    (``velocity_limit_mode="stateless"``) applies only the impulse of the current overshoot at each visit, and must
+    still store its net correction rather than its last one (zero once the row holds): the row's own impulse
     reports the limit's reaction, and with refined responses the closures' share of the swept rows' impulses,
     ``-W J_c sum_r Z_r lambda_r``, is formed from the stored impulses, so with the last correction the closure
     impulses lost the limits' share as well, while the velocities were right. The four-bar falls with its loop closed
     and its hinges held at 1 rad/s; after a step, ``H (v_out - v_hat) = J^T lambda`` over the closure and
     velocity-limit rows, with the solve's own mass matrix and closure rows, without refinements and with one (the
-    default). Storing the last correction missed the balance by 141% (unrefined) and 95% (refined) of the momentum
-    change (RTX PRO 6000). The velocities do not depend on what a limit row stores.
+    default), in both modes. Storing the last stateless correction missed the balance by 141% (unrefined) and 95%
+    (refined) of the momentum change (RTX PRO 6000). The velocities do not depend on what a stateless row stores.
     """
-    for refinements in (0, 1):
-        with test.subTest(refinements=refinements):
+    for mode, refinements in itertools.product(("releasable", "stateless"), (0, 1)):
+        with test.subTest(velocity_limit_mode=mode, refinements=refinements):
             sweep = {
                 **_SPARSE_SWEEP,
                 "closure_direct_contact_sweeps": 64,
                 "closure_direct_contact_refinements": refinements,
             }
-            solver, _, rates, _ = _four_bar_velocity_limit_run(device, sweep, 2, 1.0, steps=3)
+            solver, _, rates, _ = _four_bar_velocity_limit_run(device, sweep, 2, 1.0, steps=3, velocity_limit_mode=mode)
             test.assertGreater(rates[-1], 1.0 - 1.0e-3)
             buf = solver._closure_direct_sparse
             np.testing.assert_array_equal(buf.status.numpy(), 0)
