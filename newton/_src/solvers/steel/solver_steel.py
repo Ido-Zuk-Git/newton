@@ -5225,6 +5225,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 impulses are discarded; cached model data is refreshed for every world. ``None``
                 discards the warm-start impulses of every world.
         """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot notify a closed SolverSteel.")
         world_mask = self._normalize_reset_world_mask(world_mask)
         if (
             flags & ModelFlags.BODY_PROPERTIES
@@ -5579,6 +5581,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 else; ``None`` selects every world.
         """
         del state
+        if self._vmm_closed:
+            raise RuntimeError("Cannot notify a closed SolverSteel.")
         world_mask = self._normalize_reset_world_mask(world_mask)
         if not self._reuse_kinematics_enabled:
             return
@@ -5637,6 +5641,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             flags: Unused; the solver's history is cleared regardless of the state flags.
         """
         del flags
+        if self._vmm_closed:
+            raise RuntimeError("Cannot reset a closed SolverSteel.")
         # A reset distribution is not a repeated solve: unselected worlds keep their live history.
         self._coupling_history_snapshot_pending = False
         self._coupling_history_restore_pending = False
@@ -5657,6 +5663,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The torsion status is solver-wide; a cause that persists latches again on the next step.
             self._device_torsion.clear_status()
         self._unexpected_rigid_body_vlim.zero_()
+        if self._vmm_closed:
+            raise RuntimeError("Cannot notify a closed SolverSteel.")
         world_mask = self._normalize_reset_world_mask(world_mask)
         if self._rod_material is not None:
             self._rod_material.reset(self.model, world_mask)
@@ -9345,6 +9353,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and not self._sparse_mass_matrix_active
                 and not self._sparse_diagonal_contact_solve
                 and not self._paired_factor_coordinates
+                and not self._contact_torsion_enabled
+                and self._rod_material is None
+                and not any(128 < s <= _dense_trisolve.MAX_DOFS for s in self._size_groups)
                 and not (
                     self._pinch_blocks
                     and self._articulated_contact_response == "immediate"
@@ -9357,6 +9368,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if init_d is None:
                     init_d = min(d_rows, 32 if worlds >= 256 else 128)
                 init_d = max(1, min(d_rows, init_d))
+                # Align to the 32-row H-inverse tiled-store chunk so partial mappings never split a tile.
+                init_d = min(d_rows, ((init_d + 31) // 32) * 32)
                 d_bufs = [_vmm.CudaVmmBuffer(dense_vec_bytes, device, init_byte=0) for _ in range(2)]
                 self._vmm_dense_group = _vmm.CudaVmmBufferGroup(device, [(b, d_dofs * 4) for b in d_bufs])
                 self._vmm_dense_group.ensure_mapped_elements(worlds * init_d)
@@ -9546,6 +9559,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._rigid_velocity_limit_sign = None
 
     def _vmm_consumer_streams(self) -> tuple[wp.Stream, ...]:
+        if not self.model.device.is_cuda:
+            return ()
         streams = []
         size_streams = getattr(self, "_size_streams", None)
         if isinstance(size_streams, dict):
@@ -9612,13 +9627,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Ensure at least ``mf_rows`` / ``dense_rows`` (or full capacity when ``full=True``) are mapped."""
         if self._vmm_closed:
             raise RuntimeError("Cannot grow virtual memory on a closed SolverSteel.")
+        fp_vmm = self._friction_patches is not None and self._friction_patches._vmm_enabled
+        if not self._vmm_mf_enabled and not self._vmm_dense_enabled and not fp_vmm:
+            return 0
         if self._vmm_is_stream_capturing():
             raise RuntimeError("Cannot mutate CUDA VMM mappings during stream capture.")
         delta = 0
         stream = wp.get_stream(self.model.device)
         consumers = self._vmm_consumer_streams()
         block = self._virtual_memory_row_block
-        if full and self._friction_patches is not None and self._friction_patches._vmm_enabled:
+        if full and fp_vmm:
             prev_res = self._friction_patches.vmm_stats()["patch_resident_bytes"]
             self._friction_patches.ensure_capacity(self._friction_patches.capacity, consumer_streams=consumers)
             delta += self._friction_patches.vmm_stats()["patch_resident_bytes"] - prev_res
@@ -9626,7 +9644,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             d_target = self._articulation_constraint_max if full else int(dense_rows or 0)
             d_target = min(self._articulation_constraint_max, d_target)
             if d_target > self._vmm_mapped_dense_rows:
-                d_aligned = min(self._articulation_constraint_max, ((d_target + block - 1) // block) * block)
+                d_aligned = ((d_target + block - 1) // block) * block
+                d_aligned = min(self._articulation_constraint_max, ((d_aligned + 31) // 32) * 32)
                 delta += self._vmm_dense_group.ensure_mapped_elements(
                     self._world_count * d_aligned, stream=stream, consumer_streams=consumers
                 )
@@ -9724,8 +9743,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         for attr in ("_vmm_pinned_demand", "_vmm_pinned_pair"):
             pinned = getattr(self, attr, None)
             if pinned is not None:
-                pinned.close()
-                setattr(self, attr, None)
+                try:
+                    pinned.close()
+                    setattr(self, attr, None)
+                except Exception as exc:
+                    if first_err is None:
+                        first_err = exc
         for attr in ("_vmm_mf_group", "_vmm_dense_group"):
             grp = getattr(self, attr, None)
             if grp is not None:
@@ -10106,6 +10129,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._propagation_active
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
+            and not self._vmm_dense_enabled
             and self._row_schedule == "interleaved"
         ):
             return
@@ -10997,10 +11021,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Run the stages of :meth:`step` after its input checks."""
         if self._vmm_closed:
             raise RuntimeError("Cannot step a closed SolverSteel.")
-        if self._vmm_mf_enabled or self._vmm_dense_enabled:
+        fp_vmm_partial = (
+            self._friction_patches is not None
+            and self._friction_patches._vmm_enabled
+            and self._friction_patches._active_capacity < self._friction_patches.capacity
+        )
+        if self._vmm_mf_enabled or self._vmm_dense_enabled or fp_vmm_partial:
             if self._vmm_is_stream_capturing():
-                if (self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max) or (
-                    self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max
+                if (
+                    (self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max)
+                    or (self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max)
+                    or fp_vmm_partial
                 ):
                     raise RuntimeError(
                         "SolverSteel VMM buffers must be pre-mapped via ensure_virtual_memory_rows(full=True) "

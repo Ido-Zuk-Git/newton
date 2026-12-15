@@ -69,6 +69,7 @@ def _load_libcuda():
                 "cuEventDestroy_v2",
                 "cuEventRecord",
                 "cuEventSynchronize",
+                "cuStreamSynchronize",
             ):
                 getattr(lib, sym)
             return lib
@@ -488,21 +489,37 @@ class CudaPinnedInt32:
                 ),
                 "cuMemcpyDtoHAsync_v2",
             )
-            _cu_check(self._lib.cuEventRecord(self._event, st_ptr), "cuEventRecord")
-            _cu_check(self._lib.cuEventSynchronize(self._event), "cuEventSynchronize")
+            rc = self._lib.cuEventRecord(self._event, st_ptr)
+            if rc != 0:
+                self._lib.cuStreamSynchronize(st_ptr)
+                _cu_check(rc, "cuEventRecord")
+            rc = self._lib.cuEventSynchronize(self._event)
+            if rc != 0:
+                self._lib.cuStreamSynchronize(st_ptr)
+                _cu_check(rc, "cuEventSynchronize")
         return tuple(int(self._arr[i]) for i in range(self.count))
 
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
+        first_err: tuple[int, str] | None = None
         with wp.ScopedDevice(self.device):
             if self._event.value:
-                self._lib.cuEventDestroy_v2(self._event)
-                self._event = ctypes.c_void_p(0)
+                rc = self._lib.cuEventDestroy_v2(self._event)
+                if rc == 0:
+                    self._event = ctypes.c_void_p(0)
+                elif first_err is None:
+                    first_err = (rc, "cuEventDestroy_v2")
             if self._ptr.value:
-                self._lib.cuMemFreeHost(self._ptr)
-                self._ptr = ctypes.c_void_p(0)
+                rc = self._lib.cuMemFreeHost(self._ptr)
+                if rc == 0:
+                    self._ptr = ctypes.c_void_p(0)
+                elif first_err is None:
+                    first_err = (rc, "cuMemFreeHost")
+        if not self._event.value and not self._ptr.value:
+            self._closed = True
+        if first_err is not None:
+            _cu_check(first_err[0], first_err[1])
 
     def __del__(self) -> None:
         try:

@@ -819,6 +819,320 @@ class TestSolverSteelVmm(unittest.TestCase):
         finally:
             vmm.close()
 
+    def test_vmm_dense_tiled_store_alignment_and_physical_growth(self) -> None:
+        """Tiled H-inverse world stores stay inside the 32-row-aligned dense VMM mapping across physical growth."""
+        tmpl = newton.ModelBuilder()
+        # Two articulated chains per world (non-aliased) with enough touching links to exceed 32 dense rows.
+        for arm_x in (-0.35, 0.35):
+            parent = -1
+            for k in range(8):
+                b = tmpl.add_body(xform=wp.transform((arm_x, 0.0, 0.09 + 0.08 * k), wp.quat_identity()))
+                tmpl.add_shape_box(b, hx=0.06, hy=0.06, hz=0.04)
+                if k == 0:
+                    j = tmpl.add_joint_revolute(
+                        parent=-1,
+                        child=b,
+                        parent_xform=wp.transform((arm_x, 0.0, 0.05), wp.quat_identity()),
+                        child_xform=wp.transform((0.0, 0.0, -0.04), wp.quat_identity()),
+                        axis=(0.0, 1.0, 0.0),
+                        limit_lower=-0.5,
+                        limit_upper=0.5,
+                    )
+                    tmpl.add_articulation([j])
+                else:
+                    j = tmpl.add_joint_revolute(
+                        parent=parent,
+                        child=b,
+                        parent_xform=wp.transform((0.0, 0.0, 0.04), wp.quat_identity()),
+                        child_xform=wp.transform((0.0, 0.0, -0.04), wp.quat_identity()),
+                        axis=(0.0, 1.0, 0.0),
+                        limit_lower=-0.5,
+                        limit_upper=0.5,
+                    )
+                parent = b
+        tmpl.add_ground_plane()
+        builder = newton.ModelBuilder()
+        builder.replicate(tmpl, world_count=1024, spacing=(2.0, 2.0, 0.0))
+        model = builder.finalize(device="cuda:0")
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+        common = dict(
+            articulation_constraint_max=256,
+            free_body_constraint_max=64,
+            enable_joint_limits=True,
+            pinch_blocks=False,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+            kernel_overrides={"hinv_jt_kernel": "tiled"},
+        )
+        dense = SolverSteel(model, **common)
+        vmm = SolverSteel(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="sync",
+            virtual_memory_initial_rows=1,
+            virtual_memory_row_block=3,
+        )
+        try:
+            self.assertTrue(vmm._vmm_dense_enabled)
+            self.assertTrue(any(vmm._execution_plan.use_tiled_hinv_jt(s) for s in vmm._size_groups))
+            st0 = vmm.virtual_memory_stats()
+            self.assertEqual(st0["mapped_dense_rows"], 32)
+            init_res = st0["dense_resident_bytes"]
+            self.assertLess(init_res, st0["dense_virtual_bytes"])
+
+            s_d, s_v, ctrl = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s_d.joint_q, s_d.joint_qd, s_d)
+            newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
+            for _ in range(4):
+                s_d.clear_forces()
+                s_v.clear_forces()
+                pipe.collide(s_d, contacts)
+                dense.step(s_d, s_d, ctrl, contacts, 1.0 / 240.0)
+                vmm.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
+                wp.synchronize()
+                np.testing.assert_array_equal(s_v.body_q.numpy().view(np.uint32), s_d.body_q.numpy().view(np.uint32))
+                np.testing.assert_array_equal(s_v.body_qd.numpy().view(np.uint32), s_d.body_qd.numpy().view(np.uint32))
+            # Force growth across a physical 2 MiB boundary with a non-multiple row block.
+            vmm.ensure_virtual_memory_rows(dense_rows=65)
+            st1 = vmm.virtual_memory_stats()
+            self.assertEqual(st1["mapped_dense_rows"] % 32, 0)
+            self.assertGreater(st1["dense_resident_bytes"], init_res)
+        finally:
+            vmm.close()
+
+    def test_vmm_dense_excludes_torsion_and_large_articulation(self) -> None:
+        """Contact torsion (host and device) and >128-DOF dense_trisolve articulations disable dense VMM safely."""
+        for device_torsion in (False, True):
+            tmpl = newton.ModelBuilder()
+            tmpl.add_custom_attribute(
+                newton.ModelBuilder.CustomAttribute(
+                    name="min_torsional_patch_radius",
+                    frequency=newton.Model.AttributeFrequency.SHAPE,
+                    assignment=newton.Model.AttributeAssignment.MODEL,
+                    dtype=float,
+                    default=0.0,
+                    namespace="steel",
+                )
+            )
+            cfg = newton.ModelBuilder.ShapeConfig(
+                mu=0.6,
+                mu_torsional=0.1,
+                friction_mode=int(newton.ShapeFrictionMode.TORSIONAL),
+            )
+            for bx in (-0.25, 0.25):
+                b = tmpl.add_body(xform=wp.transform((bx, 0.0, 0.1), wp.quat_identity()))
+                tmpl.add_shape_box(
+                    b, hx=0.08, hy=0.08, hz=0.08, cfg=cfg, custom_attributes={"steel:min_torsional_patch_radius": 0.05}
+                )
+                j = tmpl.add_joint_revolute(
+                    parent=-1,
+                    child=b,
+                    parent_xform=wp.transform((bx, 0.0, 0.25), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.0, 0.15), wp.quat_identity()),
+                    axis=(0.0, 0.0, 1.0),
+                )
+                tmpl.add_articulation([j])
+            tmpl.add_ground_plane()
+            builder = newton.ModelBuilder()
+            builder.replicate(tmpl, world_count=1024, spacing=(1.5, 1.5, 0.0))
+            model = builder.finalize(device="cuda:0")
+            pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+            contacts = pipe.contacts()
+            common = dict(
+                articulation_constraint_max=128,
+                free_body_constraint_max=64,
+                contact_torsion_device=device_torsion,
+                pinch_blocks=False,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                warn_constraint_overflow=False,
+            )
+            dense = SolverSteel(model, **common)
+            vmm = SolverSteel(
+                model, **common, virtual_memory_buffers=True, virtual_memory_growth="sync", virtual_memory_initial_rows=32
+            )
+            try:
+                self.assertTrue(vmm._contact_torsion_enabled)
+                self.assertFalse(vmm._vmm_dense_enabled)
+                s_d, s_v, ctrl = model.state(), model.state(), model.control()
+                newton.eval_fk(model, s_d.joint_q, s_d.joint_qd, s_d)
+                newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
+                pipe.collide(s_d, contacts)
+                dense.step(s_d, s_d, ctrl, contacts, 1.0 / 240.0)
+                vmm.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
+                wp.synchronize()
+                np.testing.assert_array_equal(s_v.body_q.numpy().view(np.uint32), s_d.body_q.numpy().view(np.uint32))
+            finally:
+                vmm.close()
+
+        # >128-DOF articulation + second articulation per world (non-aliased dense_trisolve route).
+        tmpl_big = newton.ModelBuilder()
+        parent = -1
+        for k in range(130):
+            b = tmpl_big.add_body(xform=wp.transform((0.0, 0.0, 0.1 + 0.02 * k), wp.quat_identity()))
+            tmpl_big.add_shape_box(b, hx=0.01, hy=0.01, hz=0.008)
+            j = tmpl_big.add_joint_revolute(
+                parent=parent,
+                child=b,
+                parent_xform=wp.transform((0.0, 0.0, 0.01 if k > 0 else 0.09), wp.quat_identity()),
+                child_xform=wp.transform((0.0, 0.0, -0.01), wp.quat_identity()),
+                axis=(0.0, 1.0, 0.0),
+            )
+            if k == 0:
+                tmpl_big.add_articulation([j])
+            parent = b
+        b2 = tmpl_big.add_body(xform=wp.transform((0.5, 0.0, 0.1), wp.quat_identity()))
+        tmpl_big.add_shape_box(b2, hx=0.05, hy=0.05, hz=0.05)
+        j2 = tmpl_big.add_joint_revolute(
+            parent=-1,
+            child=b2,
+            parent_xform=wp.transform((0.5, 0.0, 0.2), wp.quat_identity()),
+            child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
+            axis=(0.0, 1.0, 0.0),
+        )
+        tmpl_big.add_articulation([j2])
+        tmpl_big.add_ground_plane()
+        b_big = newton.ModelBuilder()
+        b_big.replicate(tmpl_big, world_count=16, spacing=(2.0, 2.0, 0.0))
+        m_big = b_big.finalize(device="cuda:0")
+        s_big = SolverSteel(
+            m_big,
+            articulation_constraint_max=256,
+            free_body_constraint_max=64,
+            pinch_blocks=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="sync",
+        )
+        try:
+            self.assertFalse(s_big._vmm_dense_enabled)
+        finally:
+            s_big.close()
+
+    def test_vmm_cpu_noop_and_closed_cuda_guards(self) -> None:
+        """CPU solvers treat ensure/close as no-ops; closed CUDA solvers reject step, reset, and notify."""
+        m_cpu = _build_free_box_model("cpu", world_count=4)
+        s_cpu = SolverSteel(m_cpu, virtual_memory_buffers=True)
+        self.assertEqual(s_cpu.ensure_virtual_memory_rows(full=True), 0)
+        s_cpu.close()
+
+        m_gpu = _build_free_box_model("cuda:0", world_count=512)
+        pipe = newton.CollisionPipeline(m_gpu, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        contacts = pipe.contacts()
+        s_gpu = SolverSteel(
+            m_gpu,
+            free_body_constraint_max=512,
+            friction_anchor_beta=0.2,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="sync",
+        )
+        state = m_gpu.state()
+        ctrl = m_gpu.control()
+        s_gpu.close()
+        with self.assertRaises(RuntimeError):
+            s_gpu.step(state, state, ctrl, contacts, 1.0 / 240.0)
+        with self.assertRaises(RuntimeError):
+            s_gpu.reset(state)
+        with self.assertRaises(RuntimeError):
+            s_gpu.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+    def test_vmm_pinned_int32_close_retry(self) -> None:
+        """CudaPinnedInt32.close retains failed handles for retry without double-freeing released ones."""
+        pinned = _vmm.CudaPinnedInt32(2, wp.get_device("cuda:0"))
+        real_lib = pinned._lib
+        calls = {"ev": 0, "mem": 0}
+
+        class _ProxyLib:
+            def __getattr__(self, name):
+                return getattr(real_lib, name)
+
+            def cuEventDestroy_v2(self, ev):
+                calls["ev"] += 1
+                if calls["ev"] == 1:
+                    return 999
+                return real_lib.cuEventDestroy_v2(ev)
+
+            def cuMemFreeHost(self, ptr):
+                calls["mem"] += 1
+                if calls["mem"] == 1:
+                    return 999
+                return real_lib.cuMemFreeHost(ptr)
+
+        pinned._lib = _ProxyLib()
+        with self.assertRaises(RuntimeError):
+            pinned.close()
+        self.assertFalse(pinned._closed)
+        self.assertEqual(calls, {"ev": 1, "mem": 1})
+        # Second close retries both and succeeds; third close is a no-op.
+        pinned.close()
+        self.assertTrue(pinned._closed)
+        self.assertEqual(calls, {"ev": 2, "mem": 2})
+        pinned.close()
+        self.assertEqual(calls, {"ev": 2, "mem": 2})
+
+    def test_vmm_friction_patches_capture_guard_snapshot_and_count_driven_growth(self) -> None:
+        """Partial patches fail upfront in capture, fully mapped capture/snapshot work, and contact counts drive growth."""
+        # 2048 worlds x 4 box-ground contacts = ~8192 contacts per box; use 10 boxes/world (~81920 > 65536) for count-driven growth.
+        tmpl = newton.ModelBuilder()
+        for k in range(10):
+            b = tmpl.add_body(xform=wp.transform((0.35 * k, 0.0, 0.05), wp.quat_identity()))
+            tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+        tmpl.add_ground_plane()
+        builder = newton.ModelBuilder()
+        builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
+        model = builder.finalize(device="cuda:0")
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        contacts = pipe.contacts()
+        common = dict(
+            free_body_constraint_max=128,
+            friction_anchor_beta=0.2,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
+        dense = SolverSteel(model, **common)
+        vmm = SolverSteel(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="sync",
+            virtual_memory_initial_rows=32,
+            virtual_memory_row_block=32,
+        )
+        try:
+            self.assertTrue(vmm.virtual_memory_stats()["patch_vmm_enabled"])
+            self.assertEqual(vmm.virtual_memory_stats()["patch_active_capacity"], 65536)
+
+            s_d, s_v, ctrl = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s_d.joint_q, s_d.joint_qd, s_d)
+            newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
+            pipe.collide(s_d, contacts)
+            n_contacts = int(contacts.rigid_contact_count.numpy()[0])
+            self.assertGreater(n_contacts, 65536)
+
+            # Upfront capture guard must reject partial patches before step work.
+            with self.assertRaises(RuntimeError):
+                with wp.ScopedCapture(device="cuda:0"):
+                    vmm.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
+
+            # Eager step triggers count-driven growth past 65536 and matches dense bitwise.
+            dense.step(s_d, s_d, ctrl, contacts, 1.0 / 240.0)
+            vmm.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            self.assertGreater(vmm.virtual_memory_stats()["patch_active_capacity"], 65536)
+            np.testing.assert_array_equal(s_v.body_q.numpy().view(np.uint32), s_d.body_q.numpy().view(np.uint32))
+
+            # Fully mapped capture/replay and history snapshot/restore succeed.
+            vmm.ensure_virtual_memory_rows(full=True)
+            vmm._friction_patches.reserve_history_snapshot()
+            vmm._friction_patches.snapshot_history()
+            with wp.ScopedCapture(device="cuda:0") as cap:
+                vmm.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap.graph)
+            vmm._friction_patches.restore_history()
+            wp.synchronize()
+        finally:
+            vmm.close()
+
 
 if __name__ == "__main__":
     unittest.main()
