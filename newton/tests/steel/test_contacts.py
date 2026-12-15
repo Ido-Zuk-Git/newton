@@ -5107,6 +5107,93 @@ def test_nesterov_momentum_mimic_coupling_follows_notified_inertia(test, device)
             test.assertEqual(flags(model, SolverSteel(model, iterations=8, nesterov_momentum=True), equality), [0])
 
 
+def _light_leader_mimic_star_worlds(device, worlds: int):
+    """Worlds of a 2 g slider leader with 50 of armature and three 1 kg followers; unpaired until it is unloaded."""
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(worlds):
+        world = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        joints = []
+        for mass, armature in ((0.002, 50.0), (1.0, 0.0), (1.0, 0.0), (1.0, 0.0)):
+            link = world.add_link(mass=mass, inertia=inertia, lock_inertia=True)
+            joints.append(world.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0), armature=armature))
+        world.add_articulation(joints)
+        for joint in joints[1:]:
+            world.set_joint_mimic(joint, joints[0])
+        builder.add_world(world)
+    return builder.finalize(device=device)
+
+
+def _record_recounted_articulations(solver) -> list[list[int]]:
+    """Record the articulations each coupling recount evaluates."""
+    calls = []
+    weights = solver._mimic_coupling_weights
+
+    def record(model, coefficient, members):
+        calls.append(sorted(solver._mimic_coupling_arts[member][0] for member in members.tolist()))
+        return weights(model, coefficient, members)
+
+    solver._mimic_coupling_weights = record
+    return calls
+
+
+def test_nesterov_momentum_mimic_coupling_recounts_only_edited_articulations(test, device):
+    """An eager notification recounts the articulations whose inputs changed, in any world, and only those."""
+    model = _light_leader_mimic_star_worlds(device, 3)
+    solver = SolverSteel(model, iterations=8, nesterov_momentum=True)
+    calls = _record_recounted_articulations(solver)
+    flags = newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0, 0, 0])
+
+    # Nothing changed: no recount.
+    solver.notify_model_changed(flags)
+    test.assertEqual(calls, [])
+
+    # Unloading world 1's leader recounts its articulation alone and pairs that world.
+    armature = model.joint_armature.numpy()
+    armature[4] = 0.0
+    model.joint_armature.assign(armature)
+    solver.notify_model_changed(flags, world_mask=wp.array([False, True, False, False], dtype=wp.bool, device=device))
+    test.assertEqual(calls, [[1]])
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0, 1, 0])
+    test.assertEqual(
+        SolverSteel(model, iterations=8, nesterov_momentum=True)._world_symmetric_momentum.numpy().tolist(), [0, 1, 0]
+    )
+
+    # The mask selects warm starts only; an edit in an unselected world is still recounted.
+    armature[8] = 0.0
+    model.joint_armature.assign(armature)
+    solver.notify_model_changed(flags, world_mask=wp.array([True, False, False, False], dtype=wp.bool, device=device))
+    test.assertEqual(calls, [[1], [2]])
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0, 1, 1])
+
+
+def test_nesterov_momentum_mimic_coupling_compares_the_notified_inputs(test, device):
+    """A notification recounts only for the coupling inputs its flags cover."""
+    model = _light_leader_mimic_star_worlds(device, 2)
+    solver = SolverSteel(model, iterations=8, nesterov_momentum=True)
+    calls = _record_recounted_articulations(solver)
+    model.joint_armature.zero_()
+    # Neither flag covers armature: the edit is not seen.
+    solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+    test.assertEqual(calls, [])
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0, 0])
+    # The armature flag compares armature and recounts both worlds once.
+    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES)
+    test.assertEqual(calls, [[0, 1]])
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [1, 1])
+    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+    test.assertEqual(calls, [[0, 1]])
+    # A body inertial edit is seen under its own flag.
+    mass = model.body_mass.numpy()
+    mass[0] = 50.0
+    model.body_mass.assign(mass)
+    solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    test.assertEqual(calls, [[0, 1], [0]])
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0, 1])
+
+
 def test_nesterov_momentum_mimic_star_is_per_world(test, device):
     """A mimic star in one world must not change an independent chain world's numerical result."""
     inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
@@ -5411,6 +5498,8 @@ for _name in (
     "test_nesterov_momentum_mimic_witnesses_ignore_authoring_order",
     "test_nesterov_momentum_mimic_coupling_includes_armature",
     "test_nesterov_momentum_mimic_coupling_follows_notified_inertia",
+    "test_nesterov_momentum_mimic_coupling_recounts_only_edited_articulations",
+    "test_nesterov_momentum_mimic_coupling_compares_the_notified_inputs",
     "test_nesterov_momentum_mimic_star_is_per_world",
     "test_nesterov_momentum_tracks_runtime_equality_enabled",
     "test_nesterov_momentum_deferred_rebuild_cadence_is_per_world",

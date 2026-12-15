@@ -5834,6 +5834,23 @@ def _mimic_row_threshold(mimic_slot: wp.array[int], row_witness: wp.array2d[int]
 
 
 @wp.kernel(enable_backward=False)
+def compare_mimic_coupling_inputs(
+    source: wp.array[wp.int32],
+    source_word: wp.array[int],
+    member: wp.array[int],
+    # outputs
+    previous: wp.array[wp.int32],
+    changed: wp.array[int],
+):
+    """Mark the coupled articulations whose gathered input words changed bitwise, and store the new words."""
+    i = wp.tid()
+    word = source[source_word[i]]
+    if word != previous[i]:
+        changed[member[i]] = 1
+        previous[i] = word
+
+
+@wp.kernel(enable_backward=False)
 def detect_coupled_mimic_rows(
     mimic_slot: wp.array[int],
     pair_row0: wp.array[int],
