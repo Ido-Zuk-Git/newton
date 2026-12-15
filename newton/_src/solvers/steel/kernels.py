@@ -5823,7 +5823,10 @@ MIMIC_COUPLING_SCALE = wp.constant(65536)
 
 @wp.func
 def _mimic_row_threshold(mimic_slot: wp.array[int], row_witness: wp.array2d[int], row: int) -> int:
-    """Return the coupling, without the row's own weight, from which an active row pairs its world's sweeps."""
+    """Return the coupling, without the row's own weight, from which an active row pairs its world's sweeps.
+
+    The dense count needs both witness rows active, so a partly enabled chain of equalities may pair its world.
+    """
     witness0 = row_witness[row, 0]
     if witness0 >= 0 and mimic_slot[witness0] >= 0 and mimic_slot[row_witness[row, 1]] >= 0:
         return (MIMIC_DENSE_COUPLED_ROWS - 1) * MIMIC_COUPLING_SCALE

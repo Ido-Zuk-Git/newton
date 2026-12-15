@@ -4964,6 +4964,52 @@ def test_nesterov_momentum_pairs_weakly_coupled_split_and_direct_stars(test, dev
     test.assertEqual(flags(True), [1])
 
 
+def test_nesterov_momentum_mimic_witnesses_ignore_authoring_order(test, device):
+    """Pick the same schedule for three spokes with one extension each, whichever equality comes first."""
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
+    equalities = [(1, 0), (2, 0), (3, 0), (4, 1), (5, 2), (6, 3)]
+
+    def build(order, masses=(1.0,) * 7):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        joints = []
+        for mass in masses:
+            link = builder.add_link(mass=mass, inertia=inertia, lock_inertia=True)
+            joints.append(builder.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
+        builder.add_articulation(joints)
+        for follower, leader in order:
+            newton.solvers.mujoco.add_equality_joint(builder, joints[follower], joints[leader])
+        return builder.finalize(device=device)
+
+    def flags_after_step(model, solver):
+        s0, s1 = model.state(), model.state()
+        solver.step(s0, s1, model.control(), None, 1.0 / 60.0)
+        return solver._world_symmetric_momentum.numpy().tolist()
+
+    # Each spoke ties its extension with the other spokes (all 0.5) and counts 2.5, so both orders pair.
+    for order in (equalities, equalities[::-1]):
+        with test.subTest(first=order[0]):
+            model = build(order)
+            test.assertEqual(flags_after_step(model, SolverSteel(model, iterations=8, nesterov_momentum=True)), [1])
+
+    # Unequal masses give each spoke a unique chain-like witness pair: the world keeps per-sweep momentum until a
+    # witness row is disabled, and a captured step follows the enabled flags both ways.
+    model = build(equalities, masses=(1.0, 1.25, 1.1, 1.0, 10.0, 10.0, 10.0))
+    solver = SolverSteel(model, iterations=8, nesterov_momentum=True)
+    test.assertEqual(flags_after_step(model, solver), [0])
+    s0, s1 = model.state(), model.state()
+    with wp.ScopedCapture(device=device) as capture:
+        solver.step(s0, s1, model.control(), None, 1.0 / 60.0)
+    enabled = np.ones(len(equalities), dtype=bool)
+    enabled[3] = False
+    model.mujoco.equality_constraint_enabled.assign(enabled)
+    wp.capture_launch(capture.graph)
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [1])
+    model.mujoco.equality_constraint_enabled.assign(np.ones(len(equalities), dtype=bool))
+    wp.capture_launch(capture.graph)
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0])
+
+
 def test_nesterov_momentum_mimic_coupling_includes_armature(test, device):
     """Weigh the mimic coupling with the joint armature the solve adds to the mass matrix."""
 
@@ -5343,6 +5389,7 @@ for _name in (
     "test_nesterov_momentum_keeps_small_coupled_mimic_stars_stable",
     "test_nesterov_momentum_pairs_a_split_small_mimic_star",
     "test_nesterov_momentum_pairs_weakly_coupled_split_and_direct_stars",
+    "test_nesterov_momentum_mimic_witnesses_ignore_authoring_order",
     "test_nesterov_momentum_mimic_coupling_includes_armature",
     "test_nesterov_momentum_mimic_coupling_follows_notified_inertia",
     "test_nesterov_momentum_mimic_star_is_per_world",

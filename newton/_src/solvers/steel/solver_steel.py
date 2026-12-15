@@ -32930,24 +32930,27 @@ _MF_COULOMB_NEWTON_FRICTION_SOURCE = """
 def _mimic_row_witnesses(weight: np.ndarray, rows: int) -> np.ndarray:
     """Return, per articulation and row, the local indices of the two rows that exempt it from pairing below six, or -1.
 
-    ``weight`` holds the integer pair weights of each articulation over ``np.triu_indices(rows, 1)``. Rows that mimic one
-    leader couple as ``u_i u_j`` (``0 <= u <= 1``), so any three of them satisfy ``a b <= c`` for their edges
-    ``a >= b >= c``. A row whose two strongest couplings reach one row and break that by more than the rounding of three
-    edges, as consecutive rows of a chain do, keeps per-sweep momentum below the dense count.
+    ``weight`` holds the integer pair weights of each articulation over ``np.triu_indices(rows, 1)``. Independent
+    followers of a common leader couple as ``u_i u_j`` (``0 <= u <= 1``), so any three of them satisfy ``a b <= c`` for
+    their edges ``a >= b >= c``. A row whose two strongest couplings, strictly above its third, reach one row and break
+    that by more than the rounding of three edges, as consecutive rows of a chain do, keeps per-sweep momentum below
+    the dense count.
     """
     scale = np.int64(MIMIC_COUPLING_SCALE)
     w = np.zeros((weight.shape[0], rows, rows), dtype=np.int64)
     row0, row1 = np.triu_indices(rows, 1)
     w[:, row0, row1] = weight
     w[:, row1, row0] = weight
-    # The two strongest other rows, the lower index first among equal weights.
+    # The three strongest other rows, the lower index first among equal weights; the row itself sorts last.
     key = w * rows - np.arange(rows)
     key[:, np.arange(rows), np.arange(rows)] = -rows
-    top = np.argsort(-key, axis=2, kind="stable")[..., :2]
-    j, k = top[..., 0], top[..., 1]
+    top = np.argsort(-key, axis=2, kind="stable")[..., :3]
+    j, k, third = top[..., 0], top[..., 1], top[..., 2]
     art = np.arange(weight.shape[0])[:, None]
     row = np.arange(rows)[None, :]
-    edges = np.sort(np.stack((w[art, row, j], w[art, row, k], w[art, j, k]), axis=-1), axis=-1)
+    w_j, w_k = w[art, row, j], w[art, row, k]
+    edges = np.sort(np.stack((w_j, w_k, w[art, j, k]), axis=-1), axis=-1)
     c, b, a = edges[..., 0], edges[..., 1], edges[..., 2]
-    exempt = (w[art, row, j] + w[art, row, k] >= scale) & (c * scale + 2 * scale < a * b)
-    return np.where(exempt[..., None], top, -1).astype(np.int32)
+    # A tie between the second and third couplings leaves the witnesses to the authoring order, so it keeps two.
+    exempt = (w_j + w_k >= scale) & (w_k > w[art, row, third]) & (c * scale + 2 * scale < a * b)
+    return np.where(exempt[..., None], top[..., :2], -1).astype(np.int32)
