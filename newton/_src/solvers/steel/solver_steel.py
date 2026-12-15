@@ -22470,6 +22470,11 @@ def _get_pgs_solve_mf_gs_kernel(
                 {update}
             }}
         }}"""
+    jy_stride_term = "(long long){r} * jy_row_stride" if jy_world_row_major else "{r} * " + str(D)
+    jy_row_stride_decl = (
+        f"\n    const long long jy_row_stride = (long long)J_world.shape[0] * {D}LL;" if jy_world_row_major else ""
+    )
+
     dense_velocity_limit_pass = (
         f"""
         int vlim_base = vlim_lo;
@@ -22499,7 +22504,7 @@ def _get_pgs_solve_mf_gs_kernel(
             }}
             const int i = vlim_base + vlim_first;
             float denom = s_diag_dense[i];
-            long long row_base = jy_world_base + (long long)i * jy_row_stride;
+            long long row_base = jy_world_base + {jy_stride_term.format(r="i")};
             const int unit = i - vlim_lo < {U} ? s_vlim_unit[i - vlim_lo] : 0;
             float jv;
             if (unit > 0) {{
@@ -22538,7 +22543,7 @@ def _get_pgs_solve_mf_gs_kernel(
             float denom = s_diag_dense[i];
             if (denom <= 0.0f) continue;
             float qdot_max = s_drive_vel_limit_dense[i];
-            long long row_base = jy_world_base + (long long)i * jy_row_stride;
+            long long row_base = jy_world_base + {jy_stride_term.format(r="i")};
             float my_sum = 0.0f;
             for (int d = lane; d < {D}; d += 32) my_sum += J_world.data[row_base + d] * s_v[d];
             float jv = warp_sum(my_sum);
@@ -22663,8 +22668,8 @@ def _get_pgs_solve_mf_gs_kernel(
                 if (lane == 0) s_pair_slot[i] = -1;
                 continue;
             }}
-            long long row_base = jy_world_base + (long long)i * jy_row_stride;
-            long long sib_row_base = jy_world_base + (long long)(i + 1) * jy_row_stride;
+            long long row_base = jy_world_base + {jy_stride_term.format(r="i")};
+            long long sib_row_base = jy_world_base + {jy_stride_term.format(r="(i + 1)")};
             float cross = 0.0f;
 {prologue_cross}
             cross = warp_sum(cross);
@@ -22764,7 +22769,7 @@ def _get_pgs_solve_mf_gs_kernel(
                     new_impulse = old_impulse;
                 }} else {{
                     int sib = parent_idx + 2;
-                    long long sib_row_base = jy_world_base + (long long)sib * jy_row_stride;
+                    long long sib_row_base = jy_world_base + {jy_stride_term.format(r="sib")};
                     // A patch's normal rows form a cycle through their parent links; its
                     // anchors share the pooled normal load (a point contact links to -1).
                     float lambda_n = s_lam_dense[parent_idx];
@@ -22851,7 +22856,8 @@ def _get_pgs_solve_mf_gs_kernel(
         # have no diagonal of their own.
         if friction_mode in ("bisection", "bisection_desaxce"):
             dense_friction_update = (
-                _DENSE_BISECTION_FRICTION_SOURCE.replace("__D__", str(D))
+                _DENSE_BISECTION_FRICTION_SOURCE.replace("__JY_STRIDE__", "jy_row_stride" if jy_world_row_major else str(D))
+                .replace("__D__", str(D))
                 .replace("__DENSE_META_ROW_TYPE_BITS__", str(type_bits))
                 .replace("// __DENSE_DESAXCE_BIAS__", "")
             )
@@ -22982,7 +22988,7 @@ def _get_pgs_solve_mf_gs_kernel(
                     for (int i = 0; i < m_dense; ++i) {{
                         if ((s_meta_dense[i] & {type_mask}) == {vlim_type}) continue;
                         const double e = (double)s_lam_dense[i] - world_impulses.data[off_dense + i];
-                        v += Y_world.data[jy_world_base + (long long)i * jy_row_stride + d] * e;
+                        v += Y_world.data[jy_world_base + {jy_stride_term.format(r="i")} + d] * e;
                     }}
                     const float rebuilt = (float)v;
                     {{track}}if (!eager_rebuild) previous_velocity[d / 32] = rebuilt - (s_v[d] - previous_velocity[d / 32]);
@@ -23009,7 +23015,7 @@ def _get_pgs_solve_mf_gs_kernel(
                     float v = previous_velocity[d / 32];
                     for (int i = 0; i < m_dense; ++i) {{
                         const float e = mom_e_d[i];
-                        if (e != 0.0f) v += Y_world.data[jy_world_base + (long long)i * jy_row_stride + d] * e;
+                        if (e != 0.0f) v += Y_world.data[jy_world_base + {jy_stride_term.format(r="i")} + d] * e;
                     }}
                     s_v[d] = v;
                 }}
@@ -23109,7 +23115,7 @@ def _get_pgs_solve_mf_gs_kernel(
     symmetric_prologue = symmetric_iter_init = symmetric_first_jy = ""
     dense_loop_open = "for (int i = 0; i < dense_main_end; i++) {"
     dense_next_open = (
-        f"if (i + 1 < dense_main_end) {{\n                long long next_jy_base = jy_world_base + (long long)(i + 1) * jy_row_stride;"
+        f"if (i + 1 < dense_main_end) {{\n                long long next_jy_base = jy_world_base + {jy_stride_term.format(r='(i + 1)')};"
     )
     if symmetric_momentum:
         row_type_r = f"(s_meta_dense[r] & {type_mask})" if shared_metadata else "world_row_type.data[off_dense + r]"
@@ -23131,7 +23137,7 @@ def _get_pgs_solve_mf_gs_kernel(
         symmetric_iter_init = """
         const bool reverse_internal = sym_world && (global_iter & 1) != 0;
         const int first_dense_row = (reverse_internal && internal_end > 0) ? internal_end - 1 : 0;"""
-        symmetric_first_jy = "\n            const long long first_jy_base = jy_world_base + (long long)first_dense_row * jy_row_stride;"
+        symmetric_first_jy = f"\n            const long long first_jy_base = jy_world_base + {jy_stride_term.format(r='first_dense_row')};"
         dense_loop_open = (
             "for (int step_i = 0; step_i < dense_main_end; step_i++) {\n"
             "            const int i = (reverse_internal && step_i < internal_end) ? (internal_end - 1 - step_i) : step_i;"
@@ -23139,7 +23145,7 @@ def _get_pgs_solve_mf_gs_kernel(
         dense_next_open = (
             "if (step_i + 1 < dense_main_end) {\n"
             "                const int next_dense_row = (reverse_internal && step_i + 1 < internal_end) ? (internal_end - 2 - step_i) : (step_i + 1);\n"
-            "                long long next_jy_base = jy_world_base + (long long)next_dense_row * jy_row_stride;"
+            f"                long long next_jy_base = jy_world_base + {jy_stride_term.format(r='next_dense_row')};"
         )
     snippet = f"""
 #if defined(__CUDA_ARCH__)
@@ -23167,8 +23173,7 @@ def _get_pgs_solve_mf_gs_kernel(
     int off_dense = world * {M_D};
     int off_mf = world * {M_MF};
     int off_meta = off_mf * 4;
-    long long jy_world_base = {"(long long)world * " + str(D) + "LL" if jy_world_row_major else offset64("world", M_D * D)};
-    const long long jy_row_stride = {"(long long)J_world.shape[0] * " + str(D) + "LL" if jy_world_row_major else f"{D}LL"};
+    long long jy_world_base = {"(long long)world * " + str(D) + "LL" if jy_world_row_major else offset64("world", M_D * D)};{jy_row_stride_decl}
     long long mf6_base = {"(long long)world * 6LL" if mf_vec_row_major else f"(long long)world * {M_MF}LL * 6LL"};
     const long long mf6_row_stride = {"(long long)mf_J_a.shape[0] * 6LL" if mf_vec_row_major else "6LL"};
 
@@ -31378,9 +31383,9 @@ _DENSE_BISECTION_FRICTION_SOURCE = """
                 if (i != i_t1) {
                     new_impulse = s_lam_dense[i];
                 } else {
-                    long long n_row_base = jy_world_base + (long long)parent_idx * jy_row_stride;
-                    long long t1_row_base = jy_world_base + (long long)i_t1 * jy_row_stride;
-                    long long t2_row_base = jy_world_base + (long long)i_t2 * jy_row_stride;
+                    long long n_row_base = jy_world_base + parent_idx * __JY_STRIDE__;
+                    long long t1_row_base = jy_world_base + i_t1 * __JY_STRIDE__;
+                    long long t2_row_base = jy_world_base + i_t2 * __JY_STRIDE__;
 
                     float target_vel_n = -s_rhs_dense[parent_idx];
                     float mu = s_mu_dense[i];
