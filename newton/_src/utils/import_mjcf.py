@@ -3322,7 +3322,12 @@ def parse_mjcf(
                 I_m[2, 1] = I_m[1, 2]
 
             m = float(inertial_attrib.get("mass", "0"))
-            if require_explicit_inertia and m >= _MJ_MINVAL and np.linalg.eigvalsh(I_m)[0] >= _MJ_MINVAL:
+            # Use the compiler bounds here too, before rotation can perturb a zero principal moment.
+            if (
+                require_explicit_inertia
+                and max(m, bound_mass) >= _MJ_MINVAL
+                and max(np.linalg.eigvalsh(I_m)[0], bound_inertia) >= _MJ_MINVAL
+            ):
                 bodies_with_welded_inertia.add(link)
 
             rot = wp.quat_to_matrix(inertial_frame.q)
@@ -3341,6 +3346,9 @@ def parse_mjcf(
             # don't modify the explicitly specified mass/com/inertia.  This matches
             # MuJoCo's behavior where <inertial> completely overrides geom contributions.
             builder.body_lock_inertia[link] = True
+        elif require_explicit_inertia and bound_mass >= _MJ_MINVAL and bound_inertia >= _MJ_MINVAL:
+            # Without an inertial element both quantities start at zero.
+            bodies_with_welded_inertia.add(link)
 
         # -----------------
         # recurse

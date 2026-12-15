@@ -480,31 +480,32 @@ class TestImportMjcfBasic(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_compiler_inertia_guards_apply_bounds_before_validation(self):
-        """Match native compiler bounds on negative authored mass and inertia."""
+        """Apply compiler bounds before validating moving bodies and their welded descendants."""
         mujoco, _ = SolverMuJoCo.import_mujoco()
         cases = (
-            ('boundmass="0.5"', 'mass="-1" diaginertia="1 1 1"'),
-            ('boundinertia="0.02"', 'mass="1" diaginertia="-0.01 0.02 0.03"'),
+            ('boundmass="0.5"', 'mass="-1" diaginertia="1 1 1"', "auto"),
+            ('boundinertia="0.02"', 'mass="1" diaginertia="-0.01 0.02 0.03"', "auto"),
+            ('boundmass="0.5"', 'mass="0" diaginertia="1 1 1"', "false"),
+            ('boundinertia="0.01"', 'mass="1" diaginertia="0 1 1"', "false"),
+            ('boundmass="0.5" boundinertia="0.01"', None, "false"),
         )
-        for compiler, inertial in cases:
-            with self.subTest(compiler=compiler):
-                mjcf = f"""
+        for compiler, inertial, mode in cases:
+            element = f'<inertial pos="0 0 0" {inertial}/>' if inertial else ""
+            for welded in (False, True) if mode == "false" and element else (False,):
+                with self.subTest(compiler=compiler, mode=mode, welded=welded):
+                    payload = f"<body>{element}</body>" if welded else element
+                    mjcf = f"""
 <mujoco>
-    <compiler {compiler}/>
-    <worldbody><body><joint/>
-        <inertial pos="0 0 0" {inertial}/>
-    </body></worldbody>
+    <compiler inertiafromgeom="{mode}" {compiler}/>
+    <worldbody><body><joint/>{payload}</body></worldbody>
 </mujoco>
 """
-                native_model = mujoco.MjModel.from_xml_string(mjcf)
-                builder = newton.ModelBuilder()
-                builder.add_mjcf(mjcf, ignore_inertial_definitions=False)
-                self.assertAlmostEqual(builder.body_mass[0], native_model.body_mass[1])
-                np.testing.assert_allclose(
-                    np.linalg.eigvalsh(np.array(builder.body_inertia[0]).reshape(3, 3)),
-                    native_model.body_inertia[1],
-                    rtol=1e-6,
-                )
+                    native_model = mujoco.MjModel.from_xml_string(mjcf)
+                    builder = newton.ModelBuilder()
+                    builder.add_mjcf(mjcf, ignore_inertial_definitions=False)
+                    np.testing.assert_allclose(builder.body_mass, native_model.body_mass[1:])
+                    tensors = np.array(builder.body_inertia).reshape(-1, 3, 3)
+                    np.testing.assert_allclose(np.linalg.eigvalsh(tensors), native_model.body_inertia[1:], rtol=1e-6)
 
     @requires(*MUJOCO_MODULES)
     def test_nested_option_flags_match_native_mujoco(self):

@@ -180,9 +180,11 @@ For format-specific details, see:
 - **MJCF**: :meth:`~newton.ModelBuilder.add_mjcf` follows the compiler's
   ``inertiafromgeom`` setting. In the default ``auto`` mode, ``<inertial>``
   overrides geom-derived mass. With ``true``, geoms supply the inertia.
-  With ``false``, a moving body needs explicit mass and inertia on itself or
-  a descendant connected entirely by fixed joints. Each body's mass stays
-  on the body that declares it. Mesh geoms use the ``inertia`` mode of their ``<mesh>`` asset:
+  With ``false``, a moving body needs positive mass and principal moments on
+  itself or a descendant connected entirely by fixed joints. Newton checks
+  these values after applying ``boundmass`` and ``boundinertia``, even when
+  the body has no ``<inertial>`` element. Each body retains its own mass.
+  Mesh geoms use the ``inertia`` mode of their ``<mesh>`` asset:
   MuJoCo's default ``legacy`` sums absolute tetrahedron volumes, ``exact`` uses
   the signed volume, ``convex`` the convex hull (limited by ``maxhullvert`` as
   in MuJoCo), and ``shell`` the surface area. A mesh without faces uses
