@@ -15,6 +15,7 @@ from newton._src.solvers.steel import vmm as _vmm
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     PGS_LOCAL_SOLVE_OWNER_PAIR_RESIDUAL,
 )
 from newton.solvers import SolverSteel
@@ -81,7 +82,90 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertTrue(all(b.resident_bytes == bufs[0].resident_bytes for b in bufs))
         finally:
             group.close()
-        self.assertTrue(all(b._closed for b in bufs))
+        self.assertTrue(all(b.closed for b in bufs))
+
+    def test_vmm_cleanup_retry_and_partial_failure_drain(self) -> None:
+        """Partial cleanup failures do not repeat succeeded ops, drain remaining buffers, and succeed on retry."""
+        # Test both failure orders: (a) unmap succeeds, release fails once; (b) unmap fails once, release succeeds.
+        for fail_op in ("release", "unmap"):
+            log: list[tuple[int, str]] = []
+            failed_once = {"hit": False}
+
+            class _StubLib:
+                def cuMemUnmap(self, ptr, size):
+                    bid = int(ptr.value) // 0x1000000
+                    log.append((bid, "unmap"))
+                    if fail_op == "unmap" and bid == 1 and not failed_once["hit"]:
+                        failed_once["hit"] = True
+                        return 700
+                    return 0
+
+                def cuMemRelease(self, handle):
+                    bid = int(handle.value)
+                    log.append((bid, "release"))
+                    if fail_op == "release" and bid == 1 and not failed_once["hit"]:
+                        failed_once["hit"] = True
+                        return 701
+                    return 0
+
+                def cuMemAddressFree(self, ptr, size):
+                    bid = int(ptr.value) // 0x1000000
+                    log.append((bid, "free"))
+                    return 0
+
+            stub = _StubLib()
+            bufs = []
+            for idx in range(1, 5):
+                b = object.__new__(_vmm.CudaVmmBuffer)
+                b._lib = stub
+                b.device = self.device
+                b.granularity = 2 * 1024 * 1024
+                b.virtual_bytes = 2 * 1024 * 1024
+                b.base_ptr = idx * 0x1000000
+                b._mapped_bytes = 2 * 1024 * 1024
+                b._chunks = [[b.base_ptr, 2 * 1024 * 1024, ctypes.c_uint64(idx), True, True]]
+                b._closed = False
+                b._tearing_down = False
+                bufs.append(b)
+
+            group = _vmm.CudaVmmBufferGroup(self.device, [(b, 24) for b in bufs])
+            # Attach to a minimal SolverSteel-like object using the real SolverSteel.close method.
+            fake_solver = object.__new__(SolverSteel)
+            fake_solver._vmm_closed = False
+            fake_solver._vmm_mf_group = group
+            fake_solver._vmm_consumer_streams = lambda: ()  # type: ignore[method-assign]
+
+            with self.assertRaises(RuntimeError):
+                SolverSteel.close(fake_solver)
+            # Solver is disabled for reuse, buffers 2..4 already drained, buffer 1 still open.
+            self.assertTrue(fake_solver._vmm_closed)
+            self.assertFalse(bufs[0].closed)
+            self.assertTrue(all(b.closed for b in bufs[1:]))
+            with self.assertRaises(RuntimeError):
+                bufs[0].stage_map(4 * 1024 * 1024, stream=wp.get_stream(self.device))
+
+            # Retry drains only the unfinished operation on buffer 1 + address free, never repeating succeeded ops.
+            SolverSteel.close(fake_solver)
+            self.assertTrue(all(b.closed for b in bufs))
+            self.assertIsNone(fake_solver._vmm_mf_group)
+            # Repeat close is a harmless no-op.
+            SolverSteel.close(fake_solver)
+
+            # Verify no successful op was ever repeated for any buffer.
+            for bid in range(1, 5):
+                unmaps = [e for e in log if e == (bid, "unmap")]
+                rels = [e for e in log if e == (bid, "release")]
+                frees = [e for e in log if e == (bid, "free")]
+                self.assertEqual(len(frees), 1)
+                if bid == 1 and fail_op == "unmap":
+                    self.assertEqual(len(unmaps), 2)
+                    self.assertEqual(len(rels), 1)
+                elif bid == 1 and fail_op == "release":
+                    self.assertEqual(len(unmaps), 1)
+                    self.assertEqual(len(rels), 2)
+                else:
+                    self.assertEqual(len(unmaps), 1)
+                    self.assertEqual(len(rels), 1)
 
     def test_vmm_sync_physical_page_growth_and_bitwise_parity(self) -> None:
         """Ordered Policy A grows physical resident_bytes across 2 MiB pages and matches dense bitwise; atomic grows cleanly."""
@@ -189,6 +273,20 @@ class TestSolverSteelVmm(unittest.TestCase):
                 warn_constraint_overflow=False,
             )
         with kernel_overrides({"hinv_jt_kernel": "par_row"}):
+            dense_par = SolverSteel(
+                model,
+                contact_warmstart=False,
+                enable_bilateral_preelimination=False,
+                enable_joint_limits=True,
+                joint_limit_activation_gap=0.0,
+                iterations=8,
+                contact_regularization=1.0,
+                articulation_constraint_max=32,
+                free_body_constraint_max=2048,
+                pinch_blocks=False,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                warn_constraint_overflow=False,
+            )
             vmm_solver = SolverSteel(
                 model,
                 contact_warmstart=False,
@@ -209,7 +307,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             )
         try:
             self.assertTrue(vmm_solver.virtual_memory_stats()["enabled"])
-            s_g, s_v, ctrl = model.state(), model.state(), model.control()
+            self.assertTrue(dense_par._local_internal_fast_path)
+            s_g, s_p, s_v, ctrl = model.state(), model.state(), model.state(), model.control()
             jqd = s_g.joint_qd.numpy()
             free_arts = np.flatnonzero(general._model_plan.is_free_rigid)
             for fa in free_arts:
@@ -217,18 +316,25 @@ class TestSolverSteelVmm(unittest.TestCase):
                 jqd[start] = 2.0
                 jqd[start + 2] = -3.0
             s_g.joint_qd.assign(jqd)
+            s_p.joint_qd.assign(jqd)
             s_v.joint_qd.assign(jqd)
             newton.eval_fk(model, s_g.joint_q, s_g.joint_qd, s_g)
+            newton.eval_fk(model, s_p.joint_q, s_p.joint_qd, s_p)
             newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
 
             saw_mixed = False
+            saw_dense_residual = False
             for _ in range(6):
                 s_g.clear_forces()
+                s_p.clear_forces()
                 s_v.clear_forces()
                 pipe.collide(s_g, contacts)
                 general.step(s_g, s_g, ctrl, contacts, 1.0 / 240.0)
+                dense_par.step(s_p, s_p, ctrl, contacts, 1.0 / 240.0)
                 vmm_solver.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
                 wp.synchronize()
+                if np.any(dense_par._local_solve_owner.numpy() == PGS_LOCAL_SOLVE_OWNER_PAIR_RESIDUAL):
+                    saw_dense_residual = True
                 if vmm_solver._local_internal_fast_path:
                     owners = vmm_solver._local_solve_owner.numpy()
                     self.assertFalse(np.any(owners == PGS_LOCAL_SOLVE_OWNER_PAIR_RESIDUAL))
@@ -237,6 +343,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 if np.any((dc > 0) & (mc > 0)):
                     saw_mixed = True
             self.assertTrue(saw_mixed, "Expected mixed dense and MF rows in test_vmm_pair_residual")
+            self.assertTrue(saw_dense_residual, "Expected dense par_row control to select PAIR_RESIDUAL")
             np.testing.assert_allclose(s_v.body_q.numpy(), s_g.body_q.numpy(), rtol=0.0, atol=2e-5)
             np.testing.assert_allclose(s_v.body_qd.numpy(), s_g.body_qd.numpy(), rtol=0.0, atol=2e-4)
         finally:
@@ -267,20 +374,23 @@ class TestSolverSteelVmm(unittest.TestCase):
 
             mf_counts = solver._mf_constraint_count.numpy()
             mf_types = solver._mf_row_type.numpy()
-            # Every world admitted <= 5 rows and no partial friction group (friction rows always come in T1/T2 pairs
-            # whose parent normal row is also admitted within cnt).
+            # Every world admitted <= 5 rows, nonempty admission occurred, and every admitted friction parent has both siblings.
             mf_parents = solver._mf_row_parent.numpy()
             self.assertTrue(np.all(mf_counts <= 5))
+            self.assertTrue(np.any(mf_counts > 0))
             for w in range(min(32, len(mf_counts))):
                 cnt = int(mf_counts[w])
                 row_t = mf_types[w, :cnt]
                 fric_idx = np.flatnonzero(row_t == PGS_CONSTRAINT_TYPE_FRICTION)
-                self.assertEqual(len(fric_idx) % 2, 0)
+                parent_counts: dict[int, int] = {}
                 for fi in fric_idx:
                     parent = int(mf_parents[w, fi])
                     self.assertGreaterEqual(parent, 0)
                     self.assertLess(parent, cnt)
                     self.assertEqual(int(row_t[parent]), PGS_CONSTRAINT_TYPE_CONTACT)
+                    parent_counts[parent] = parent_counts.get(parent, 0) + 1
+                for p_cnt in parent_counts.values():
+                    self.assertEqual(p_cnt, 2)
 
             self.assertTrue(solver.virtual_memory_stats()["sticky_overflow_mf"])
             # Shape-property notification must NOT clear sticky overflow.
@@ -301,11 +411,17 @@ class TestSolverSteelVmm(unittest.TestCase):
         finally:
             solver.close()
 
-        # Velocity-only truncation: 1 box on ground -> 8 contact rows (fit easily in initial_rows=10),
-        # while high initial velocity triggers 6 velocity-limit rows -> 8 + 6 = 14 > 10.
+        # Velocity-only truncation: compare against an uncapped dense reference on identical contacts,
+        # proving ALL contact+friction rows fit and are preserved, while velocity-limit rows have a positive deficit.
         model_vl = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0", velocity_limit=0.1)
         pipe_vl = newton.CollisionPipeline(model_vl, include_static_kinematic_pairs=False)
         contacts_vl = pipe_vl.contacts()
+        ref_vl = SolverSteel(
+            model_vl,
+            free_body_constraint_max=512,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
         solver_vl = SolverSteel(
             model_vl,
             free_body_constraint_max=512,
@@ -317,25 +433,66 @@ class TestSolverSteelVmm(unittest.TestCase):
             virtual_memory_row_block=32,
         )
         try:
-            s0, s1, ctrl = model_vl.state(), model_vl.state(), model_vl.control()
+            s0, s1, s_ref0, s_ref1, ctrl = (
+                model_vl.state(),
+                model_vl.state(),
+                model_vl.state(),
+                model_vl.state(),
+                model_vl.control(),
+            )
             qd = s0.body_qd.numpy()
             qd[:, :3] = 5.0
             s0.body_qd.assign(qd)
+            s_ref0.body_qd.assign(qd)
             jqd = s0.joint_qd.numpy()
             jqd[:] = 5.0
             s0.joint_qd.assign(jqd)
+            s_ref0.joint_qd.assign(jqd)
             pipe_vl.collide(s0, contacts_vl)
+            ref_vl.step(s_ref0, s_ref1, ctrl, contacts_vl, 1.0 / 240.0)
             solver_vl.step(s0, s1, ctrl, contacts_vl, 1.0 / 240.0)
             wp.synchronize()
-            # Prove all contacts fit (8 <= 10), so overflow came strictly from velocity-limit rows.
-            mf_types = solver_vl._mf_row_type.numpy()
-            mf_cnt = solver_vl._mf_constraint_count.numpy()
-            contact_and_fric = np.sum(
-                (mf_types[:, :10] == PGS_CONSTRAINT_TYPE_CONTACT) | (mf_types[:, :10] == PGS_CONSTRAINT_TYPE_FRICTION),
-                axis=1,
+
+            ref_types = ref_vl._mf_row_type.numpy()
+            ref_cnt = ref_vl._mf_constraint_count.numpy()
+            cap_types = solver_vl._mf_row_type.numpy()
+            cap_cnt = solver_vl._mf_constraint_count.numpy()
+
+            ref_cf = np.array(
+                [
+                    int(
+                        np.sum(
+                            (ref_types[w, : int(ref_cnt[w])] == PGS_CONSTRAINT_TYPE_CONTACT)
+                            | (ref_types[w, : int(ref_cnt[w])] == PGS_CONSTRAINT_TYPE_FRICTION)
+                        )
+                    )
+                    for w in range(512)
+                ]
             )
-            self.assertTrue(np.all(contact_and_fric <= 10))
-            self.assertTrue(np.all(mf_cnt <= 10))
+            cap_cf = np.array(
+                [
+                    int(
+                        np.sum(
+                            (cap_types[w, : int(cap_cnt[w])] == PGS_CONSTRAINT_TYPE_CONTACT)
+                            | (cap_types[w, : int(cap_cnt[w])] == PGS_CONSTRAINT_TYPE_FRICTION)
+                        )
+                    )
+                    for w in range(512)
+                ]
+            )
+            ref_vlim = np.array(
+                [int(np.sum(ref_types[w, : int(ref_cnt[w])] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)) for w in range(512)]
+            )
+            cap_vlim = np.array(
+                [int(np.sum(cap_types[w, : int(cap_cnt[w])] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)) for w in range(512)]
+            )
+
+            self.assertTrue(np.all(ref_cf > 0))
+            self.assertTrue(np.all(ref_cf <= 10))
+            np.testing.assert_array_equal(cap_cf, ref_cf)
+            self.assertTrue(np.all(ref_vlim > 0))
+            self.assertTrue(np.all(cap_vlim < ref_vlim))
+            self.assertTrue(np.all(cap_cnt <= 10))
             self.assertTrue(solver_vl.virtual_memory_stats()["sticky_overflow_mf"])
             # Full unmasked reset clears sticky overflow.
             solver_vl.reset(s1)

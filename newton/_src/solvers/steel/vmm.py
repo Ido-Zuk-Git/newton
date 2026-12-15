@@ -143,8 +143,10 @@ class CudaVmmBuffer:
         self.granularity = vmm_allocation_granularity(device)
         self.virtual_bytes = _align_up(int(virtual_bytes), self.granularity)
         self._mapped_bytes = 0
-        self._chunks: list[tuple[int, int, ctypes.c_uint64]] = []
+        # Each chunk entry: [offset_ptr, delta, handle, needs_unmap, needs_release].
+        self._chunks: list[list] = []
         self._closed = False
+        self._tearing_down = False
 
         base = ctypes.c_uint64(0)
         with wp.ScopedDevice(device):
@@ -170,8 +172,8 @@ class CudaVmmBuffer:
 
     def stage_map(self, byte_count: int, *, stream: wp.Stream) -> tuple[int, int, ctypes.c_uint64] | None:
         """Map and zero-initialize new tail pages up to ``byte_count``; returns a staged chunk for commit/rollback."""
-        if self._closed:
-            raise RuntimeError("Cannot map a closed CudaVmmBuffer.")
+        if self._closed or self._tearing_down:
+            raise RuntimeError("Cannot map a closed or tearing-down CudaVmmBuffer.")
         if byte_count > self.virtual_bytes:
             raise ValueError(f"Requested {byte_count} bytes exceeds virtual reservation {self.virtual_bytes}.")
         if byte_count <= self._mapped_bytes:
@@ -228,24 +230,48 @@ class CudaVmmBuffer:
         except Exception:
             if memset_queued:
                 wp.synchronize_stream(stream)
-            if mapped:
-                self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
-            if created:
-                self._lib.cuMemRelease(handle)
+            needs_unmap = mapped
+            needs_release = created
+            if needs_unmap:
+                rc_u = self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
+                if rc_u == 0:
+                    needs_unmap = False
+            if needs_release:
+                rc_r = self._lib.cuMemRelease(handle)
+                if rc_r == 0:
+                    needs_release = False
+            if needs_unmap or needs_release:
+                self._chunks.append([offset_ptr, delta, handle, needs_unmap, needs_release])
+                self._tearing_down = True
             raise
         return (offset_ptr, delta, handle)
 
     def commit_staged(self, chunk: tuple[int, int, ctypes.c_uint64]) -> None:
-        self._chunks.append(chunk)
-        self._mapped_bytes += chunk[1]
+        offset_ptr, delta, handle = chunk
+        self._chunks.append([offset_ptr, delta, handle, True, True])
+        self._mapped_bytes += delta
 
     def rollback_staged(self, chunk: tuple[int, int, ctypes.c_uint64], *, stream: wp.Stream) -> None:
         """Quiesce any queued memset on ``stream``, then unmap and release a staged chunk."""
         offset_ptr, delta, handle = chunk
+        needs_unmap = True
+        needs_release = True
+        rc_u = 0
+        rc_r = 0
         with wp.ScopedDevice(self.device):
             wp.synchronize_stream(stream)
-            self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
-            self._lib.cuMemRelease(handle)
+            rc_u = self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
+            if rc_u == 0:
+                needs_unmap = False
+            rc_r = self._lib.cuMemRelease(handle)
+            if rc_r == 0:
+                needs_release = False
+        if needs_unmap or needs_release:
+            self._chunks.append([offset_ptr, delta, handle, needs_unmap, needs_release])
+            self._tearing_down = True
+            if rc_u != 0:
+                raise RuntimeError(f"rollback cuMemUnmap failed with CUDA error {rc_u}")
+            raise RuntimeError(f"rollback cuMemRelease failed with CUDA error {rc_r}")
 
     def view(
         self,
@@ -254,8 +280,8 @@ class CudaVmmBuffer:
         *,
         strides: tuple[int, ...] | None = None,
     ) -> wp.array:
-        if self._closed:
-            raise RuntimeError("Cannot create view on a closed CudaVmmBuffer.")
+        if self._closed or self._tearing_down:
+            raise RuntimeError("Cannot create view on a closed or tearing-down CudaVmmBuffer.")
         return wp.array(
             ptr=self.base_ptr,
             dtype=dtype,
@@ -269,24 +295,31 @@ class CudaVmmBuffer:
     def close(self, *, streams: Sequence[wp.Stream] = (), best_effort: bool = False) -> None:
         if self._closed:
             return
+        self._tearing_down = True
         first_err: Exception | None = None
         with wp.ScopedDevice(self.device):
             for st in streams:
                 wp.synchronize_stream(st)
             wp.synchronize_device(self.device)
             remaining = []
-            for offset_ptr, delta, handle in reversed(self._chunks):
-                rc_unmap = self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
-                rc_rel = self._lib.cuMemRelease(handle)
-                if rc_unmap != 0 or rc_rel != 0:
-                    remaining.append((offset_ptr, delta, handle))
-                    if first_err is None:
-                        if rc_unmap != 0:
-                            first_err = RuntimeError(f"cuMemUnmap failed with CUDA error {rc_unmap}")
-                        else:
-                            first_err = RuntimeError(f"cuMemRelease failed with CUDA error {rc_rel}")
+            for entry in reversed(self._chunks):
+                offset_ptr, delta, handle, needs_unmap, needs_release = entry
+                if needs_unmap:
+                    rc_unmap = self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
+                    if rc_unmap == 0:
+                        needs_unmap = False
+                    elif first_err is None:
+                        first_err = RuntimeError(f"cuMemUnmap failed with CUDA error {rc_unmap}")
+                if needs_release:
+                    rc_rel = self._lib.cuMemRelease(handle)
+                    if rc_rel == 0:
+                        needs_release = False
+                    elif first_err is None:
+                        first_err = RuntimeError(f"cuMemRelease failed with CUDA error {rc_rel}")
+                if needs_unmap or needs_release:
+                    remaining.append([offset_ptr, delta, handle, needs_unmap, needs_release])
             self._chunks = list(reversed(remaining))
-            self._mapped_bytes = sum(delta for _, delta, _ in self._chunks)
+            self._mapped_bytes = sum(entry[1] for entry in self._chunks if entry[3])
             if self.base_ptr and not self._chunks:
                 rc_free = self._lib.cuMemAddressFree(
                     ctypes.c_uint64(self.base_ptr), ctypes.c_size_t(self.virtual_bytes)
@@ -295,10 +328,10 @@ class CudaVmmBuffer:
                     self.base_ptr = 0
                 elif first_err is None:
                     first_err = RuntimeError(f"cuMemAddressFree failed with CUDA error {rc_free}")
+        if not self._chunks and self.base_ptr == 0:
+            self._closed = True
         if first_err is not None and not best_effort:
             raise first_err
-        if first_err is None:
-            self._closed = True
 
     def __del__(self) -> None:
         try:
@@ -365,9 +398,20 @@ class CudaVmmBufferGroup:
                 delta_total += chunk[1]
             return delta_total
 
-    def close(self, *, streams: Sequence[wp.Stream] = ()) -> None:
+    @property
+    def is_closed(self) -> bool:
+        return all(buf.closed for buf, _ in self._entries)
+
+    def close(self, *, streams: Sequence[wp.Stream] = (), best_effort: bool = False) -> None:
+        first_err: Exception | None = None
         for buf, _ in self._entries:
-            buf.close(streams=streams)
+            try:
+                buf.close(streams=streams, best_effort=best_effort)
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None and not best_effort:
+            raise first_err
 
 
 def _make_alloc_prop(ordinal: int) -> _CUmemAllocationProp:

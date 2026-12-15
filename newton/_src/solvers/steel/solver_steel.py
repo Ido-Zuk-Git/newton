@@ -9601,8 +9601,6 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def close(self) -> None:
         """Release any CUDA VMM mappings owned by this solver after quiescing streams."""
-        if self._vmm_closed:
-            return
         self._vmm_closed = True
         if self._vmm_mf_group is not None:
             self._vmm_mf_group.close(streams=self._vmm_consumer_streams())
