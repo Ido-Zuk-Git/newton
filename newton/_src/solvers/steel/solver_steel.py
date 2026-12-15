@@ -5324,8 +5324,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         captured one keeps the counts. The flags cover joint coordinates, frames and axes (joint), armature (joint
         DOF, DOF inertial), kinematic DOFs (body), body mass, inertia and COM (body inertial) and the coefficients
         (constraint). The flags only choose what triggers a recount: a recounted articulation reads all of its
-        current inputs. A replaced input array must keep its shape and dtype, or the notification raises
-        :class:`ValueError` before applying anything.
+        current inputs. Before applying anything, such an eager notification raises :class:`ValueError` when one of
+        the model arrays the coupling reads was replaced by an array of another shape, dtype or device.
 
         Body, inertial, joint DOF, DOF inertial and shape changes discard the warm-start
         impulses of the worlds selected by ``world_mask``. With friction patches, shape changes
@@ -6737,7 +6737,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             source = self._mimic_coupling_source(name)
             if source.shape != shape or source.dtype != dtype or source.device != self.model.device:
                 raise ValueError(
-                    f"SolverSteel: model {name} no longer has shape {shape} and its dtype; reconstruct the solver"
+                    f"SolverSteel: model {name} changed shape, dtype or device since construction; reconstruct the solver"
                 )
 
     def _mimic_coupling_words(self, name: str) -> tuple[wp.array, wp.array]:
