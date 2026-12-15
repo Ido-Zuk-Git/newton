@@ -33,6 +33,8 @@ def _build_box_stack_scene(
     if velocity_limit is not None or sleeping:
         SolverSteel.register_custom_attributes(builder)
     tpl = newton.ModelBuilder()
+    if velocity_limit is not None or sleeping:
+        SolverSteel.register_custom_attributes(tpl)
     for i in range(boxes_per_world):
         b = tpl.add_body(
             xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + i * 0.195), wp.quat_identity()),
