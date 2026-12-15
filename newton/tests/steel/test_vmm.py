@@ -802,6 +802,20 @@ class TestSolverSteelVmm(unittest.TestCase):
                 wp.synchronize()
                 np.testing.assert_array_equal(s_v.body_q.numpy().view(np.uint32), s_d.body_q.numpy().view(np.uint32))
                 np.testing.assert_array_equal(s_v.body_qd.numpy().view(np.uint32), s_d.body_qd.numpy().view(np.uint32))
+            # Force a second friction-patch VMM growth after radix-sort scratch has been populated,
+            # verifying [old_cap, 2*target) sentinel reset preserves exact bitwise parity.
+            prev_patch_cap = vmm.virtual_memory_stats()["patch_active_capacity"]
+            vmm._friction_patches.ensure_capacity(prev_patch_cap + 65536)
+            self.assertGreater(vmm.virtual_memory_stats()["patch_active_capacity"], prev_patch_cap)
+            for _ in range(3):
+                s_d.clear_forces()
+                s_v.clear_forces()
+                pipe.collide(s_d, contacts)
+                dense.step(s_d, s_d, ctrl, contacts, 1.0 / 240.0)
+                vmm.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
+                wp.synchronize()
+                np.testing.assert_array_equal(s_v.body_q.numpy().view(np.uint32), s_d.body_q.numpy().view(np.uint32))
+                np.testing.assert_array_equal(s_v.body_qd.numpy().view(np.uint32), s_d.body_qd.numpy().view(np.uint32))
         finally:
             vmm.close()
 
