@@ -257,6 +257,7 @@ from .kernels import (
     mask_passive_spring_stiffness,
     max_propagation_articulation_activity,
     offset64,
+    place_propagation_ring_overflow,
     populate_connect_J_for_size,
     populate_joint_velocity_limit_J_for_size,
     populate_mimic_J_for_size,
@@ -926,15 +927,19 @@ _RIGID_BODY_VLIM_RECONSTRUCT_ERROR = (
 
 
 @wp.kernel
-def _check_unexpected_rigid_body_velocity_limits(
+def _flag_unnotified_rigid_body_velocity_limits(
     free_bodies: wp.array[int],
+    body_flags: wp.array[wp.int32],
     max_linear: wp.array[float],
     max_angular: wp.array[float],
     flagged: wp.array[int],
 ):
-    """Flag when any free body has a finite positive velocity limit on a solver without velocity-limit slots."""
+    """Flag when any dynamic free body has a finite positive velocity limit on a solver without velocity-limit slots."""
     tid = wp.tid()
     body = free_bodies[tid]
+    # The row allocation skips kinematic bodies, so their limits are never enforced.
+    if (body_flags[body] & BodyFlags.KINEMATIC) != 0:
+        return
     lin = max_linear[body]
     ang = max_angular[body]
     if (wp.isfinite(lin) and lin > 0.0) or (wp.isfinite(ang) and ang > 0.0):
@@ -2019,7 +2024,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     Supported features:
 
-    - Joints: PRISMATIC, REVOLUTE, BALL, FIXED, D6 and root FREE / DISTANCE joints.
+    - Joints: PRISMATIC, REVOLUTE, BALL, FIXED, D6, FREE and DISTANCE joints. A FREE or DISTANCE
+      joint can root its articulation, be a second root of it or sit below one of its bodies; only a
+      DISTANCE joint that roots its articulation enforces its distance limits (see joint limits).
     - Joint drives: :attr:`~newton.Model.joint_target_ke` and
       :attr:`~newton.Model.joint_target_kd` on PRISMATIC, REVOLUTE and D6 DOFs. By
       default (``drive_mode="augmented"``) they are integrated implicitly by folding
@@ -2460,11 +2467,11 @@ class SolverSteel(SolverBase, CouplingInterface):
           it nonnegative.
         - ``steel:rigid_body_max_linear_velocity`` [m/s] and ``steel:rigid_body_max_angular_velocity`` [rad/s]
           bound the velocity of free bodies (``physxRigidBody:maxLinearVelocity`` and
-          ``physxRigidBody:maxAngularVelocity``, default unbounded). The solver adds their rows only when
-          a free body has a finite limit at construction; notify ``BODY_PROPERTIES`` after editing them.
-          Writing a first finite limit onto a solver constructed without one without notification latches
-          a device flag reported by :meth:`check_constraint_capacity` (and
-          :meth:`snapshot_constraint_status`) until :meth:`reset`; discard affected step outputs.
+          ``physxRigidBody:maxAngularVelocity``, default unbounded; zero and negative values also leave
+          the velocity unbounded). The solver adds their rows only when a free body has a finite positive
+          limit at construction; notify ``BODY_PROPERTIES`` after editing them. A step that sees a finite
+          positive limit on a solver constructed without one, without that notification, latches a flag
+          that :meth:`check_constraint_capacity` reports until :meth:`reset`.
         - ``steel:rigid_body_max_depenetration_velocity`` [m/s] bounds the Baumgarte correction
           velocity of penetrating contacts on free bodies and articulation links
           (``physxRigidBody:maxDepenetrationVelocity``, default unbounded). A contact takes the
@@ -2820,13 +2827,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                 of PRISMATIC, REVOLUTE and D6 DOFs with one row pair per limited DOF, after
                 scaling articulation velocities that already exceed a limit. A DOF at the builder's
                 default limit (``1e6``) or above has no rows. The free-body limits of
-                :meth:`register_custom_attributes` are enforced whenever those attributes are
-                registered, independently of this option.
+                :meth:`register_custom_attributes` are independent of this option. Their rows exist
+                only when a free body has a finite positive limit at construction; such a solver
+                applies later in-place edits of any free body's limits on the next step in which the
+                body is awake (a body asleep under ``enable_sleeping`` is frozen at rest). An eager
+                step reads a replaced array; a captured graph keeps the array it was captured with,
+                so recapture after replacing it. On a solver constructed without one, notifying
+                ``BODY_PROPERTIES`` after adding such a limit raises :class:`ValueError`; construct
+                a new solver to enforce it. With ``velocity_limit_activation_fraction=inf`` the
+                limits are off and the notification does not raise.
             velocity_limit_activation_fraction: Create the velocity-limit rows of a DOF only
                 when ``|qd| >= velocity_limit_activation_fraction * limit``. ``0`` creates
                 them for every limited DOF each step; ``inf`` never creates them. The gate
                 samples the velocity before the solve, so a DOF that crosses the threshold
-                during a step is clamped one step later. Must be in ``[0, 1]`` or ``inf``.
+                during a step is clamped one step later. The free-body velocity limits use the same
+                gate per axis. Must be in ``[0, 1]`` or ``inf``.
             velocity_limit_mode: How the joint and free-body velocity-limit rows are solved.
                 ``"releasable"`` gives each row an accumulated impulse ``lambda >= 0``, projected like
                 the contact and joint-limit rows: an impulse applied while a DOF overshot its limit
@@ -2949,7 +2964,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 follows the PhysX articulation force-drive update in every iteration, so
                 drives are solved together with contacts and limits instead of before them.
                 Without contacts or limits and below the effort limit, the converged row
-                reproduces the implicit drive of ``"augmented"``. Under effort saturation
+                reproduces the implicit drive of ``"augmented"`` at the default ``drive_stiffness_theta``. Under effort saturation
                 the two differ: ``"augmented"`` clamps the explicit drive force before the
                 implicit solve, while the row clamps its accumulated impulse at
                 ``joint_effort_limit * dt``. Drive rows are allocated first in each world, count against
@@ -3021,8 +3036,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             reuse_kinematics: Opt in to carrying the kinematics and inverse-dynamics terms the solver
                 forms when it publishes a step's body state into the next step, instead of re-deriving
                 them from the joint coordinates. The carry runs on CUDA only and stays off with
-                gradients, joint velocity limits, sleeping or the parallel tree; the attribute of the
-                same name reports whether it runs. Off by default: every step then re-derives the kinematics
+                gradients, joint velocity limits, sleeping, the parallel tree, a joint whose parent is a
+                body of another articulation (world-parented joints still carry), or a joint listed
+                before its parent body's joint; the attribute of
+                the same name reports whether it runs. Off by default: every step then re-derives the kinematics
                 from its input state and publishes through :func:`newton.eval_fk`, as before. With the
                 carry on,
                 the terms belong to the state object they were published into: :meth:`reset` drops
@@ -3452,12 +3469,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``BODY_PARENT_F`` sums contact wrenches with atomics, so it is outside this guarantee.
                 Steel's kernel modules always opt out of Warp's ``deterministic`` module option, so a
                 process-wide ``wp.config.deterministic`` only selects this mode.
-            nesterov_momentum: Accelerate the matrix-free Gauss-Seidel sweep by extrapolating its impulses
-                and their velocity response. An opposing projected correction restarts momentum (the
-                O'Donoghue-Candes gradient restart). The squared cosine between the correction and the
-                preceding lookahead scales extrapolation. A friction patch carrying traction into the solve
-                contributes its initial tangential impulse to both directions. Patch torsion limits angular extrapolation
-                to the magnitude of the projected angular correction.
+            nesterov_momentum: Accelerate the matrix-free Gauss-Seidel sweep with Nesterov momentum and
+                O'Donoghue-Candes gradient restart, as in MuJoCo's PGS solver. Each sweep extrapolates the
+                impulses and their velocity response together; momentum restarts when a sweep's projected
+                correction opposes the extrapolation or the velocity stops changing. The squared cosine between
+                the correction and the preceding extrapolation scales the step. A friction patch carrying
+                traction into the solve contributes its initial tangential impulse to both directions, and
+                contact torsion limits angular extrapolation to the projected angular correction.
                 Can converge in fewer iterations on stacks, mass ratios and long chains; gains appear above a
                 few iterations. The position and velocity passes each start fresh history. On CUDA this
                 preserves the selected mass factorization, row ownership, scheduling and propagation fusion.
@@ -3473,17 +3491,23 @@ class SolverSteel(SolverBase, CouplingInterface):
             drive_stiffness_theta: Weight ``theta`` in ``[0, 1]`` of the end-of-step position in the
                 spring force of ``drive_mode="augmented"`` drives,
                 ``-ke * (q + theta * dt * qd_next - target)``; damping stays implicit. For an
-                undamped drive-loaded mode of angular frequency ``w`` [rad/s], let
-                ``c = 1 + theta * (w * dt)^2``. ``1`` (the default) is backward Euler: every step
-                removes exactly the fraction ``1 - 1 / c`` of the mode's energy, so a mechanism that
-                flexes on impact and springs back loses rebound energy in proportion to ``dt``. For
-                other values the loss in a single step depends on the state; while the mode
-                oscillates, its amplitude envelope decays by ``c^(-1/2)`` per step. ``0`` is
-                symplectic Euler, as MuJoCo integrates position actuators, and conserves a modified
-                energy in its stable range. Values of at least ``0.5`` are unconditionally stable;
-                below ``0.5`` the step needs ``w * dt < 2 / sqrt(1 - 2 * theta)``, which is
-                ``w * dt < 2`` at ``0``. Values other than ``1`` require ``drive_mode="augmented"``;
-                other values raise :class:`ValueError`. Construction-only.
+                undamped drive-loaded mode of angular frequency ``w`` [rad/s] whose drive force stays
+                below ``joint_effort_limit``, let ``c = 1 + theta * (w * dt)^2``. ``1`` (the default)
+                is backward Euler: every step removes exactly the fraction ``1 - 1 / c`` of the mode's
+                energy, so a mechanism that flexes on impact and springs back loses rebound energy in
+                proportion to ``dt``. For other values the loss in a single step depends on the state;
+                while ``w * dt < 2 / (1 - theta)`` the step's eigenvalues are complex and the
+                amplitude envelope decays by ``c^(-1/2)`` per step; above that two real eigenvalues set
+                the response, which decays more slowly inside the stability bound below and grows outside
+                it. ``0`` is symplectic Euler, as MuJoCo integrates
+                position actuators, and conserves a modified energy in its stable range. Values of at
+                least ``0.5`` are unconditionally stable; below ``0.5`` the step needs
+                ``w * dt < 2 / sqrt(1 - 2 * theta)``, which is ``w * dt < 2`` at ``0``. A drive whose
+                diagonal ``theta * ke * dt^2 + kd * dt`` plus its passive damping term is zero (``theta = 0``
+                with no damping) or negative (a negative ``kd``) adds nothing to the mass matrix, and its
+                force acts explicitly.
+                Values other than ``1`` require ``drive_mode="augmented"``; other values raise
+                :class:`ValueError`. Construction-only.
             velocity_terms_theta: Weight ``theta`` in ``[0, 0.5]`` of the end-of-step velocity in the
                 velocity-product forces of the inverse dynamics (Coriolis, centrifugal, gyroscopic), in
                 first-order form: each step measures ``-theta * dt * H^-1 D (qd - qd_0)``, with ``D`` the
@@ -3632,7 +3656,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._enable_joint_friction = bool(enable_joint_friction)
         self._velocity_limit_activation_fraction = float(velocity_limit_activation_fraction)
         frac = self._velocity_limit_activation_fraction
-        if np.isnan(frac) or not (0.0 <= frac <= 1.0 or np.isinf(frac)):
+        if np.isnan(frac) or not (0.0 <= frac <= 1.0 or frac == np.inf):
             # Finite values above 1 would leave speeds in (limit, fraction * limit)
             # permanently unclamped: the row only allocates at |qd| >= fraction * limit.
             raise ValueError("velocity_limit_activation_fraction must be in [0, 1] or inf")
@@ -4696,7 +4720,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._composite_articulation_count and model.device.is_cuda and model._fk_joint_order is None
             else None
         )
-        # With a tree plan the global reduction walks the tree levels instead.
+        # With a tree plan the composite reduction walks the tree levels instead.
         self._tree_composite_launches = self._tree_plan_rows(composite_articulations)
         self._dummy_is_free_rigid = wp.zeros((1,), dtype=wp.int32, device=model.device)
         self._dummy_mf_slot_counter = wp.zeros((self._world_count,), dtype=wp.int32, device=model.device)
@@ -4803,6 +4827,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         # Carry the end-of-step kinematics and inverse-dynamics terms into the next step's first stage.
         reuse_requested = bool(reuse_kinematics)
+        # The carried publication takes a parent's twist from the solver's per-body buffer, which only the parent's
+        # own articulation writes; eval_fk reads the parent's body_qd. A model with a joint of any type whose
+        # parent body belongs to another articulation keeps publishing through eval_fk. A parent that no
+        # articulation places stays at rest in that buffer, as both publications treat it.
+        # The carried publication also places bodies in joint index order, while eval_fk places a parent's joint
+        # first, so a model with a joint listed before its parent body's joint keeps publishing through eval_fk.
+        outside_parent_joint = False
+        child_first_joint = False
+        if reuse_requested and model.joint_count and model.joint_articulation is not None:
+            joint_articulation = model.joint_articulation.numpy()
+            joint_parent = model.joint_parent.numpy()
+            body_articulation = np.full(max(model.body_count, 1), -1, dtype=np.int64)
+            placed = joint_articulation >= 0
+            body_articulation[model.joint_child.numpy()[placed]] = joint_articulation[placed]
+            parent_articulation = np.where(joint_parent >= 0, body_articulation[np.maximum(joint_parent, 0)], -1)
+            outside = (parent_articulation >= 0) & (parent_articulation != joint_articulation)
+            outside_parent_joint = bool(np.any(placed & outside))
+            child_first_joint = bool(np.any(placed & (model.joint_ancestor.numpy() > np.arange(model.joint_count))))
         self._reuse_kinematics_enabled = bool(
             reuse_requested
             and model.device.is_cuda
@@ -4812,6 +4854,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._enable_joint_velocity_limits
             and self._tree_plan is None
             and self._sleeping is None
+            and not outside_parent_joint
+            and not child_first_joint
         )
         # The public attribute reports whether the carry runs, as ``deterministic`` reports the mode in effect.
         self._reuse_kinematics = self._reuse_kinematics_enabled
@@ -4836,8 +4880,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._fk_id_next_state_token = 1
         # Worlds whose step read invalid joint friction; allocated after the step's buffers to keep their layout.
         self._joint_friction_invalid = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
-        # Nonzero when a step saw a finite rigid-body velocity limit on a solver built without limit slots.
-        self._unexpected_rigid_body_vlim = wp.zeros(1, dtype=wp.int32, device=model.device)
+        # Latched by a step that reads a finite rigid-body velocity limit the solver was built without.
+        self._unnotified_rigid_body_velocity_limit = wp.zeros(1, dtype=wp.int32, device=model.device)
         # Kinds of loss latched with constraint_overflow; check_constraint_capacity() names their capacities.
         self._overflow_causes = wp.zeros(
             (int(model.world_count) + 1, _OVERFLOW_CAUSE_COUNT), dtype=wp.int32, device=model.device
@@ -5286,8 +5330,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         carried bias wrench one step later unless ``MODEL_PROPERTIES`` is notified. A kinematic free
         body that was removed from the response at construction cannot become dynamic
         again; reconstruct the solver in that case. Body notifications re-read the rigid-body velocity
-        limits on the host and raise :class:`ValueError` when a free body gains a finite limit on a solver
-        constructed without one. Constraint changes re-check the MuJoCo
+        limits on the host and raise :class:`ValueError` when a free body gains a finite positive limit on a
+        solver constructed without one. Constraint changes re-check the MuJoCo
         equality rows: enabling one that the solver does not enforce raises
         :class:`NotImplementedError`. Capacity status in
         :attr:`constraint_overflow` is not cleared, see :meth:`reset`.
@@ -5334,6 +5378,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if (
             flags & ModelFlags.BODY_PROPERTIES
             and not self._has_rigid_body_velocity_limits
+            and not np.isinf(self._velocity_limit_activation_fraction)
             and self._free_rigid_bodies_have_velocity_limits()
         ):
             raise ValueError(_RIGID_BODY_VLIM_RECONSTRUCT_ERROR)
@@ -5719,7 +5764,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         world 0's rows, so selecting the global
         entry also discards world 0's warm-start impulses while a dynamic global
         articulation exists. Any reset, whatever its mask, also clears the solver-wide contact
-        torsion input error; it clears the disabled-tree-joint, invalid-joint-friction and
+        torsion input error and unnotified rigid-body velocity-limit flag (a limit that is still
+        there latches it again on the next step); it clears the disabled-tree-joint, invalid-joint-friction and
         rejected-shape-friction status of the selected worlds, keeping the last while a shape of the
         world still has a coefficient that is not finite. The reset is launched on the device
         without host synchronization and can be captured in a CUDA graph. A full reset
@@ -5761,7 +5807,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._device_torsion is not None:
             # The torsion status is solver-wide; a cause that persists latches again on the next step.
             self._device_torsion.clear_status()
-        self._unexpected_rigid_body_vlim.zero_()
+        self._unnotified_rigid_body_velocity_limit.zero_()
         world_mask = self._normalize_reset_world_mask(world_mask)
         if self._rod_material is not None:
             self._rod_material.reset(self.model, world_mask)
@@ -6648,8 +6694,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         joint_articulation = model.joint_articulation.numpy()
         joints = np.flatnonzero((model.joint_type.numpy() == int(JointType.DISTANCE)) & (joint_articulation >= 0))
-        # The rows and the projection are written and tested only for a DISTANCE joint that roots its
-        # articulation; descendant DISTANCE joints are not covered yet.
+        # The anchor-distance rows act on the DOFs of a world-parented first joint only.
         root = (joints == model.articulation_start.numpy()[joint_articulation[joints]]) & (
             model.joint_parent.numpy()[joints] < 0
         )
@@ -9034,12 +9079,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._refresh_free_root_anchors()
 
     def _free_rigid_bodies_have_velocity_limits(self) -> bool:
-        """Return whether a free rigid body has a finite positive linear or angular velocity limit (host read)."""
+        """Return whether a dynamic free rigid body has a finite positive linear or angular velocity limit (host read)."""
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
         if not self._has_free_rigid_bodies or linear is None or angular is None:
             return False
         bodies = self._free_rigid_body_indices.numpy()
+        bodies = bodies[(self.model.body_flags.numpy()[bodies] & int(BodyFlags.KINEMATIC)) == 0]
         limits = np.concatenate((linear.numpy()[bodies], angular.numpy()[bodies]))
         return bool(np.any(np.isfinite(limits) & (limits > 0.0)))
 
@@ -11035,17 +11081,21 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _check_rigid_body_velocity_limit_slots(self) -> None:
         """Latch a device flag if a finite rigid-body velocity limit appears on a solver without limit slots."""
-        if not self._has_free_rigid_bodies or self._has_rigid_body_velocity_limits:
+        if (
+            not self._has_free_rigid_bodies
+            or self._has_rigid_body_velocity_limits
+            or np.isinf(self._velocity_limit_activation_fraction)
+        ):
             return
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
         if linear is None or angular is None:
             return
         wp.launch(
-            _check_unexpected_rigid_body_velocity_limits,
+            _flag_unnotified_rigid_body_velocity_limits,
             dim=self._free_rigid_body_count,
-            inputs=[self._free_rigid_body_indices, linear, angular],
-            outputs=[self._unexpected_rigid_body_vlim],
+            inputs=[self._free_rigid_body_indices, self.model.body_flags, linear, angular],
+            outputs=[self._unnotified_rigid_body_velocity_limit],
             device=self.model.device,
         )
 
@@ -12419,11 +12469,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         input, while a failing eager step raised from :meth:`step`. Torsion rows dropped for
         capacity are a capacity loss of their worlds. With ``contact_compliance``,
         also raises if a captured step rejected its compliant contacts since the last :meth:`reset`;
-        discard the output of the replays since the last check. Also raises if any eager or captured
-        step since the last :meth:`reset` saw a finite positive ``steel:rigid_body_max_linear_velocity``
-        or ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit slots;
-        discard the output of affected steps and reconstruct the solver with a finite limit (or restore
-        unbounded limits and :meth:`reset`).
+        discard the output of the replays since the last check. Also raises if a step since the last
+        :meth:`reset` read a finite positive ``steel:rigid_body_max_linear_velocity`` or
+        ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit rows
+        (an edit made without notifying ``BODY_PROPERTIES``, which would have raised); those steps
+        ignored the limit, so discard their output and reconstruct the solver, or restore unbounded
+        limits and :meth:`reset`.
 
         Reads the status on the host, so call it outside CUDA graph capture, for example at
         an observation boundary. Kernels can read :attr:`constraint_overflow` directly without
@@ -12468,7 +12519,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 _contact_compliance.validate(arrays["compliance"], clear=False)
             except (RuntimeError, ValueError) as error:
                 raise RuntimeError(f"Steel contact compliance rejected its input: {error}") from error
-        if int(arrays["unexpected_rigid_body_vlim"].numpy()[0]) != 0:
+        if int(arrays["unnotified_rigid_body_velocity_limit"].numpy()[0]) != 0:
             raise RuntimeError(f"Steel: {_RIGID_BODY_VLIM_RECONSTRUCT_ERROR}")
         disabled = np.flatnonzero(arrays["disabled_tree_joint"].numpy())
         if disabled.size:
@@ -12579,7 +12630,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         sources = {
             "disabled_tree_joint": self._disabled_tree_joint,
             "joint_friction_invalid": self._joint_friction_invalid,
-            "unexpected_rigid_body_vlim": self._unexpected_rigid_body_vlim,
+            "unnotified_rigid_body_velocity_limit": self._unnotified_rigid_body_velocity_limit,
             "shape_friction_invalid": self._shape_mu_invalid,
             "shape_friction_rejected": self._shape_friction_rejected,
             "angular_friction_invalid": self._angular_mu_invalid,
@@ -16680,7 +16731,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_ring_overflow = wp.zeros(
             (worlds * rows if self._friction_anchors_enabled else 1,), dtype=wp.int32, device=device
         )
-        self._color_ring_overflow_cursor = wp.zeros((worlds,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_count = wp.zeros((units,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_offset = wp.zeros((units,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_units = wp.full((1,), units, dtype=wp.int32, device=device)
+        self._color_ring_overflow_total = wp.zeros((1,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_scratch = wp.zeros(_scan_scratch_size(units, device), dtype=wp.int64, device=device)
         self._color_unit_friction_setup = wp.zeros(
             (units * PROPAGATION_UNIT_FRICTION_SETUP,), dtype=wp.float32, device=device
         )
@@ -19333,7 +19388,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         rows = self._propagation_max_constraints
         units = self._propagation_unit_max
         entries = PROPAGATION_COLOR_TAIL + 2
-        self._color_ring_overflow_cursor.zero_()
         wp.launch(
             gather_propagation_unit_meta,
             dim=self._world_count * units,
@@ -19349,15 +19403,36 @@ class SolverSteel(SolverBase, CouplingInterface):
                 body_b,
                 self._propagation_body_local_slot,
                 self._propagation_constraint_count,
-                self._color_ring_overflow_cursor,
                 int(self._colored_straight_line),
                 self._propagation_row_contact,
                 self._contact_units,
                 self._contact_unit_response,
             ],
-            outputs=[self._color_unit_meta, self._color_ring_overflow],
+            outputs=[self._color_unit_meta, self._color_ring_overflow_count],
             device=device,
         )
+        if self._friction_anchors_enabled:
+            # Overflow offsets come from a scan in unit order, so every replay lays the lists out identically.
+            scan_with_total(
+                self._color_ring_overflow_count,
+                self._color_ring_overflow_offset,
+                self._color_ring_overflow_units,
+                self._color_ring_overflow_total,
+                self._color_ring_overflow_scratch,
+            )
+            wp.launch(
+                place_propagation_ring_overflow,
+                dim=self._world_count * units,
+                inputs=[
+                    rows,
+                    units,
+                    self._propagation_row_parent,
+                    self._color_ring_overflow_count,
+                    self._color_ring_overflow_offset,
+                ],
+                outputs=[self._color_unit_meta, self._color_ring_overflow],
+                device=device,
+            )
         wp.launch(
             _get_colored_friction_setup_kernel(rows, entries, device.arch, units),
             dim=self._world_count * units,
@@ -23794,6 +23869,7 @@ def _get_pgs_solve_mf_gs_kernel(
         pair_cache,
         torsion_links,
         nesterov_momentum,
+        patch_anchors,
     )
     if stream_mf_lambda:
         name += "_stream"
@@ -23988,6 +24064,7 @@ def _mf_gs_kernel_name(
     pair_cache: bool = False,
     torsion_links: bool = False,
     nesterov_momentum: bool = False,
+    patch_anchors: bool = False,
 ) -> str:
     """Return the unique name of one matrix-free Gauss-Seidel kernel shape."""
     return (
@@ -24005,6 +24082,7 @@ def _mf_gs_kernel_name(
         f"{'_free_rigid_angular' if free_rigid_angular_friction else ''}"
         f"{'_articulated_rolling' if articulated_rolling else ''}"
         f"{'_momentum' if nesterov_momentum else ''}"
+        f"{'_anchors' if nesterov_momentum and patch_anchors else ''}"
     )
 
 
