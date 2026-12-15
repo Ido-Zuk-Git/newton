@@ -75,6 +75,18 @@ def _cu_check(status: int, op: str) -> None:
         raise RuntimeError(f"CUDA VMM call {op} failed with error code {status}.")
 
 
+def is_stream_capturing(stream: wp.Stream) -> bool:
+    """Return True if ``stream`` is under Warp or external CUDA stream capture."""
+    if stream.is_capturing:
+        return True
+    lib = _load_cuda_driver()
+    if lib is None:
+        return False
+    status = ctypes.c_int(0)
+    rc = lib.cuStreamIsCapturing(ctypes.c_void_p(stream.cuda_stream), ctypes.byref(status))
+    return rc == 0 and status.value != 0
+
+
 def is_vmm_supported(device: wp.Device) -> bool:
     """Return True when ``device`` is a CUDA device supporting driver VMM."""
     if not device.is_cuda:

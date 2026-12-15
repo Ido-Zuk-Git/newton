@@ -9514,10 +9514,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not self.model.device.is_cuda:
             return False
         stream = wp.get_stream(self.model.device)
-        return bool(
-            stream.is_capturing
-            or wp._src.context.runtime.core.wp_cuda_stream_is_capturing(stream.cuda_stream)
-        )
+        return _vmm.is_stream_capturing(stream)
 
     def virtual_memory_stats(self) -> dict[str, int | bool | str]:
         """Return virtual/physical memory statistics (Policy B ``sticky_demand_mf`` records actual slot demand)."""

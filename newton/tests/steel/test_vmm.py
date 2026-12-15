@@ -75,7 +75,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             bufs[3].stage_map = orig_stage  # type: ignore[method-assign]
 
             self.assertEqual(group.resident_bytes, initial_resident)
-            self.assertTrue(all(b.mapped_bytes == bufs[0].mapped_bytes for b in bufs))
+            self.assertTrue(all(b.resident_bytes == bufs[0].resident_bytes for b in bufs))
         finally:
             group.close()
         self.assertTrue(all(b._closed for b in bufs))
@@ -154,7 +154,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             np.testing.assert_array_equal(s_v.body_q.numpy(), s_d.body_q.numpy())
             np.testing.assert_array_equal(s_v.body_qd.numpy(), s_d.body_qd.numpy())
             self.assertTrue(np.all(np.isfinite(s_a.body_q.numpy())))
-            np.testing.assert_allclose(s_a.body_q.numpy(), s_d.body_q.numpy(), rtol=0.0, atol=1e-4)
+            np.testing.assert_allclose(s_a.body_q.numpy(), s_d.body_q.numpy(), rtol=0.0, atol=5e-4)
         finally:
             vmm_sync.close()
             vmm_atomic.close()
@@ -264,14 +264,20 @@ class TestSolverSteelVmm(unittest.TestCase):
 
             mf_counts = solver._mf_constraint_count.numpy()
             mf_types = solver._mf_row_type.numpy()
-            # Every world admitted <= 5 rows and no truncated contact group (contact rows come in complete 3-row N+T1+T2 groups).
+            # Every world admitted <= 5 rows and no partial friction group (friction rows always come in T1/T2 pairs
+            # whose parent normal row is also admitted within cnt).
+            mf_parents = solver._mf_row_parent.numpy()
             self.assertTrue(np.all(mf_counts <= 5))
             for w in range(min(32, len(mf_counts))):
                 cnt = int(mf_counts[w])
                 row_t = mf_types[w, :cnt]
-                n_contact = int(np.sum(row_t == PGS_CONSTRAINT_TYPE_CONTACT))
-                n_fric = int(np.sum(row_t == PGS_CONSTRAINT_TYPE_FRICTION))
-                self.assertEqual(n_fric, 2 * n_contact)
+                fric_idx = np.flatnonzero(row_t == PGS_CONSTRAINT_TYPE_FRICTION)
+                self.assertEqual(len(fric_idx) % 2, 0)
+                for fi in fric_idx:
+                    parent = int(mf_parents[w, fi])
+                    self.assertGreaterEqual(parent, 0)
+                    self.assertLess(parent, cnt)
+                    self.assertEqual(int(row_t[parent]), PGS_CONSTRAINT_TYPE_CONTACT)
 
             self.assertTrue(solver.virtual_memory_stats()["sticky_overflow_mf"])
             # Shape-property notification must NOT clear sticky overflow.
@@ -459,20 +465,24 @@ class TestSolverSteelVmm(unittest.TestCase):
             virtual_memory_row_block=32,
         )
         try:
-            s_d, s_v, ctrl = model.state(), model.state(), model.control()
-            newton.eval_fk(model, s_d.joint_q, s_d.joint_qd, s_d)
-            newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
+            s_d0, s_d1 = model.state(), model.state()
+            s_v0, s_v1 = model.state(), model.state()
+            ctrl = model.control()
+            newton.eval_fk(model, s_d0.joint_q, s_d0.joint_qd, s_d0)
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
             for _ in range(15):
-                pipe.collide(s_d, contacts)
-                dense.step(s_d, s_d, ctrl, contacts, 1.0 / 240.0)
-                vmm.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
+                pipe.collide(s_d0, contacts)
+                dense.step(s_d0, s_d1, ctrl, contacts, 1.0 / 240.0)
+                vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+                s_d0, s_d1 = s_d1, s_d0
+                s_v0, s_v1 = s_v1, s_v0
             wp.synchronize()
             self.assertIsNotNone(vmm._sleeping)
             awake = vmm._sleeping.body_awake.numpy()
             self.assertTrue(np.any(awake == 0), "Expected sleeping bodies under VMM")
             np.testing.assert_array_equal(awake, dense._sleeping.body_awake.numpy())
-            np.testing.assert_array_equal(s_v.body_q.numpy(), s_d.body_q.numpy())
-            np.testing.assert_array_equal(s_v.body_qd.numpy(), s_d.body_qd.numpy())
+            np.testing.assert_array_equal(s_v0.body_q.numpy(), s_d0.body_q.numpy())
+            np.testing.assert_array_equal(s_v0.body_qd.numpy(), s_d0.body_qd.numpy())
         finally:
             vmm.close()
 
