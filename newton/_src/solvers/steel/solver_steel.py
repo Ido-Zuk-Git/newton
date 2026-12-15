@@ -3622,7 +3622,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._vmm_mapped_mf_rows = self._free_body_constraint_max
         self._vmm_dense_enabled = False
         self._vmm_dense_group: _vmm.CudaVmmBufferGroup | None = None
-        self._vmm_mapped_dense_rows = self._articulation_constraint_max
+        self._vmm_mapped_dense_rows = 0
         self._vmm_mf_demand: wp.array | None = None
         self._vmm_demand_pair: wp.array | None = None
         self._vmm_pinned_pair: _vmm.CudaPinnedInt32 | None = None
@@ -9320,10 +9320,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         shape = (self._world_count, self._articulation_constraint_max)
         if self._sparse_mass_matrix_active or self._packed_rod_size is not None:
             # Sparse rows store factor-coordinate responses instead of world J and Y.
+            self._vmm_mapped_dense_rows = self._articulation_constraint_max
             self._J_world = self._Y_world = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
         elif self._jy_world_aliased:
             # One articulation per world in a single size group: the world-indexed
             # views alias the group buffers, so no gather or duplicate storage is needed.
+            self._vmm_mapped_dense_rows = self._articulation_constraint_max
             size = self._size_groups[0]
             self._J_world = self._J_by_size[size]
             self._Y_world = self._Y_by_size[size]
@@ -9365,6 +9367,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._vmm_demand_pair = wp.zeros((2,), dtype=wp.int32, device=device)
                 self._vmm_pinned_pair = _vmm.CudaPinnedInt32(2, device)
             else:
+                self._vmm_mapped_dense_rows = d_rows
                 self._J_world = wp.zeros((*shape, d_dofs), dtype=wp.float32, device=device)
                 self._Y_world = wp.zeros((*shape, d_dofs), dtype=wp.float32, device=device)
         self._rhs = wp.zeros(shape, dtype=wp.float32, device=device)
