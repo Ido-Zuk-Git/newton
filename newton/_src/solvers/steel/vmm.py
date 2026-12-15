@@ -76,8 +76,8 @@ def _cu_check(status: int, op: str) -> None:
 
 
 def is_stream_capturing(stream: wp.Stream) -> bool:
-    """Return True if ``stream`` is under Warp or external CUDA stream capture."""
-    if stream.is_capturing:
+    """Return True if ``stream`` (or its device) is under Warp or external CUDA stream capture."""
+    if stream.is_capturing or stream.device.is_capturing:
         return True
     lib = _load_libcuda()
     if lib is None:

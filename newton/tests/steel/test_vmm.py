@@ -285,9 +285,9 @@ class TestSolverSteelVmm(unittest.TestCase):
             solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
             self.assertTrue(solver.virtual_memory_stats()["sticky_overflow_mf"])
             # Disjoint-world masked reset must NOT clear sticky overflow.
-            mask = np.zeros(512, dtype=bool)
+            mask = np.zeros(513, dtype=bool)
             mask[0] = True
-            solver.reset_solver(s1, world_mask=wp.array(mask, dtype=wp.bool, device="cuda:0"))
+            solver.reset(s1, world_mask=wp.array(mask, dtype=wp.bool, device="cuda:0"))
             self.assertTrue(solver.virtual_memory_stats()["sticky_overflow_mf"])
             # Explicit growth must NOT clear sticky overflow.
             self.assertTrue(solver.grow_virtual_memory())
@@ -336,7 +336,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertTrue(np.all(mf_cnt <= 10))
             self.assertTrue(solver_vl.virtual_memory_stats()["sticky_overflow_mf"])
             # Full unmasked reset clears sticky overflow.
-            solver_vl.reset_solver(s1)
+            solver_vl.reset(s1)
             self.assertFalse(solver_vl.virtual_memory_stats()["sticky_overflow_mf"])
         finally:
             solver_vl.close()
@@ -362,9 +362,10 @@ class TestSolverSteelVmm(unittest.TestCase):
             newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
             pipe.collide(s0, contacts)
             # 1. Partial mapping rejected under Warp ScopedCapture on non-default stream.
-            with self.assertRaisesRegex(RuntimeError, "ensure_virtual_memory_rows"):
-                with wp.ScopedCapture(stream=stream):
-                    solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+            with wp.ScopedStream(stream):
+                with self.assertRaisesRegex(RuntimeError, "ensure_virtual_memory_rows"):
+                    with wp.ScopedCapture(stream=stream):
+                        solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
 
             # 2. Partial mapping rejected under external CUDA driver capture (cuStreamBeginCapture).
             lib = ctypes.CDLL("libcuda.so.1")
