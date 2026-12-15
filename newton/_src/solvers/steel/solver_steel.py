@@ -5323,7 +5323,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         whatever ``world_mask`` selects, and recounts on the host only the articulations whose inputs changed; a
         captured one keeps the counts. The flags cover joint coordinates, frames and axes (joint), armature (joint
         DOF, DOF inertial), kinematic DOFs (body), body mass, inertia and COM (body inertial) and the coefficients
-        (constraint).
+        (constraint). The flags only choose what triggers a recount: a recounted articulation reads all of its
+        current inputs. A replaced input array must keep its shape and dtype, or the notification raises
+        :class:`ValueError` before applying anything.
 
         Body, inertial, joint DOF, DOF inertial and shape changes discard the warm-start
         impulses of the worlds selected by ``world_mask``. With friction patches, shape changes
@@ -5364,6 +5366,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                 discards the warm-start impulses of every world.
         """
         world_mask = self._normalize_reset_world_mask(world_mask)
+        dof_inertial = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+        coupling_inputs = (
+            ModelFlags.JOINT_PROPERTIES
+            | dof_inertial
+            | ModelFlags.BODY_PROPERTIES
+            | ModelFlags.BODY_INERTIAL_PROPERTIES
+            | ModelFlags.CONSTRAINT_PROPERTIES
+        )
+        capturing = self.model.device.is_capturing
+        recount_coupling = bool(self._symmetric_momentum and flags & coupling_inputs and not capturing)
+        if recount_coupling:
+            # Before anything reads a replaced array.
+            self._check_mimic_coupling_sources()
         if (
             flags & ModelFlags.BODY_PROPERTIES
             and not self._has_rigid_body_velocity_limits
@@ -5382,7 +5397,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._coupling_history_restore_pending = False
         if self._sleeping is not None:
             self._sleeping.notify(flags)
-        dof_inertial = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
         if flags & (
             ModelFlags.JOINT_PROPERTIES
             | dof_inertial
@@ -5453,15 +5467,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.SHAPE_PROPERTIES
         ):
             self._clear_warmstart_history(world_mask)
-        capturing = self.model.device.is_capturing
-        coupling_inputs = (
-            ModelFlags.JOINT_PROPERTIES
-            | dof_inertial
-            | ModelFlags.BODY_PROPERTIES
-            | ModelFlags.BODY_INERTIAL_PROPERTIES
-            | ModelFlags.CONSTRAINT_PROPERTIES
-        )
-        if self._symmetric_momentum and flags & coupling_inputs and not capturing:
+        if recount_coupling:
             self._update_mimic_coupling(int(flags))
         if self._enable_joint_friction and flags & dof_force and not capturing:
             self._validate_joint_friction()
@@ -6712,7 +6718,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     wp.array(word, dtype=int, device=device),
                     wp.array(word_member, dtype=int, device=device),
                     wp.zeros(word.shape[0], dtype=wp.int32, device=device),
-                    source.size,
+                    (source.shape, source.dtype),
                 )
             )
         self._mimic_coupling_changed = wp.zeros(max(member_count, 1), dtype=int, device=device)
@@ -6725,11 +6731,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             return self.model.mujoco.equality_constraint_polycoef
         return getattr(self.model, name)
 
-    def _mimic_coupling_words(self, name: str, size: int) -> tuple[wp.array, wp.array]:
+    def _check_mimic_coupling_sources(self) -> None:
+        """Raise :class:`ValueError` when an input of the mimic row coupling no longer has its construction layout."""
+        for _, name, _, _, _, (shape, dtype) in self._mimic_coupling_compare:
+            source = self._mimic_coupling_source(name)
+            if source.shape != shape or source.dtype != dtype or source.device != self.model.device:
+                raise ValueError(
+                    f"SolverSteel: model {name} no longer has shape {shape} and its dtype; reconstruct the solver"
+                )
+
+    def _mimic_coupling_words(self, name: str) -> tuple[wp.array, wp.array]:
         """Return an input of the mimic row coupling as contiguous 32-bit words, and the array that owns them."""
         source = self._mimic_coupling_source(name)
-        if source.size != size:
-            raise ValueError(f"SolverSteel: model {name} has {source.size} entries, not {size}; reconstruct the solver")
         if not source.is_contiguous:
             contiguous = wp.empty(source.shape, dtype=source.dtype, device=source.device)
             wp.copy(contiguous, source)
@@ -6749,9 +6762,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         else:
             changed.zero_()
             sources = []
-            for input_flags, name, word, member, previous, size in self._mimic_coupling_compare:
+            for input_flags, name, word, member, previous, _ in self._mimic_coupling_compare:
                 if flags & input_flags:
-                    sources.append(self._mimic_coupling_words(name, size))
+                    sources.append(self._mimic_coupling_words(name))
                     wp.launch(
                         compare_mimic_coupling_inputs,
                         word.shape[0],
@@ -6796,7 +6809,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         recounted = np.zeros(member_count, dtype=np.int32)
         recounted[members] = 1
         changed.assign(recounted)
-        sources = [self._mimic_coupling_words(name, size) for _, name, _, _, _, size in self._mimic_coupling_compare]
+        sources = [self._mimic_coupling_words(name) for _, name, _, _, _, _ in self._mimic_coupling_compare]
         for (_, _, word, member, previous, _), (words, _) in zip(self._mimic_coupling_compare, sources, strict=True):
             wp.launch(
                 store_mimic_coupling_inputs,

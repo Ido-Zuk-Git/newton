@@ -5235,6 +5235,17 @@ def test_nesterov_momentum_mimic_coupling_matches_a_fresh_solver_after_edits(tes
     solver.notify_model_changed(flags.JOINT_DOF_INERTIAL_PROPERTIES)
     check([1, 1, 0])
 
+    # An array with another layout is rejected before anything reads it, and restoring a valid one recovers.
+    effective_armature = solver._joint_armature_device.numpy()
+    valid = model.joint_armature
+    model.joint_armature = wp.full(4, 7.0, dtype=float, device=device)
+    with test.assertRaises(ValueError):
+        solver.notify_model_changed(flags.JOINT_DOF_INERTIAL_PROPERTIES)
+    np.testing.assert_array_equal(solver._joint_armature_device.numpy(), effective_armature)
+    model.joint_armature = valid
+    solver.notify_model_changed(flags.JOINT_DOF_INERTIAL_PROPERTIES)
+    check([1, 1, 0])
+
     # A replaced coefficient array reaches the count and the rows of the solve.
     coefficients = wp.clone(model.joint_mimic_coeffs)
     values = coefficients.numpy()
