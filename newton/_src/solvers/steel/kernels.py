@@ -16590,6 +16590,26 @@ def vmm_reduce_mf_demand(
 
 
 @wp.kernel
+def vmm_reduce_pair_demand(
+    mf_slot_counter: wp.array[int],
+    vlim_extra_per_world: wp.array[int],
+    mf_hard_cap: int,
+    dense_slot_counter: wp.array[int],
+    dense_hard_cap: int,
+    # output (length 2: [mf_demand, dense_demand])
+    demand: wp.array[int],
+):
+    """Reduce per-world MF and dense row demand in one launch into ``demand[0]`` and ``demand[1]``."""
+    w = wp.tid()
+    mf_need = wp.min(mf_hard_cap, mf_slot_counter[w] + vlim_extra_per_world[w])
+    if mf_need > 0:
+        wp.atomic_max(demand, 0, mf_need)
+    d_need = wp.min(dense_hard_cap, dense_slot_counter[w])
+    if d_need > 0:
+        wp.atomic_max(demand, 1, d_need)
+
+
+@wp.kernel
 def vmm_record_mf_overflow(
     mf_slot_counter: wp.array[int],
     row_dropped_mf: wp.array[int],

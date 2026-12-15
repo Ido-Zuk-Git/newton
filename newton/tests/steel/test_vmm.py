@@ -754,6 +754,57 @@ class TestSolverSteelVmm(unittest.TestCase):
         finally:
             vmm.close()
 
+    def test_vmm_dense_world_and_friction_patches_growth_and_bitwise_parity(self) -> None:
+        """Stage 2 dense _J_world/_Y_world VMM and _FrictionPatchState VMM grow cleanly and match dense bitwise."""
+        model = _build_mixed_response_model("cuda:0", world_count=512, static_support=True, friction=0.7)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        contacts = pipe.contacts()
+        common = dict(
+            articulation_constraint_max=256,
+            free_body_constraint_max=512,
+            friction_anchor_beta=0.2,
+            pinch_blocks=False,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
+        dense = SolverSteel(model, **common)
+        vmm = SolverSteel(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="sync",
+            virtual_memory_initial_rows=16,
+            virtual_memory_row_block=32,
+        )
+        try:
+            st0 = vmm.virtual_memory_stats()
+            self.assertTrue(st0["dense_vmm_enabled"])
+            self.assertTrue(st0["patch_vmm_enabled"])
+            self.assertLess(st0["resident_bytes"], st0["virtual_bytes"])
+
+            s_d, s_v, ctrl = model.state(), model.state(), model.control()
+            jqd = s_d.joint_qd.numpy()
+            for fa in np.flatnonzero(dense._model_plan.is_free_rigid):
+                start = int(dense._model_plan.articulation_dof_start[fa])
+                jqd[start] = 1.5
+                jqd[start + 2] = -2.5
+            s_d.joint_qd.assign(jqd)
+            s_v.joint_qd.assign(jqd)
+            newton.eval_fk(model, s_d.joint_q, s_d.joint_qd, s_d)
+            newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
+
+            for _ in range(6):
+                s_d.clear_forces()
+                s_v.clear_forces()
+                pipe.collide(s_d, contacts)
+                dense.step(s_d, s_d, ctrl, contacts, 1.0 / 240.0)
+                vmm.step(s_v, s_v, ctrl, contacts, 1.0 / 240.0)
+                wp.synchronize()
+                np.testing.assert_array_equal(s_v.body_q.numpy().view(np.uint32), s_d.body_q.numpy().view(np.uint32))
+                np.testing.assert_array_equal(s_v.body_qd.numpy().view(np.uint32), s_d.body_qd.numpy().view(np.uint32))
+        finally:
+            vmm.close()
+
 
 if __name__ == "__main__":
     unittest.main()
