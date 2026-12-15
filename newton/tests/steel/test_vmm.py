@@ -167,6 +167,107 @@ class TestSolverSteelVmm(unittest.TestCase):
                     self.assertEqual(len(unmaps), 1)
                     self.assertEqual(len(rels), 1)
 
+    def test_vmm_compound_rollback_failure_and_drain(self) -> None:
+        """A rollback failure on one buffer still rolls back earlier staged buffers and drains cleanly on close."""
+        mapped_ptrs: set[int] = set()
+        live_handles: set[int] = set()
+        op_counts: dict[tuple[int, str], int] = {}
+        failed_unmap = {"hit": False}
+        next_handle = {"val": 10}
+
+        class _CompoundStubLib:
+            def _rec(self, bid: int, op: str) -> None:
+                op_counts[(bid, op)] = op_counts.get((bid, op), 0) + 1
+
+            def cuMemCreate(self, handle_ptr, size, prop_ptr, flags):
+                h = next_handle["val"]
+                next_handle["val"] += 1
+                handle_ptr._obj.value = h
+                live_handles.add(h)
+                return 0
+
+            def cuMemMap(self, ptr, size, offset, handle, flags):
+                p = int(ptr.value)
+                mapped_ptrs.add(p)
+                return 0
+
+            def cuMemSetAccess(self, ptr, size, desc_ptr, count):
+                return 0
+
+            def cuMemsetD8Async(self, ptr, val, size, stream):
+                return 0
+
+            def cuMemUnmap(self, ptr, size):
+                p = int(ptr.value)
+                bid = p // 0x1000000
+                self._rec(bid, "unmap")
+                if bid == 3 and not failed_unmap["hit"]:
+                    failed_unmap["hit"] = True
+                    return 700
+                if p not in mapped_ptrs:
+                    return 799
+                mapped_ptrs.remove(p)
+                return 0
+
+            def cuMemRelease(self, handle):
+                h = int(handle.value)
+                if h not in live_handles:
+                    return 798
+                live_handles.remove(h)
+                return 0
+
+            def cuMemAddressFree(self, ptr, size):
+                p = int(ptr.value)
+                bid = p // 0x1000000
+                self._rec(bid, "free")
+                # Reject freeing an address range that still has a live mapping.
+                if p in mapped_ptrs:
+                    return 797
+                return 0
+
+        stub = _CompoundStubLib()
+        bufs = []
+        for idx in range(1, 5):
+            b = object.__new__(_vmm.CudaVmmBuffer)
+            b._lib = stub
+            b.device = self.device
+            b._init_byte = 0
+            b._prop = _vmm._make_alloc_prop(self.device.ordinal)
+            b._access = _vmm._CUmemAccessDesc(
+                location=_vmm._CUmemLocation(type=_vmm._CU_MEM_LOCATION_TYPE_DEVICE, id=self.device.ordinal),
+                flags=_vmm._CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+            )
+            b.granularity = 2 * 1024 * 1024
+            b.virtual_bytes = 4 * 1024 * 1024
+            b.base_ptr = idx * 0x1000000
+            b._mapped_bytes = 0
+            b._chunks = []
+            b._closed = False
+            b._tearing_down = False
+            bufs.append(b)
+
+        group = _vmm.CudaVmmBufferGroup(self.device, [(b, 24) for b in bufs])
+        # Stage buffers 0..2 (bids 1..3), fail index 3 (bid 4), and fail first unmap on buffer 2 (bid 3).
+        with self.assertRaises(RuntimeError) as ctx:
+            group.ensure_mapped_elements(1024, _fail_on_index=3)
+        self.assertIsNotNone(ctx.exception.__cause__)
+        # Buffers 0 and 1 were rolled back cleanly (0 pending chunks); buffer 2 retained its pending unmap.
+        self.assertEqual([len(b._chunks) for b in bufs], [0, 0, 1, 0])
+        self.assertEqual(op_counts.get((1, "unmap"), 0), 1)
+        self.assertEqual(op_counts.get((2, "unmap"), 0), 1)
+        self.assertEqual(op_counts.get((3, "unmap"), 0), 1)
+
+        # Explicit close drains buffer 2's pending unmap and frees all 4 virtual ranges without leaking handles.
+        group.close()
+        self.assertTrue(group.is_closed)
+        self.assertEqual(len(mapped_ptrs), 0)
+        self.assertEqual(len(live_handles), 0)
+        for bid in range(1, 5):
+            self.assertEqual(op_counts.get((bid, "free"), 0), 1)
+        self.assertEqual(op_counts.get((1, "unmap"), 0), 1)
+        self.assertEqual(op_counts.get((2, "unmap"), 0), 1)
+        self.assertEqual(op_counts.get((3, "unmap"), 0), 2)
+
     def test_vmm_sync_physical_page_growth_and_bitwise_parity(self) -> None:
         """Ordered Policy A grows physical resident_bytes across 2 MiB pages and matches dense bitwise; atomic grows cleanly."""
         # W=4096 * 24 bytes/row = 96 KiB/row -> 16 rows = 1.5 MiB (1x2 MiB page/buf = 8 MiB total);
@@ -248,9 +349,15 @@ class TestSolverSteelVmm(unittest.TestCase):
 
     def test_vmm_pair_residual_owner_suppressed_and_matches_general(self) -> None:
         """VMM suppresses PAIR_RESIDUAL classification instead of silently skipping worlds."""
+        sm_count = int(self.device.sm_count)
+        worlds = min(128, sm_count)
+        if worlds < 1:
+            self.skipTest("Device reports zero SMs")
+        # Ensure virtual size per MF 6-vector buffer >= 4 MiB while keeping worlds <= sm_count for local-pair eligibility.
+        mf_max = max(2048, (((4 * 1024 * 1024 + worlds * 24 - 1) // (worlds * 24)) + 31) // 32 * 32)
         model = _build_mixed_response_model(
             "cuda:0",
-            world_count=128,
+            world_count=worlds,
             static_support=True,
             friction=0.7,
         )
@@ -267,7 +374,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 iterations=8,
                 contact_regularization=1.0,
                 articulation_constraint_max=32,
-                free_body_constraint_max=2048,
+                free_body_constraint_max=mf_max,
                 pinch_blocks=False,
                 deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 warn_constraint_overflow=False,
@@ -282,7 +389,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 iterations=8,
                 contact_regularization=1.0,
                 articulation_constraint_max=32,
-                free_body_constraint_max=2048,
+                free_body_constraint_max=mf_max,
                 pinch_blocks=False,
                 deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 warn_constraint_overflow=False,
@@ -296,7 +403,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 iterations=8,
                 contact_regularization=1.0,
                 articulation_constraint_max=32,
-                free_body_constraint_max=2048,
+                free_body_constraint_max=mf_max,
                 pinch_blocks=False,
                 deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 warn_constraint_overflow=False,

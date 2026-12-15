@@ -227,22 +227,34 @@ class CudaVmmBuffer:
                     "cuMemsetD8Async",
                 )
                 memset_queued = True
-        except Exception:
-            if memset_queued:
-                wp.synchronize_stream(stream)
-            needs_unmap = mapped
-            needs_release = created
-            if needs_unmap:
-                rc_u = self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
-                if rc_u == 0:
-                    needs_unmap = False
-            if needs_release:
-                rc_r = self._lib.cuMemRelease(handle)
-                if rc_r == 0:
-                    needs_release = False
-            if needs_unmap or needs_release:
-                self._chunks.append([offset_ptr, delta, handle, needs_unmap, needs_release])
-                self._tearing_down = True
+        except Exception as orig_exc:
+            if mapped or created:
+                pending = [offset_ptr, delta, handle, mapped, created]
+                self._chunks.append(pending)
+                cleanup_err: Exception | None = None
+                try:
+                    if memset_queued:
+                        wp.synchronize_stream(stream)
+                    if pending[3]:
+                        rc_u = self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
+                        if rc_u == 0:
+                            pending[3] = False
+                        else:
+                            cleanup_err = RuntimeError(f"stage_map cleanup cuMemUnmap failed with CUDA error {rc_u}")
+                    if pending[4]:
+                        rc_r = self._lib.cuMemRelease(handle)
+                        if rc_r == 0:
+                            pending[4] = False
+                        elif cleanup_err is None:
+                            cleanup_err = RuntimeError(f"stage_map cleanup cuMemRelease failed with CUDA error {rc_r}")
+                except Exception as exc:
+                    if cleanup_err is None:
+                        cleanup_err = exc
+                if not pending[3] and not pending[4]:
+                    self._chunks.remove(pending)
+                else:
+                    self._tearing_down = True
+                    raise RuntimeError(f"VMM stage_map cleanup pending after error: {cleanup_err}") from orig_exc
             raise
         return (offset_ptr, delta, handle)
 
@@ -254,24 +266,30 @@ class CudaVmmBuffer:
     def rollback_staged(self, chunk: tuple[int, int, ctypes.c_uint64], *, stream: wp.Stream) -> None:
         """Quiesce any queued memset on ``stream``, then unmap and release a staged chunk."""
         offset_ptr, delta, handle = chunk
-        needs_unmap = True
-        needs_release = True
-        rc_u = 0
-        rc_r = 0
-        with wp.ScopedDevice(self.device):
-            wp.synchronize_stream(stream)
-            rc_u = self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
-            if rc_u == 0:
-                needs_unmap = False
-            rc_r = self._lib.cuMemRelease(handle)
-            if rc_r == 0:
-                needs_release = False
-        if needs_unmap or needs_release:
-            self._chunks.append([offset_ptr, delta, handle, needs_unmap, needs_release])
+        pending = [offset_ptr, delta, handle, True, True]
+        self._chunks.append(pending)
+        first_err: Exception | None = None
+        try:
+            with wp.ScopedDevice(self.device):
+                wp.synchronize_stream(stream)
+                rc_u = self._lib.cuMemUnmap(ctypes.c_uint64(offset_ptr), ctypes.c_size_t(delta))
+                if rc_u == 0:
+                    pending[3] = False
+                else:
+                    first_err = RuntimeError(f"rollback cuMemUnmap failed with CUDA error {rc_u}")
+                rc_r = self._lib.cuMemRelease(handle)
+                if rc_r == 0:
+                    pending[4] = False
+                elif first_err is None:
+                    first_err = RuntimeError(f"rollback cuMemRelease failed with CUDA error {rc_r}")
+        except Exception as exc:
+            if first_err is None:
+                first_err = exc
+        if not pending[3] and not pending[4]:
+            self._chunks.remove(pending)
+        else:
             self._tearing_down = True
-            if rc_u != 0:
-                raise RuntimeError(f"rollback cuMemUnmap failed with CUDA error {rc_u}")
-            raise RuntimeError(f"rollback cuMemRelease failed with CUDA error {rc_r}")
+            raise first_err if first_err is not None else RuntimeError("rollback left pending VMM cleanup")
 
     def view(
         self,
@@ -388,9 +406,16 @@ class CudaVmmBufferGroup:
                     for cs in consumer_streams:
                         if cs is not None and int(cs.cuda_stream) != int(init_stream.cuda_stream):
                             cs.wait_event(self._init_event)
-            except Exception:
+            except Exception as orig_exc:
+                rollback_err: Exception | None = None
                 for buf, chunk in reversed(staged):
-                    buf.rollback_staged(chunk, stream=init_stream)
+                    try:
+                        buf.rollback_staged(chunk, stream=init_stream)
+                    except Exception as exc:
+                        if rollback_err is None:
+                            rollback_err = exc
+                if rollback_err is not None:
+                    raise RuntimeError(f"VMM group rollback failed: {rollback_err}") from orig_exc
                 raise
             delta_total = 0
             for buf, chunk in staged:
