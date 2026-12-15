@@ -1120,7 +1120,8 @@ def launch_restitution(solver, dt: float) -> None:
 
 
 def launch_sweeps(solver, rhs: wp.array, iterations: int, friction_start_iteration: int) -> None:
-    """Contact PGS on the compact rows after the sparse direct closure solve."""
+    """Contact PGS on the compact rows after the sparse direct closure solve: ``iterations`` sweeps, friction rows
+    solved from sweep ``friction_start_iteration`` on."""
     buf = solver._closure_direct_sparse
     kernel = get_compact_pgs_kernel(
         buf.D,
