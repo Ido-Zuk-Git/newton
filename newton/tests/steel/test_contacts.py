@@ -4458,7 +4458,12 @@ def test_nesterov_momentum_restarts_when_friction_starts(test, device):
 
 
 def test_nesterov_momentum_skips_velocity_limit_rows(test, device):
-    """Extrapolate no dense or free-body velocity-limit row, while the clamps change and beta is nonzero."""
+    """Extrapolate releasable velocity-limit rows like every other row, and no stateless one.
+
+    With ``velocity_limit_mode="stateless"`` a row stores only its last clamp, so no dense or free-body velocity-limit
+    row is extrapolated while the clamps change and beta is nonzero. Releasable rows (the default) accumulate their
+    impulses, so momentum moves them with the other rows.
+    """
     builder = newton.ModelBuilder()
     SolverSteel.register_custom_attributes(builder)
     builder.add_ground_plane()
@@ -4492,7 +4497,14 @@ def test_nesterov_momentum_skips_velocity_limit_rows(test, device):
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
     pipeline.collide(state, contacts)
 
+    for mode in ("stateless", "releasable"):
+        with test.subTest(velocity_limit_mode=mode):
+            _check_nesterov_velocity_limit_rows(test, model, contacts, state, start, output, mode)
+
+
+def _check_nesterov_velocity_limit_rows(test, model, contacts, state, start, output, mode):
     previous = None
+    extrapolated = [False, False]
     for iterations in range(2, 8):
         start.assign(state)
         solver = SolverSteel(
@@ -4501,6 +4513,7 @@ def test_nesterov_momentum_skips_velocity_limit_rows(test, device):
             nesterov_momentum=True,
             enable_joint_velocity_limits=True,
             articulation_constraint_max=128,
+            velocity_limit_mode=mode,
         )
         solver.step(start, output, model.control(), contacts, 1.0 / 60.0)
         dense_count = int(solver._constraint_count.numpy()[0])
@@ -4525,8 +4538,14 @@ def test_nesterov_momentum_skips_velocity_limit_rows(test, device):
         dense_e = scratch[dense_max + mf_max : dense_max + mf_max + dense_count]
         mf_e = scratch[2 * dense_max + mf_max : 2 * dense_max + mf_max + mf_count]
         test.assertTrue(np.any(dense_e[~dense_limits] != 0.0), f"beta is zero at {iterations} sweeps")
-        np.testing.assert_array_equal(dense_e[dense_limits], 0.0)
-        np.testing.assert_array_equal(mf_e[mf_limits], 0.0)
+        if mode == "stateless":
+            np.testing.assert_array_equal(dense_e[dense_limits], 0.0)
+            np.testing.assert_array_equal(mf_e[mf_limits], 0.0)
+        else:
+            extrapolated[0] |= bool(np.any(dense_e[dense_limits] != 0.0))
+            extrapolated[1] |= bool(np.any(mf_e[mf_limits] != 0.0))
+    if mode == "releasable":
+        test.assertEqual(extrapolated, [True, True])
 
 
 def test_nesterov_momentum_keeps_a_mass_ratio_stack_standing(test, device):
