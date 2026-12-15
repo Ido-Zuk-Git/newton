@@ -2396,6 +2396,10 @@ class SolverSteel(SolverBase, CouplingInterface):
     drive_stiffness_theta = _ConstructionOption()
     velocity_terms_theta = _ConstructionOption()
     closure_row_basis = _ConstructionOption()
+    virtual_memory_buffers = _ConstructionOption()
+    virtual_memory_growth = _ConstructionOption()
+    virtual_memory_initial_rows = _ConstructionOption()
+    virtual_memory_row_block = _ConstructionOption()
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
