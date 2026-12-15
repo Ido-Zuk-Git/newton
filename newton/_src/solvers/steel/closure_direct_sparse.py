@@ -129,9 +129,11 @@ def auto_solve_layout(D: int, W: int, sm_count: int, base_smem: int, block_smem:
 
     At 256 threads the block's registers (about 155 per thread on sm_120) let one block, so one world, reside per SM.
     Once the device holds at least ``AUTO_NARROW_WORLDS_PER_SM`` worlds per SM, a 128-thread block with four rows per
-    warp keeps two to three worlds per SM and serves each pass over the factor to more rows: on an RTX PRO 6000 the
-    175-DOF heavy-block Strandbeest steps 21 % faster at 1,024 worlds (and 8 % at 376), the 155-DOF Hoberman sphere
-    7 %. With fewer worlds the default block's wider levels win (up to 28 % at one world).
+    warp keeps two to three worlds per SM and serves each pass over the factor to more rows: on an RTX PRO 6000 a frame
+    of the 175-DOF heavy-block Strandbeest takes 9 % less time at 376 worlds, 23 % at 1,024 and 33 % at 16,384, one of
+    the 155-DOF Hoberman sphere 4 % at 376 to 12 % at 65,536. With one world per SM or fewer the default block's wider
+    levels win (by up to 28 % at one world). In sweep mode (``closure_direct_contacts="sweep"``) the narrow block is
+    slower at every measured count, so only the compact layout narrows.
 
     Args:
         D: DOFs of the articulation.
