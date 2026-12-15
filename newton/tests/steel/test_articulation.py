@@ -7704,6 +7704,8 @@ def test_sparse_direct_sweep_joint_rows_match_the_serial_sweep(test, device):
                 )
                 np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
                 test.assertEqual(solver._symmetric_momentum, case == "star" and mode == "sweep_nesterov")
+                # The star's rows are diagonally dominant, so its world keeps per-sweep momentum after the steps.
+                test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0])
                 np.testing.assert_allclose(d_traj, traj, rtol=0.0, atol=5.0e-4)
                 test.assertLess(d_pen.max(), pen.max() + 1.0e-5)
                 if case.endswith("mimic") or case == "star":

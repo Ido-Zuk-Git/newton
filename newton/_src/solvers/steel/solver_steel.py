@@ -114,7 +114,7 @@ from .kernels import (
     MF_META_ROW_TYPE_MASK,
     MIMIC_COUPLED_ROWS,
     MIMIC_COUPLING_SCALE,
-    MIMIC_STAR_COUPLED_ROWS,
+    MIMIC_DENSE_COUPLED_ROWS,
     MIMIC_STAR_MIN_ROWS,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -3455,9 +3455,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 joint-equality row alternates forward and backward sweeps over its non-contact rows and
                 extrapolates once per pair. A row counts itself plus the other rows of its articulation, weighted
                 by their cosine in the inverse mass metric at the model's ``joint_q``. A row is strongly coupled
-                when it counts six or more, or two or more (it is not diagonally dominant) while it shares a DOF
-                with two other such rows. An eager notification of joint, DOF, body, inertial or constraint
-                properties recounts the rows; a captured one keeps the counts.
+                when it counts two or more (it is not diagonally dominant), however the tree is authored, unless
+                its two strongest couplings cannot come from rows that mimic one leader, as along a chain of joint
+                equalities; such a row is strongly coupled from six. An eager notification of joint, DOF, body,
+                inertial or constraint properties recounts the rows; a captured one keeps the counts.
                 Can converge in fewer iterations on stacks, mass ratios and long chains; gains appear above a
                 few iterations. The position and velocity passes each start fresh history. On CUDA this
                 preserves the selected mass factorization, row ownership, scheduling and propagation fusion.
@@ -6564,9 +6565,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         row_art_np = np.asarray(row_art, dtype=np.int32)
         row_world_np = articulation_world[row_art_np]
         dof0_np, dof1_np = np.asarray(dof0), np.asarray(dof1)
-        dof_rows = np.bincount(np.concatenate((dof0_np, dof1_np)))
-        star_row = np.maximum(dof_rows[dof0_np], dof_rows[dof1_np]) >= MIMIC_STAR_MIN_ROWS
-        coupled_count = np.where(star_row, MIMIC_STAR_COUPLED_ROWS, MIMIC_COUPLED_ROWS)
         order = np.argsort(row_art_np, kind="stable").astype(np.int32)
         counts = np.bincount(row_art_np, minlength=model.articulation_count)
         art_start = np.zeros(model.articulation_count + 1, dtype=np.int32)
@@ -6586,7 +6584,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     coupling_arts.append((art, rows))
         # Worlds can switch schedules when inertia, armature, configuration or coefficients change, so the paired
         # schedule is available wherever a row can reach its count.
-        self._has_mimic_star = any(np.any(coupled_count[rows] <= rows.shape[0]) for _, rows in coupling_arts)
+        self._has_mimic_star = any(rows.shape[0] >= MIMIC_COUPLED_ROWS for _, rows in coupling_arts)
 
         device = model.device
         self._mimic_art_start_np = art_start
@@ -6619,8 +6617,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._mimic_dof0_np, self._mimic_dof1_np = dof0_np, dof1_np
             self._mimic_row_world_np = row_world_np
             self._mimic_equality_np, self._mimic_owner_np = np.asarray(equality), np.asarray(owner)
-            # A row's own weight is left out of the sums, so each threshold is one row below its count.
-            self._mimic_row_threshold_np = (coupled_count - 1) * MIMIC_COUPLING_SCALE
             self._mimic_coupling_inputs = None
             # The model entries the coupling reads, compared on each eager notification.
             coupled_art = np.zeros(model.articulation_count + 1, dtype=bool)
@@ -6642,7 +6638,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mimic_pair_row0 = wp.array(pairs[0], dtype=wp.int32, device=device)
                 self._mimic_pair_row1 = wp.array(pairs[1], dtype=wp.int32, device=device)
                 self._mimic_pair_weight = wp.zeros(pairs.shape[1], dtype=wp.int32, device=device)
-                self._mimic_row_threshold = wp.array(self._mimic_row_threshold_np, dtype=wp.int32, device=device)
+                self._mimic_row_witness = wp.full((n, 2), -1, dtype=wp.int32, device=device)
                 self._mimic_row_coupling = wp.zeros(n, dtype=wp.int32, device=device)
             self._update_mimic_coupling()
 
@@ -6674,19 +6670,27 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         self._mimic_coupling_inputs = inputs
         row_coupling = np.zeros(coefficient.shape[0], dtype=np.int64)
+        row_witness = np.full((coefficient.shape[0], 2), -1, dtype=np.int32)
         pair_weight = np.zeros(self._mimic_pair_start[-1], dtype=np.int32) if self._mimic_reads_equality else None
         for members, weight in self._mimic_coupling_weights(model, coefficient):
             member_rows = np.stack([self._mimic_coupling_arts[member][1] for member in members])
             row0, row1 = np.triu_indices(member_rows.shape[1], 1)
             np.add.at(row_coupling, member_rows[:, row0], weight)
             np.add.at(row_coupling, member_rows[:, row1], weight)
+            witness = _mimic_row_witnesses(weight, member_rows.shape[1])
+            exempt = witness[..., 0] >= 0
+            row_witness[member_rows[exempt]] = np.take_along_axis(member_rows[:, None, :], witness, axis=2)[exempt]
             if pair_weight is not None:
                 pair_weight[self._mimic_pair_start[members][:, None] + np.arange(row0.shape[0])] = weight
         if pair_weight is not None:
             self._mimic_pair_weight.assign(pair_weight)
+            self._mimic_row_witness.assign(row_witness)
         else:
+            coupled_count = np.where(row_witness[:, 0] >= 0, MIMIC_DENSE_COUPLED_ROWS, MIMIC_COUPLED_ROWS)
+            # A row's own weight is left out of the sums, so each threshold is one row below its count.
+            coupled = row_coupling >= (coupled_count - 1) * MIMIC_COUPLING_SCALE
             star_worlds = np.zeros(max(self._world_count, 1), dtype=np.int32)
-            star_worlds[self._mimic_row_world_np[row_coupling >= self._mimic_row_threshold_np]] = 1
+            star_worlds[self._mimic_row_world_np[coupled]] = 1
             self._world_symmetric_momentum.assign(star_worlds)
 
     def _mimic_coupling_weights(self, model, coefficient: np.ndarray) -> Iterator[tuple[np.ndarray, np.ndarray]]:
@@ -7361,7 +7365,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._mimic_pair_row0,
                     self._mimic_pair_row1,
                     self._mimic_pair_weight,
-                    self._mimic_row_threshold,
+                    self._mimic_row_witness,
                     self._mimic_world,
                 ],
                 outputs=[self._mimic_row_coupling, self._world_symmetric_momentum],
@@ -32921,3 +32925,29 @@ _MF_COULOMB_NEWTON_FRICTION_SOURCE = """
                     new_impulse = new_lambda_t1;
                 }
 """
+
+
+def _mimic_row_witnesses(weight: np.ndarray, rows: int) -> np.ndarray:
+    """Return, per articulation and row, the local indices of the two rows that exempt it from pairing below six, or -1.
+
+    ``weight`` holds the integer pair weights of each articulation over ``np.triu_indices(rows, 1)``. Rows that mimic one
+    leader couple as ``u_i u_j`` (``0 <= u <= 1``), so any three of them satisfy ``a b <= c`` for their edges
+    ``a >= b >= c``. A row whose two strongest couplings reach one row and break that by more than the rounding of three
+    edges, as consecutive rows of a chain do, keeps per-sweep momentum below the dense count.
+    """
+    scale = np.int64(MIMIC_COUPLING_SCALE)
+    w = np.zeros((weight.shape[0], rows, rows), dtype=np.int64)
+    row0, row1 = np.triu_indices(rows, 1)
+    w[:, row0, row1] = weight
+    w[:, row1, row0] = weight
+    # The two strongest other rows, the lower index first among equal weights.
+    key = w * rows - np.arange(rows)
+    key[:, np.arange(rows), np.arange(rows)] = -rows
+    top = np.argsort(-key, axis=2, kind="stable")[..., :2]
+    j, k = top[..., 0], top[..., 1]
+    art = np.arange(weight.shape[0])[:, None]
+    row = np.arange(rows)[None, :]
+    edges = np.sort(np.stack((w[art, row, j], w[art, row, k], w[art, j, k]), axis=-1), axis=-1)
+    c, b, a = edges[..., 0], edges[..., 1], edges[..., 2]
+    exempt = (w[art, row, j] + w[art, row, k] >= scale) & (c * scale + 2 * scale < a * b)
+    return np.where(exempt[..., None], top, -1).astype(np.int32)

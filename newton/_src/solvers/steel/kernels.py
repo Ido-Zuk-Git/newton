@@ -5808,16 +5808,26 @@ def allocate_mimic_slots(
     )
 
 
-# Mimic or joint-equality rows sharing one DOF that make a star.
+# Mimic or joint-equality rows of one articulation whose coupling is counted.
 MIMIC_STAR_MIN_ROWS = 3
 # A row counts itself plus each other row of its articulation weighted by their cosine in the inverse mass metric, so a
-# star of fully coupled rows counts its rows. A star row pairs its world's momentum sweeps from this count on; below it
-# the row is diagonally dominant, as a parallel gripper's linkage rows are.
-MIMIC_STAR_COUPLED_ROWS = 2
-# Count from which any row pairs them, however the tree is authored.
-MIMIC_COUPLED_ROWS = 6
+# group of fully coupled rows counts its rows, however the tree is authored. A row pairs its world's momentum sweeps
+# from this count on; below it the row is diagonally dominant, as a parallel gripper's linkage rows are.
+MIMIC_COUPLED_ROWS = wp.constant(2)
+# Count from which a row pairs them when its two strongest couplings cannot come from rows sharing one leader, as
+# along a chain of joint equalities (see SolverSteel._mimic_row_witnesses).
+MIMIC_DENSE_COUPLED_ROWS = wp.constant(6)
 # Fixed-point scale of the coupling weights; integer sums keep the world flags deterministic.
-MIMIC_COUPLING_SCALE = 65536
+MIMIC_COUPLING_SCALE = wp.constant(65536)
+
+
+@wp.func
+def _mimic_row_threshold(mimic_slot: wp.array[int], row_witness: wp.array2d[int], row: int) -> int:
+    """Return the coupling, without the row's own weight, from which an active row pairs its world's sweeps."""
+    witness0 = row_witness[row, 0]
+    if witness0 >= 0 and mimic_slot[witness0] >= 0 and mimic_slot[row_witness[row, 1]] >= 0:
+        return (MIMIC_DENSE_COUPLED_ROWS - 1) * MIMIC_COUPLING_SCALE
+    return (MIMIC_COUPLED_ROWS - 1) * MIMIC_COUPLING_SCALE
 
 
 @wp.kernel(enable_backward=False)
@@ -5826,7 +5836,7 @@ def detect_coupled_mimic_rows(
     pair_row0: wp.array[int],
     pair_row1: wp.array[int],
     pair_weight: wp.array[int],
-    row_threshold: wp.array[int],
+    row_witness: wp.array2d[int],
     mimic_world: wp.array[int],
     # outputs
     row_coupling: wp.array[int],
@@ -5841,7 +5851,9 @@ def detect_coupled_mimic_rows(
     weight = pair_weight[p]
     total0 = wp.atomic_add(row_coupling, row0, weight) + weight
     total1 = wp.atomic_add(row_coupling, row1, weight) + weight
-    if total0 >= row_threshold[row0] or total1 >= row_threshold[row1]:
+    if total0 >= _mimic_row_threshold(mimic_slot, row_witness, row0) or total1 >= _mimic_row_threshold(
+        mimic_slot, row_witness, row1
+    ):
         world_symmetric_momentum[mimic_world[row0]] = 1
 
 
