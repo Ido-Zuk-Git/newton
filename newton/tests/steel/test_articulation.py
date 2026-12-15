@@ -4270,13 +4270,6 @@ add_function_test(
 )
 add_function_test(
     TestSteelJointMotion,
-    "test_non_root_free_joint_conserves_momentum_parallel_tree",
-    test_non_root_free_joint_conserves_momentum,
-    devices=get_cuda_test_devices(),
-    parallel_tree=True,
-)
-add_function_test(
-    TestSteelJointMotion,
     "test_jointless_parent_is_a_world_fixed_frame",
     test_jointless_parent_is_a_world_fixed_frame,
     devices=get_test_devices(),

@@ -3189,54 +3189,6 @@ class TestSteelTreePlan(unittest.TestCase):
             for a, b in zip(layout, first, strict=True):
                 np.testing.assert_array_equal(a, b)
 
-    def test_loop_closures_keep_the_tree_plan(self):
-        """Schedule the tree joints of looped articulations and leave their loop-closing joints out."""
-        model = _build_looped_fingers()
-        solver = SolverSteel(model)
-        ends = solver._articulation_joint_end.numpy()
-        starts = model.articulation_start.numpy()
-        self.assertTrue(np.any(ends < starts[1:]))
-        plan = _SteelTreePlan.build(model, ends)
-        self.assertIsNotNone(plan)
-        scheduled = np.sort(np.concatenate([group.segment_joints.numpy() for group in plan.groups]))
-        tree = np.concatenate([np.arange(starts[art], ends[art]) for art in range(model.articulation_count)])
-        np.testing.assert_array_equal(scheduled, tree)
-        # A loop-trimmed range of a tree also keeps its plan; the trimmed joint is not scheduled.
-        model = _build_fingers(articulations=2)
-        ends = _tree_ends(model).copy()
-        ends[0] -= 1
-        plan = _SteelTreePlan.build(model, ends)
-        self.assertIsNotNone(plan)
-        scheduled = np.concatenate([group.segment_joints.numpy() for group in plan.groups])
-        self.assertNotIn(int(ends[0]), scheduled.tolist())
-
-    def test_shared_topologies_match_per_articulation_schedules(self):
-        """Give replicated articulations the schedule of one copy, shifted by their first joint."""
-        model = _build_looped_fingers(worlds=3)
-        ends = SolverSteel(model)._articulation_joint_end.numpy()
-        plan = _SteelTreePlan.build(model, ends)
-        starts = model.articulation_start.numpy()
-        group = plan.groups[0]
-        self.assertEqual(group.articulation_count, model.articulation_count)
-        offsets = group.level_offsets.numpy()
-        segment_offsets = group.segment_offsets.numpy()
-        joints = group.segment_joints.numpy()
-        child_offsets = group.child_offsets.numpy()
-        child_segments = group.child_segments.numpy()
-        first = None
-        for row in range(group.articulation_count):
-            lo, hi = offsets[row, 0], offsets[row, -1]
-            layout = (
-                np.diff(offsets[row]),
-                np.diff(segment_offsets[lo : hi + 1]),
-                joints[segment_offsets[lo] : segment_offsets[hi]] - starts[row],
-                child_segments[child_offsets[lo] : child_offsets[hi]] - lo,
-            )
-            if first is None:
-                first = layout
-            for a, b in zip(layout, first, strict=True):
-                np.testing.assert_array_equal(a, b)
-
 
 def test_serial_selection_skips_tree_setup(test, device):
     """Build no tree plan and no branch scratch under default or explicit serial execution."""

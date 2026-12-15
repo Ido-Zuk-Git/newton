@@ -2475,55 +2475,6 @@ def test_undamped_drive_matches_closed_form_discrete_response(test, device):
     test.assertLess((1.0 + w2dt2) ** (-steps / 2), 0.1, "backward Euler must visibly decay over the window")
 
 
-def test_drive_stiffness_theta_matches_theta_reference(test, device):
-    """Weight only the drive stiffness by theta; drive and passive damping stay implicit."""
-    for theta in (0.0, 0.5):
-        with test.subTest(theta=theta):
-            np.testing.assert_allclose(
-                _solver_trajectory(
-                    _build_slider_augmented_drives(device, damping=3.0), 120, drive_stiffness_theta=theta
-                ),
-                _reference_trajectory(120, damping=3.0, theta=theta),
-                rtol=1.0e-4,
-                atol=1.0e-5,
-            )
-
-
-def test_undamped_drive_matches_closed_form_discrete_response(test, device):
-    """Follow the closed-form response of an undamped PD drive for every theta.
-
-    With ``x = q - q*``, ``w^2 = ke / (m + a)`` and ``c = 1 + theta (w dt)^2``, one step maps
-    ``(x, v)`` by a matrix of determinant ``1 / c`` and trace ``(2 + (theta - 1) (w dt)^2) / c``, so
-    ``x_n = r^n (x_0 cos(n phi) + b sin(n phi))`` with ``r = c^(-1/2)`` and ``cos(phi) = trace / (2 r)``:
-    the amplitude decays by ``c^(-1/2)`` per step (backward Euler at ``theta = 1``) and stays constant
-    (symplectic Euler) at ``theta = 0``.
-    """
-    steps = 360  # 3 s, 6.6 periods
-    x0 = -TARGET_POS  # the slider starts at rest at q = 0
-    w2dt2 = KE / (MASS + ARMATURE) * DT * DT
-    n = np.arange(1, steps + 1)
-    model = _build_slider_augmented_drives(device, kd=0.0, target_vel=0.0)
-    for theta in (1.0, 0.5, 0.0):
-        with test.subTest(theta=theta):
-            c = 1.0 + theta * w2dt2
-            r = c**-0.5
-            phi = np.arccos((2.0 + (theta - 1.0) * w2dt2) / c / (2.0 * r))
-            x1 = x0 * (1.0 - w2dt2 / c)
-            b = (x1 / r - x0 * np.cos(phi)) / np.sin(phi)
-            expected = TARGET_POS + r**n * (x0 * np.cos(n * phi) + b * np.sin(n * phi))
-            q = _solver_trajectory(model, steps, drive_stiffness_theta=theta)[:, 0]
-            np.testing.assert_allclose(q, expected, rtol=0.0, atol=2.0e-5)
-    test.assertLess((1.0 + w2dt2) ** (-steps / 2), 0.1, "backward Euler must visibly decay over the window")
-
-
-def test_default_drive_stiffness_theta_is_backward_euler(test, device):
-    """Keep backward Euler by default: the default and an explicit ``theta = 1`` step bit-identically."""
-    model = _build_slider_augmented_drives(device, damping=3.0)
-    default = _solver_trajectory(model, 120)
-    np.testing.assert_array_equal(default, _solver_trajectory(model, 120, drive_stiffness_theta=1.0))
-    np.testing.assert_allclose(default, _reference_trajectory(120, damping=3.0), rtol=1.0e-4, atol=1.0e-5)
-
-
 def test_passive_damping_with_changing_timestep(test, device, solve_mode="serial"):
     """Match backward Euler for scalar and BALL damping with cached mass factors."""
     for joint_type in ("prismatic", "revolute", "ball"):
@@ -2680,7 +2631,6 @@ for _name, _func in (
         "test_undamped_drive_matches_closed_form_discrete_response",
         test_undamped_drive_matches_closed_form_discrete_response,
     ),
-    ("test_default_drive_stiffness_theta_is_backward_euler", test_default_drive_stiffness_theta_is_backward_euler),
     ("test_near_singular_passive_damping", test_near_singular_passive_damping),
     ("test_passive_damping_with_changing_timestep", test_passive_damping_with_changing_timestep),
 ):
