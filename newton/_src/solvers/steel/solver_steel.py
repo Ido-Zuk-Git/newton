@@ -1581,6 +1581,7 @@ def _use_resident_mfgs_metadata(
     max_shared_memory: int,
     *,
     has_drive_rows: bool = False,
+    drive_rows: int | None = None,
     fuse_vel_limits: bool = False,
     velocity_limit_units: bool = False,
     stream_mf_lambda: bool = False,
@@ -1591,13 +1592,14 @@ def _use_resident_mfgs_metadata(
     but larger shapes lose more throughput from the resulting occupancy drop.
     Keep at most one 4-KiB metadata working set resident and stream larger sets.
     """
-    metadata_bytes = _mfgs_metadata_bytes(max_constraints, has_drive_rows, fuse_vel_limits)
+    metadata_bytes = _mfgs_metadata_bytes(max_constraints, max_world_dofs, has_drive_rows, fuse_vel_limits, drive_rows)
     total_shared_bytes = _mfgs_block_shared_bytes(
         max_constraints,
         free_body_constraint_max,
         max_world_dofs,
         shared_metadata=True,
         has_drive_rows=has_drive_rows,
+        drive_rows=drive_rows,
         fuse_vel_limits=fuse_vel_limits,
         velocity_limit_units=velocity_limit_units,
         stream_mf_lambda=stream_mf_lambda,
@@ -1615,6 +1617,7 @@ def _use_mfgs_pair_cache(
     *,
     shared_metadata: bool,
     has_drive_rows: bool,
+    drive_rows: int | None = None,
     fuse_vel_limits: bool,
     world_count: int,
     sm_count: int,
@@ -1633,6 +1636,7 @@ def _use_mfgs_pair_cache(
         max_world_dofs,
         shared_metadata=shared_metadata,
         has_drive_rows=has_drive_rows,
+        drive_rows=drive_rows,
         fuse_vel_limits=fuse_vel_limits,
         pair_cache=True,
         torsion_links=torsion_links,
@@ -1656,6 +1660,7 @@ def _use_mfgs_torsion_links(
     *,
     shared_metadata: bool,
     has_drive_rows: bool,
+    drive_rows: int | None = None,
     fuse_vel_limits: bool,
     pair_cache: bool,
     velocity_limit_units: bool = False,
@@ -1671,6 +1676,7 @@ def _use_mfgs_torsion_links(
         max_world_dofs,
         shared_metadata=shared_metadata,
         has_drive_rows=has_drive_rows,
+        drive_rows=drive_rows,
         fuse_vel_limits=fuse_vel_limits,
         pair_cache=pair_cache,
         torsion_links=True,
@@ -1687,6 +1693,7 @@ def _mfgs_block_shared_bytes(
     *,
     shared_metadata: bool,
     has_drive_rows: bool,
+    drive_rows: int | None = None,
     fuse_vel_limits: bool,
     pair_cache: bool = False,
     torsion_links: bool = False,
@@ -1700,7 +1707,7 @@ def _mfgs_block_shared_bytes(
     resident_mf_rows = 0 if stream_mf_lambda else free_body_constraint_max
     total = _MFGS_TILE_SHARED_STORAGE_BYTES + 4 * (max_world_dofs + max_constraints + resident_mf_rows)
     if shared_metadata:
-        total += _mfgs_metadata_bytes(max_constraints, has_drive_rows, fuse_vel_limits)
+        total += _mfgs_metadata_bytes(max_constraints, max_world_dofs, has_drive_rows, fuse_vel_limits, drive_rows)
     if pair_cache:
         total += _align_4(2 * max_constraints) + 4 * 5 * _mfgs_pair_cache_capacity(max_constraints)
         if not shared_metadata:
@@ -1722,9 +1729,25 @@ def _align_4(size: int) -> int:
     return (size + 3) // 4 * 4
 
 
-def _mfgs_metadata_bytes(max_constraints: int, has_drive_rows: bool, fuse_vel_limits: bool) -> int:
-    """Return the resident dense-row metadata [B]; drive rows add four per-row arrays and the fused clamp one more."""
-    return 4 * max_constraints * (4 + 4 * int(has_drive_rows) + int(fuse_vel_limits))
+def _mfgs_drive_row_capacity(max_constraints: int, max_world_dofs: int, drive_rows: int | None = None) -> int:
+    """Return the drive rows a world holds at most: one per driven DOF, reserved first among its dense rows.
+
+    ``drive_rows`` bounds the DOFs a world's drive rows can take (default ``max_world_dofs``).
+    """
+    return max(min(max_constraints, max_world_dofs if drive_rows is None else drive_rows), 1)
+
+
+def _mfgs_metadata_bytes(
+    max_constraints: int,
+    max_world_dofs: int,
+    has_drive_rows: bool,
+    fuse_vel_limits: bool,
+    drive_rows: int | None = None,
+) -> int:
+    """Return the resident dense-row metadata [B]: four arrays per dense row, and per drive row (at most one per DOF)
+    four more with drive rows and one more with the fused clamp."""
+    rows = _mfgs_drive_row_capacity(max_constraints, max_world_dofs, drive_rows)
+    return 4 * (4 * max_constraints + rows * (4 * int(has_drive_rows) + int(fuse_vel_limits)))
 
 
 def _mfgs_pair_cache_capacity(max_constraints: int) -> int:
@@ -4000,6 +4023,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # and its regular sweep kernel.
         self._ds_sweep_size = None
         self._ds_v_closure = None
+        self._ds_impulses_before = None
         self._ds_sweep_kernel = None
         self._ds_contacts_present = False
         self._ds_joint_rows = False
@@ -4373,6 +4397,20 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
         )
+        # Drive rows are reserved first in each world, one per driven PRISMATIC, REVOLUTE or D6 DOF of its
+        # articulations (kinematic ones too, which add no response DOFs): the sweep keeps their parameters for at
+        # most that many rows.
+        self._mfgs_drive_rows = None
+        if self._has_drive_rows:
+            joint_art = model.joint_articulation.numpy()
+            joint_type = model.joint_type.numpy()
+            dof_dim = model.joint_dof_dim.numpy().sum(axis=1)
+            drivable = (joint_art >= 0) & np.isin(
+                joint_type, [int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6)]
+            )
+            world = np.asarray(self._model_plan.articulation_world)[joint_art[drivable]]
+            per_world = np.bincount(world, weights=dof_dim[drivable], minlength=max(self._world_count, 1))
+            self._mfgs_drive_rows = int(per_world.max()) if per_world.size else 0
         if model.device.is_cuda:
             # Only a solve that runs a sweep compiles it; the impulses can stream, the dense rows and DOFs cannot.
             min_bytes = _mfgs_block_shared_bytes(
@@ -4381,6 +4419,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._max_world_dofs,
                 shared_metadata=False,
                 has_drive_rows=self._has_drive_rows,
+                drive_rows=self._mfgs_drive_rows,
                 fuse_vel_limits=self._velocity_limits_fused,
                 velocity_limit_units=self._enable_joint_velocity_limits,
                 stream_mf_lambda=True,
@@ -4408,6 +4447,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (self._enable_joint_limits and self._joint_limit_sizes) or (buf.n_mimic and not buf.mimic_factor)
             )
             self._ds_v_closure = wp.zeros_like(self._v_out)
+            if buf.refine and self._velocity_iterations > 0:
+                # The impulses before the velocity pass's sweep (_launch_ds_regular_sweep).
+                self._ds_impulses_before = wp.zeros_like(self._impulses)
             if self._ds_row_offset:
                 # Before the H^-1 J^T kernels are built: they start at the first stored row.
                 closure_direct_sweep.allocate_row_offset_rows(self)
@@ -7897,7 +7939,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         pre-elimination, when every world holds exactly one articulation of one size of 17 to 26
         DOFs whose H^-1 J^T is tiled in more than one row chunk, plus exactly one free rigid body,
         one warp per row builds the world's rows from the explicit inverse mass matrices of the
-        two. Without joint velocity limits, joint friction, drive rows, warm start, regularization, velocity-only
+        two (not for the mechanism of ``closure_direct_contacts="sweep"``, whose responses come from the closure
+        factor). Without joint velocity limits, joint friction, drive rows, warm start, regularization, velocity-only
         iterations and torsion, with ``iterations > 0``, the interleaved
         schedule and the current friction projection, the rows and sweep work in factor
         coordinates ``L^-1 J^T`` instead, for worlds without free-body rows.
@@ -7916,6 +7959,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
             and size >= _PAIRED_RESPONSE_MIN_DOF
+            # closure_direct_contacts="sweep": the closure factor forms the mechanism's responses.
+            and size != self._ds_sweep_size
             and size + 6 <= 32
             and self._execution_plan.use_tiled_hinv_jt(size)
             and self._execution_plan.hinv_jt_chunk_size(size) < self._articulation_constraint_max
@@ -9735,6 +9780,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             mfgs_shape = (*mfgs_dims, int(getattr(model.device, "max_shared_memory_per_block", 0)))
             mfgs_rows = {
                 "has_drive_rows": self._has_drive_rows,
+                "drive_rows": self._mfgs_drive_rows,
                 "fuse_vel_limits": self._velocity_limits_fused,
                 "velocity_limit_units": self._enable_joint_velocity_limits,
             }
@@ -9792,6 +9838,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 shared_metadata=shared_metadata,
                 patch_anchors=self._momentum_patch_anchors,
                 has_drive_rows=self._has_drive_rows,
+                drive_rows=self._mfgs_drive_rows,
                 fuse_vel_limits=self._velocity_limits_fused,
                 contact_torsion=self._contact_torsion_enabled,
                 row_phases=row_phases,
@@ -10248,6 +10295,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         freeze_drive_rows: bool = False,
         friction_start_iteration: int = 0,
         iteration_offset: int = 0,
+        velocity_pass: bool = False,
     ) -> None:
         """Run the immediate response's sweep (:meth:`_launch_pgs_sweep`); with pinch blocks in a world, one sweep at a
         time with the blocks solved after each, branching on the device so a step without a block keeps the fused
@@ -10258,6 +10306,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             regularize=regularize,
             freeze_drive_rows=freeze_drive_rows,
             friction_start_iteration=friction_start_iteration,
+            velocity_pass=velocity_pass,
         )
         block = self._immediate_block
         if block is None or iterations <= 0:
@@ -10295,6 +10344,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         friction_start_iteration: int = 0,
         iteration_offset: int = 0,
         local: bool = True,
+        velocity_pass: bool = False,
     ) -> None:
         """Run the fused matrix-free Gauss-Seidel sweep over the dense and free-body rows.
 
@@ -10308,6 +10358,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact sweeps take theirs from their own sweep count).
             iteration_offset: Iteration index of the first sweep.
             local: Also run the articulation-local solves (the general sweep alone otherwise).
+            velocity_pass: The velocity-only iterations (the sparse direct solve's sweep mode reuses the position
+                solve's responses).
         """
         if self._immediate_colors is not None:
             internal, limits = self._internal_row_phases()
@@ -10348,7 +10400,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._launch_sparse_diagonal_solve(rhs, iterations, **gate)
             return
         if self._closure_ds_active and self._closure_ds_sweep:
-            self._launch_ds_regular_sweep(rhs, iterations, regularize)
+            self._launch_ds_regular_sweep(
+                rhs, iterations, regularize, velocity_pass=velocity_pass, freeze_drive_rows=freeze_drive_rows
+            )
             return
         if self._closure_ds_active:
             closure_direct_sparse.launch_solve(self, rhs, iterations, self._closure_direct_dt)
@@ -10400,26 +10454,52 @@ class SolverSteel(SolverBase, CouplingInterface):
         else:
             launch(0, iterations, iteration_offset=iteration_offset)
 
-    def _launch_ds_regular_sweep(self, rhs: wp.array, iterations: int, regularize: bool) -> None:
+    def _launch_ds_regular_sweep(
+        self,
+        rhs: wp.array,
+        iterations: int,
+        regularize: bool,
+        *,
+        velocity_pass: bool = False,
+        freeze_drive_rows: bool = False,
+    ) -> None:
         """``closure_direct_contacts="sweep"``: the direct closure solve, then Steel's regular sweep over the other rows.
 
         The solve kernel also writes the mechanism block of every other row's response through the closure factor
         (``Y = K^-1 J^T``) and the diagonal; see ``closure_direct_sweep.py`` for the step order. ``iterations`` are the
         closure solve's; the sweep runs ``closure_direct_contact_sweeps``, and late friction
-        (``contact_friction_position_iterations``) counts back from its last sweep.
+        (``contact_friction_position_iterations``) counts back from its last sweep. ``velocity_pass``
+        (the velocity-only iterations, ``iterations`` sweeps, friction in every one): the closure solve once more from
+        the position solve's velocity with the unbiased right-hand side, its impulses added to the position solve's,
+        then the regular sweep and the closure reaction with the position solve's responses and diagonal (``K`` is
+        unchanged).
         """
         buf = self._closure_direct_sparse
-        if buf.row_offset:
-            closure_direct_sweep.launch_check_row_offset(self)
-        closure_direct_sparse.launch_solve(self, rhs, iterations, self._closure_direct_dt)
-        sweeps = self._closure_ds_contact_sweeps
+        if velocity_pass:
+            closure_direct_sparse.launch_solve(self, rhs, self._iterations, self._closure_direct_dt, velocity_pass=True)
+            sweeps = iterations
+        else:
+            if buf.row_offset:
+                closure_direct_sweep.launch_check_row_offset(self)
+            closure_direct_sparse.launch_solve(self, rhs, iterations, self._closure_direct_dt)
+            if self._has_drive_rows:
+                # The diagonal now holds the mechanism's J K^-1 J^T: the drive rows' unit responses.
+                self._launch_drive_desc(self._closure_direct_dt)
+            sweeps = self._closure_ds_contact_sweeps
         if not self._ds_contacts_present or sweeps <= 0:
             return
+        impulses_before = None
         if not buf.refine:
             # Refined responses take the closures' share from the impulses instead (launch_closure_reaction).
             wp.copy(self._ds_v_closure, self._v_out)
-        if self._contact_warmstart:
-            closure_direct_sweep.launch_warmstart(self)
+        elif velocity_pass:
+            # ... from the velocity pass's impulse changes only: the position pass took its share already.
+            wp.copy(self._ds_impulses_before, self._impulses)
+            impulses_before = self._ds_impulses_before
+        if self._contact_warmstart and not velocity_pass:
+            closure_direct_sweep.launch_warmstart(
+                self, net_row_impulses(self, 0, self._impulses) if self._adhesion_enabled else None
+            )
         if self._ds_sweep_kernel is None:
             self._ds_sweep_kernel = self._pgs_solve_mf_gs_kernel_for_phase(
                 skip_factored_rows=True,
@@ -10435,16 +10515,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(sweeps),
                 self._relaxation,
                 int(regularize),
+                int(freeze_drive_rows),
                 0,
-                0,
-                self._friction_start_iteration(sweeps),
+                0 if velocity_pass else self._friction_start_iteration(sweeps),
                 0,
             ],
             outputs=[self._v_out],
             block_dim=32,
             device=self.model.device,
         )
-        closure_direct_sweep.launch_closure_reaction(self, self._ds_v_closure)
+        if self._enable_joint_velocity_limits:
+            closure_direct_sweep.launch_count_velocity_limit_violations(self)
+        closure_direct_sweep.launch_closure_reaction(self, self._ds_v_closure, impulses_before)
 
     def _launch_paired_factor_solve(
         self, rhs: wp.array, iterations: int, *, friction_start_iteration: int = 0, iteration_offset: int = 0
@@ -11189,6 +11271,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._velocity_iterations,
                     regularize=False,
                     freeze_drive_rows=freeze_drive_rows,
+                    velocity_pass=True,
                 )
             wp.copy(self._qd_work, self._v_out_snap)
             # Integration can overwrite the input velocity. Reuse the consumed position-solve
@@ -11825,6 +11908,32 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
 
+    def _launch_drive_desc(self, dt: float) -> None:
+        """Precompute every PGS drive row's impulse update from its unit response (the row diagonal)."""
+        wp.launch(
+            compute_physx_pgs_drive_desc,
+            dim=self._world_count * self._articulation_constraint_max,
+            inputs=[
+                self._constraint_count,
+                self._articulation_constraint_max,
+                self._row_type,
+                self._diag,
+                self._target_velocity,
+                self._drive_stiffness,
+                self._drive_damping,
+                self._drive_geom_error,
+                self._drive_max_force,
+                dt,
+            ],
+            outputs=[
+                self._drive_target_vel_bias,
+                self._drive_vel_multiplier,
+                self._drive_impulse_multiplier,
+                self._drive_max_impulse,
+            ],
+            device=self.model.device,
+        )
+
     def _contact_stream(self, contacts: Contacts | None) -> int:
         """Return the warm-start stream id of a contact buffer; 0 for no contacts."""
         if contacts is None:
@@ -11920,30 +12029,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._diag, self._rhs, self._row_w, self._impulses],
             device=model.device,
         )
-        if self._has_drive_rows:
-            wp.launch(
-                compute_physx_pgs_drive_desc,
-                dim=self._world_count * self._articulation_constraint_max,
-                inputs=[
-                    self._constraint_count,
-                    self._articulation_constraint_max,
-                    self._row_type,
-                    self._diag,
-                    self._target_velocity,
-                    self._drive_stiffness,
-                    self._drive_damping,
-                    self._drive_geom_error,
-                    self._drive_max_force,
-                    dt,
-                ],
-                outputs=[
-                    self._drive_target_vel_bias,
-                    self._drive_vel_multiplier,
-                    self._drive_impulse_multiplier,
-                    self._drive_max_impulse,
-                ],
-                device=model.device,
-            )
+        if self._has_drive_rows and not (self._closure_ds_active and self._closure_ds_sweep):
+            # "sweep": the drive rows' unit responses include the mechanism's J K^-1 J^T, which the direct solve
+            # adds to the diagonal later; the descriptors are formed there (_launch_ds_regular_sweep).
+            self._launch_drive_desc(dt)
         if self._has_free_rigid_bodies:
             self._mf_pgs_setup(state_aug, dt)
             if self._mf_rows_possible:
@@ -18103,33 +18192,55 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _check_ds_sweep_support(self) -> None:
         """Reject what ``closure_direct_contacts="sweep"`` does not run: other response paths and solve schedules.
 
-        The regular rows and their sweep are Steel's own, so the row features of the immediate dense path work; what
-        is rejected replaces that path or splits its sweep (the direct solve runs once per solve, before one sweep).
+        The regular rows and their sweep are Steel's own, so the row features of the immediate dense path work
+        (including contact compliance, adhesion and the velocity-only iterations); what is rejected replaces that path
+        or splits its sweep (the direct solve runs once per solve, before one sweep). Each entry names its reason.
         """
         unsupported = [
             name
             for name, enabled in (
-                ("velocity_iterations > 0", self._velocity_iterations > 0),
-                ("the sparse mass matrix", self._sparse_mass_matrix_active),
-                ("bilateral pre-elimination", self._preelim_active),
-                ("the paired response", self._paired_response_primary_size is not None),
-                ("the sparse-diagonal contact solve", self._sparse_diagonal_contact_solve),
-                ("articulated_contact_response='propagation'", self._propagation_active),
-                (f"row_schedule={self._row_schedule!r}", self._row_schedule != "interleaved"),
-                ("contact_compliance", self._contact_compliance),
-                ("steel:adhesion", self._adhesion_enabled),
-                ("rod joints", self._rod_material is not None),
-                # The immediate colors replace the sweep.
-                ("solve_mode='colored'", self._color_immediate),
-                # Built and run, but they diverge from the serial sweep (not traced): PGS drive rows refactor K with
-                # the pivot shift every step; joint velocity-limit rows drift the landing four-bar away.
-                ("drive_mode='rows'", self._has_drive_rows),
-                ("joint velocity limits", self._enable_joint_velocity_limits),
+                # Never reached with the sweep mode's loop closures, kept as guards: the sparse mass matrix and the
+                # sparse-diagonal solve are chosen only without loop-closing joints, the paired response only for a
+                # group other than the mechanism's, and the constructor rejects loop-closing joints with propagation.
+                (
+                    "the sparse mass matrix (its sparse sweep replaces the regular row sweep)",
+                    self._sparse_mass_matrix_active,
+                ),
+                (
+                    "the paired response (it writes the mechanism's H^-1 J^T and diagonal the factor replaces)",
+                    self._paired_response_primary_size is not None,
+                ),
+                (
+                    "the sparse-diagonal contact solve (it replaces the regular row sweep)",
+                    self._sparse_diagonal_contact_solve,
+                ),
+                (
+                    "articulated_contact_response='propagation' (its contact responses come from the articulated-"
+                    "body propagation through H^-1, not from dense rows the factor can correct; it would need a "
+                    "closure-corrected propagation: use 'immediate')",
+                    self._propagation_active,
+                ),
+                (
+                    "bilateral pre-elimination (the closure factor already eliminates the loop-closure rows; "
+                    "pre-eliminated mimic rows would project with H^-1, not the factor: use "
+                    "closure_direct_mimic='factor' instead)",
+                    self._preelim_active,
+                ),
+                (
+                    f"row_schedule={self._row_schedule!r} (the direct solve precedes one interleaved sweep; the "
+                    "schedule would need row-phase variants of the factored-row-skipping sweep: use 'interleaved')",
+                    self._row_schedule != "interleaved",
+                ),
+                ("rod joints (the direct solve takes no rod materials)", self._rod_material is not None),
+                (
+                    "solve_mode='colored' (the immediate colors would replace the sweep: use 'serial')",
+                    self._color_immediate,
+                ),
             )
             if enabled
         ]
         if unsupported:
-            raise NotImplementedError(f"closure_direct_contacts='sweep' does not support {', '.join(unsupported)}")
+            raise NotImplementedError(f"closure_direct_contacts='sweep' does not support {'; '.join(unsupported)}")
 
     def _check_ds_compact_support(self) -> None:
         """Reject the contact options the sparse direct solve's compact contact rows do not implement.
@@ -22246,6 +22357,7 @@ def _get_pgs_solve_mf_gs_kernel(
     has_dense_velocity_limit_rows: bool,
     shared_metadata: bool,
     has_drive_rows: bool = False,
+    drive_rows: int | None = None,
     fuse_vel_limits: bool = False,
     contact_torsion: bool = False,
     row_phases: bool = False,
@@ -22584,12 +22696,14 @@ def _get_pgs_solve_mf_gs_kernel(
         if fuse_vel_limits
         else ""
     )
+    # Drive rows lead every world's dense rows, one per driven DOF, so their parameters fit in the first DR slots.
+    DR = _mfgs_drive_row_capacity(M_D, D, drive_rows)
     drive_shared_declarations = (
         f"""
-    __shared__ float s_drive_target_dense[{M_D}];
-    __shared__ float s_drive_vel_mul_dense[{M_D}];
-    __shared__ float s_drive_imp_mul_dense[{M_D}];
-    __shared__ float s_drive_max_imp_dense[{M_D}];"""
+    __shared__ float s_drive_target_dense[{DR}];
+    __shared__ float s_drive_vel_mul_dense[{DR}];
+    __shared__ float s_drive_imp_mul_dense[{DR}];
+    __shared__ float s_drive_max_imp_dense[{DR}];"""
         if has_drive_rows
         else ""
     )
@@ -22604,9 +22718,13 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     if fuse_vel_limits:
         drive_shared_declarations += f"""
-    __shared__ float s_drive_vel_limit_dense[{M_D}];"""
+    __shared__ float s_drive_vel_limit_dense[{DR}];"""
         drive_loads += """
         s_drive_vel_limit_dense[i] = world_drive_vel_limit.data[off_dense + i];"""
+    if drive_loads:
+        drive_loads = f"""
+        if (i < {DR}) {{{drive_loads}
+        }}"""
     drive_update = (
         f"""
             if (row_type == {int(PGS_CONSTRAINT_TYPE_JOINT_TARGET)}) {{
@@ -23458,7 +23576,7 @@ def _get_pgs_solve_mf_gs_kernel(
         if fuse_vel_limits:
             streamed.append(("s_drive_vel_limit_dense", "world_drive_vel_limit"))
         for sname, gname in streamed:
-            snippet = re.sub(rf"    __shared__ float\s+{sname}\[{M_D}\];\n", "", snippet)
+            snippet = re.sub(rf"    __shared__ float\s+{sname}\[\d+\];\n", "", snippet)
             snippet = re.sub(rf"\s*{sname}\[i\] = {gname}\.data\[off_dense \+ i\];", "", snippet, count=1)
             snippet = re.sub(rf"{sname}\[([^\]]*)\]", rf"{gname}.data[off_dense + (\1)]", snippet)
         snippet = re.sub(r"\s*// Low bits[^\n]*\n\s*__shared__ int   s_meta_dense\[\d+\];\n", "\n", snippet)
@@ -23513,6 +23631,7 @@ def _get_pgs_solve_mf_gs_kernel(
 
     if skip_factored_rows:
         snippet = _skip_leading_factored_rows(snippet, D, symmetric_momentum=symmetric_momentum)
+        snippet = _accumulate_velocity_limit_impulses(snippet)
 
     if G > 1:
         # The packed prologue defines the lane-mask helpers after the world's lanes.
@@ -23825,6 +23944,26 @@ def _skip_leading_factored_rows(snippet: str, D: int, *, symmetric_momentum: boo
 """
     snippet = snippet[:start] + region + snippet[end:]
     return snippet.replace(head, scan + head, 1)
+
+
+def _accumulate_velocity_limit_impulses(snippet: str) -> str:
+    """Store each dense velocity-limit row's accumulated correction instead of only its last one.
+
+    The serial sweep stores a velocity-limit row's last stateless correction (zero once the row is satisfied). The
+    direct sweep's closure reaction with refined responses (:func:`closure_direct_sweep.launch_closure_reaction`) sums
+    ``Z_r lambda_r`` over the stored impulses, so it needs each row's net impulse: with the last correction only, the
+    limits' share of the closure impulses was lost although the velocities were right. The corrections are unchanged
+    (stateless and unrelaxed), and nothing in the sweep reads these impulses back (momentum skips the rows and the
+    velocity rebuild stops once a limit projects), so the velocities stay bit for bit the same.
+    """
+    reset = "            if (vlim_satisfied && lane < vlim_first) s_lam_dense[vlim_base + lane] = 0.0f;\n"
+    store = "            if (lane == 0) s_lam_dense[i] = delta_impulse;"
+    if reset not in snippet and store not in snippet:
+        return snippet  # no dense velocity-limit pass
+    if snippet.count(reset) != 1 or snippet.count(store) != 1:
+        raise RuntimeError("unexpected MF-GS dense velocity-limit pass for skip_factored_rows")
+    snippet = snippet.replace(reset, "", 1)
+    return snippet.replace(store, "            if (lane == 0) s_lam_dense[i] += delta_impulse;", 1)
 
 
 # Worlds per warp of the general matrix-free sweep (``general_sweep_worlds_per_warp``): 32 / G lanes per world.

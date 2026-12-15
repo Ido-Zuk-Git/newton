@@ -52,7 +52,12 @@ import numpy as np
 import warp as wp
 
 from .friction_patches import WARP_DETERMINISM_OFF
-from .kernels import PGS_CONSTRAINT_TYPE_CONNECT, PGS_CONSTRAINT_TYPE_MIMIC
+from .kernels import (
+    PGS_CONSTRAINT_TYPE_CONNECT,
+    PGS_CONSTRAINT_TYPE_JOINT_TARGET,
+    PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
+    PGS_CONSTRAINT_TYPE_MIMIC,
+)
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -159,11 +164,16 @@ def ds_sweep_response_sums(
     dofi: wp.array2d[int],
     Z: wp.array3d[float],
     impulses: wp.array2d[float],
+    impulses_before: wp.array2d[float],
+    since: int,
     row_type: wp.array2d[int],
     mimic_factored: int,
     z_sum: wp.array[float],
 ):
-    """``sum_r Z_r lambda_r`` over the swept rows (refined responses), per mechanism DOF; ``Z`` starts at row ``row0``."""
+    """``sum_r Z_r lambda_r`` over the swept rows (refined responses), per mechanism DOF; ``Z`` starts at row ``row0``.
+
+    ``since``: over the impulse changes since ``impulses_before`` (the velocity pass, whose closure solve and sweep
+    add to the position solve's impulses)."""
     tid = wp.tid()
     world = tid // size
     d = tid - world * size
@@ -174,6 +184,8 @@ def ds_sweep_response_sums(
     acc = float(0.0)
     for r in range(row0, count):
         lam = impulses[world, r]
+        if since != 0:
+            lam = lam - impulses_before[world, r]
         t = row_type[world, r]
         if t == PGS_CONSTRAINT_TYPE_CONNECT or (mimic_factored != 0 and t == PGS_CONSTRAINT_TYPE_MIMIC):
             continue
@@ -274,8 +286,9 @@ def launch_stage_rows(solver) -> None:
     )
 
 
-def launch_warmstart(solver) -> None:
-    """Step 4: the mechanism side of the warm-start impulses."""
+def launch_warmstart(solver, impulses: wp.array | None = None) -> None:
+    """Step 4: the mechanism side of the warm-start impulses (``impulses``, default the solver's; with adhesion the net
+    impulses, less each adhesive row's pull, as the regular warm start installs them)."""
     buf = solver._closure_direct_sparse
     wp.launch(
         ds_sweep_warmstart,
@@ -287,7 +300,7 @@ def launch_warmstart(solver) -> None:
             buf.art_off,
             buf.dofi,
             solver._Y_world,
-            solver._impulses,
+            solver._impulses if impulses is None else impulses,
             solver._row_type,
             int(buf.mimic_factor),
         ],
@@ -296,13 +309,20 @@ def launch_warmstart(solver) -> None:
     )
 
 
-def launch_closure_reaction(solver, v_closure: wp.array) -> None:
-    """Step 6: the closures' share of the swept impulses."""
+def launch_closure_reaction(solver, v_closure: wp.array, impulses_before: wp.array | None = None) -> None:
+    """Step 6: the closures' share of the swept impulses (since ``impulses_before``, with refined responses)."""
     from .closure_direct_sparse import CLOSURE_FLOATS  # noqa: PLC0415
 
     buf = solver._closure_direct_sparse
     dv = solver._v_out
     if buf.refine:
+        impulses = solver._impulses
+        if solver._adhesion_enabled and impulses_before is None:
+            # An adhesive row's impulse carries its pull A dt, which moved no velocity (seeded, or taken off the
+            # warm start); the pull cancels in the velocity pass's changes.
+            from .contact_adhesion import net_row_impulses  # noqa: PLC0415
+
+            impulses = net_row_impulses(solver, 0, impulses)
         # sum_r Z_r lambda_r into v_closure, which the reaction no longer needs.
         wp.launch(
             ds_sweep_response_sums,
@@ -314,7 +334,9 @@ def launch_closure_reaction(solver, v_closure: wp.array) -> None:
                 buf.row_offset,
                 buf.dofi,
                 buf.cZ,
-                solver._impulses,
+                impulses,
+                impulses if impulses_before is None else impulses_before,
+                int(impulses_before is not None),
                 solver._row_type,
                 int(buf.mimic_factor),
             ],
@@ -343,6 +365,76 @@ def launch_closure_reaction(solver, v_closure: wp.array) -> None:
             buf.M_D,
         ],
         outputs=[solver._impulses],
+        device=solver.model.device,
+    )
+
+
+@wp.kernel
+def ds_sweep_count_velocity_limit_violations(
+    constraint_count: wp.array[int],
+    row_type: wp.array2d[int],
+    max_constraints: int,
+    row0: int,
+    dofi: wp.array2d[int],
+    J_world: wp.array3d[float],
+    rhs: wp.array2d[float],
+    fused: int,
+    drive_vel_limit: wp.array2d[float],
+    v_out: wp.array[float],
+    tol: float,
+    status: wp.array[int],
+):
+    """Count the worlds whose joint velocity limits still fail after the sweep (``status[7]``).
+
+    A velocity-limit row fails when ``J v + rhs < -tol rhs`` (``rhs`` is its bound), a fused drive clamp when
+    ``|J v| > (1 + tol) qdot_max``. The limits are stateless projections; with the closures already solved they act
+    only along the mechanism's free motion, so they cannot hold where the closures' own correction needs a faster
+    joint rate (a large closure gap): the projections then undo each other.
+    """
+    world = wp.tid()
+    count = wp.min(constraint_count[world], max_constraints)
+    dofs = J_world.shape[2]
+    for r in range(row0, count):
+        t = row_type[world, r]
+        if t != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT and (fused == 0 or t != PGS_CONSTRAINT_TYPE_JOINT_TARGET):
+            continue
+        jv = float(0.0)
+        for d in range(dofs):
+            gd = dofi[world, d]
+            if gd >= 0:
+                jv += J_world[world, r, d] * v_out[gd]
+        failed = False
+        if t == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+            bound = rhs[world, r]
+            failed = jv + bound < -tol * wp.abs(bound)
+        else:
+            limit = drive_vel_limit[world, r]
+            failed = wp.abs(jv) > (1.0 + tol) * limit
+        if failed:
+            wp.atomic_add(status, 7, 1)
+            return
+
+
+def launch_count_velocity_limit_violations(solver, tol: float = 1.0e-3) -> None:
+    """Count the worlds whose velocity limits still fail after the sweep (``status[7]``)."""
+    fused = solver._velocity_limits_fused and solver._has_drive_rows
+    wp.launch(
+        ds_sweep_count_velocity_limit_violations,
+        dim=solver._world_count,
+        inputs=[
+            solver._constraint_count,
+            solver._row_type,
+            solver._articulation_constraint_max,
+            solver._jy_row0,
+            solver._world_dof_indices,
+            solver._J_world,
+            solver._rhs,
+            int(fused),
+            solver._drive_vel_limit if fused else solver._rhs,
+            solver._v_out,
+            float(tol),
+        ],
+        outputs=[solver._closure_direct_sparse.status],
         device=solver.model.device,
     )
 
@@ -508,6 +600,10 @@ def allocate_row_offset_rows(solver) -> None:
     """
     buf = solver._closure_direct_sparse
     size, M, R0 = buf.size, buf.M_D, buf.R0
+    if solver._has_drive_rows:
+        # Rows are laid out [drives][mimic][connect]...: the drive rows come first, so the factored rows are not the
+        # world's leading rows.
+        raise NotImplementedError("closure_sweep_row_offset does not support drive_mode='rows'")
     if R0 >= M:
         raise ValueError(
             f"closure_sweep_row_offset: {R0} factored rows leave no row of articulation_constraint_max={M}"
