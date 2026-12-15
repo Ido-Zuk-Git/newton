@@ -467,7 +467,7 @@ def free_rigid_angular_friction_gs_sources() -> tuple[str, str, str]:
                 new_impulse = fminf(fmaxf(new_impulse, -angular_radius), angular_radius);
             }} else if (mf_rt == {rolling}) {{
                 int sib = i + 1;
-                int sib_mf6 = mf6_base + sib * 6;
+                long long sib_mf6 = mf6_base + (long long)sib * mf6_row_stride;
                 float2 pair = make_float2(0.0f, 0.0f);
                 if (angular_radius > 0.0f) {{
                     float sibling_residual = 0.0f;

@@ -44,6 +44,7 @@ from . import dense_trisolve as _dense_trisolve
 from . import rod_chain_fk as _rod_chain_fk
 from . import rod_tree as _rod_tree
 from . import serial_units as _serial_units
+from . import vmm as _vmm
 from ._testing import current_kernel_overrides
 from .contact_adhesion import (
     allocate_contact_adhesion,
@@ -313,6 +314,8 @@ from .kernels import (
     solve_propagation_tree_dynamics,
     stash_body_velocities,
     store_propagation_connect_impulses,
+    vmm_record_mf_overflow,
+    vmm_reduce_mf_demand,
     subtract_arrays,
     trisolve_loop,
     update_body_qd_from_featherstone,
@@ -2687,6 +2690,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         drive_stiffness_theta: float = 1.0,
         velocity_terms_theta: float = 0.0,
         closure_row_basis: Literal["eig", "world"] = "eig",
+        virtual_memory_buffers: bool = False,
+        virtual_memory_growth: Literal["sync", "next_step"] = "sync",
+        virtual_memory_initial_rows: int | None = None,
+        virtual_memory_row_block: int = 32,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -3593,6 +3600,26 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Above 0.5 the lagged step adds energy on fast loops and diverges sooner (see the docstring).
             raise ValueError(f"velocity_terms_theta must be in [0, 0.5], got {velocity_terms_theta}")
         self._velocity_terms_theta = velocity_terms_theta
+        if virtual_memory_growth not in ("sync", "next_step"):
+            raise ValueError(f"virtual_memory_growth must be 'sync' or 'next_step', got {virtual_memory_growth!r}")
+        if virtual_memory_row_block < 1:
+            raise ValueError(f"virtual_memory_row_block must be >= 1, got {virtual_memory_row_block}")
+        if virtual_memory_initial_rows is not None and virtual_memory_initial_rows < 1:
+            raise ValueError(f"virtual_memory_initial_rows must be >= 1, got {virtual_memory_initial_rows}")
+        self._virtual_memory_buffers = bool(virtual_memory_buffers)
+        self._virtual_memory_growth = virtual_memory_growth
+        self._virtual_memory_initial_rows = (
+            int(virtual_memory_initial_rows) if virtual_memory_initial_rows is not None else None
+        )
+        self._virtual_memory_row_block = int(virtual_memory_row_block)
+        self._vmm_mf_enabled = False
+        self._vmm_mf_group: _vmm.CudaVmmBufferGroup | None = None
+        self._vmm_mapped_mf_rows = self._free_body_constraint_max
+        self._vmm_mf_demand: wp.array | None = None
+        self._vmm_mf_sticky_demand: wp.array | None = None
+        self._vmm_mf_sticky_overflow: wp.array | None = None
+        self._vmm_mf_vlim_extra: wp.array | None = None
+        self._vmm_closed = False
         self._ivt_buffers = None
         # D x kernel (override): "serial" (one thread per articulation), "levels" (one block per articulation,
         # one barrier per tree level, CUDA only) or "auto", resolved after the world mapping: levels on CUDA when
@@ -5497,6 +5524,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _clear_warmstart_history(self, world_mask: wp.array[wp.bool] | None) -> None:
         """Discard the carried contact impulses of the selected worlds (all worlds for ``None``)."""
+        if self._vmm_mf_sticky_overflow is not None:
+            self._vmm_mf_sticky_overflow.zero_()
         if not self._contact_warmstart or self._world_count == 0:
             return
         families = [(self._ws_prev_impulses, self._ws_prev_row_type, self._ws_prev_row_parent)]
@@ -9346,10 +9375,67 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mf_body_b = wp.zeros((worlds, rows), dtype=wp.int32, device=device)
         self._mf_dof_a = wp.zeros((worlds, rows), dtype=wp.int32, device=device)
         self._mf_dof_b = wp.zeros((worlds, rows), dtype=wp.int32, device=device)
-        self._mf_J_a = wp.zeros((worlds, rows, 6), dtype=wp.float32, device=device)
-        self._mf_J_b = wp.zeros((worlds, rows, 6), dtype=wp.float32, device=device)
-        self._mf_MiJt_a = wp.zeros((worlds, rows, 6), dtype=wp.float32, device=device)
-        self._mf_MiJt_b = wp.zeros((worlds, rows, 6), dtype=wp.float32, device=device)
+        vec_virtual_bytes = worlds * rows * 6 * 4
+        vmm_eligible = (
+            self._virtual_memory_buffers
+            and self._mf_rows_possible
+            and _vmm.is_vmm_supported(device)
+            and vec_virtual_bytes >= (4 * 1024 * 1024)
+            and self._solve_mode == "serial"
+            and self._max_world_dofs > 0
+            and not self._propagation_active
+            and not self._sparse_mass_matrix_active
+            and not self._sparse_diagonal_contact_solve
+            and not self._paired_factor_coordinates
+            and not (
+                self._pinch_blocks
+                and self._articulated_contact_response == "immediate"
+                and self._worlds_can_pinch(model)
+            )
+        )
+        if self._virtual_memory_buffers and not vmm_eligible:
+            warnings.warn(
+                "SolverSteel virtual_memory_buffers requested, falling back to dense allocation "
+                "(requires CUDA VMM support, serial MF-GS route, and >=4 MiB virtual MF vector size).",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        if vmm_eligible:
+            self._vmm_mf_enabled = True
+            init_rows = self._virtual_memory_initial_rows
+            if init_rows is None:
+                init_rows = min(rows, 32 if worlds >= 256 else 128)
+            init_rows = max(1, min(rows, init_rows))
+            bufs = [_vmm.CudaVmmBuffer(vec_virtual_bytes, device, init_byte=0) for _ in range(4)]
+            self._vmm_mf_group = _vmm.CudaVmmBufferGroup(device, [(b, 6 * 4) for b in bufs])
+            self._vmm_mf_group.ensure_mapped_elements(worlds * init_rows)
+            self._vmm_mapped_mf_rows = init_rows
+            # Row-major (world-interleaved) strided views: logical (W, R, 6), physical (R, W, 6).
+            strides = (24, worlds * 24, 4)
+            self._mf_J_a = bufs[0].view((worlds, rows, 6), wp.float32, strides=strides)
+            self._mf_J_b = bufs[1].view((worlds, rows, 6), wp.float32, strides=strides)
+            self._mf_MiJt_a = bufs[2].view((worlds, rows, 6), wp.float32, strides=strides)
+            self._mf_MiJt_b = bufs[3].view((worlds, rows, 6), wp.float32, strides=strides)
+            self._vmm_mf_demand = wp.zeros((1,), dtype=wp.int32, device=device)
+            self._vmm_mf_sticky_demand = wp.zeros((1,), dtype=wp.int32, device=device)
+            self._vmm_mf_sticky_overflow = wp.zeros((1,), dtype=wp.int32, device=device)
+            vlim_extra = np.zeros(worlds, dtype=np.int32)
+            if self._has_rigid_body_velocity_limits and self._free_rigid_body_count > 0:
+                fb_idx = self._free_rigid_body_indices.numpy()
+                b2a = self._body_to_articulation.numpy()
+                a2w = self._art_to_world.numpy()
+                for b in fb_idx:
+                    w = int(a2w[int(b2a[int(b)])])
+                    if 0 <= w < worlds:
+                        vlim_extra[w] += 12
+            self._vmm_mf_vlim_extra = wp.array(vlim_extra, dtype=wp.int32, device=device)
+        else:
+            self._vmm_mf_enabled = False
+            self._vmm_mapped_mf_rows = rows
+            self._mf_J_a = wp.zeros((worlds, rows, 6), dtype=wp.float32, device=device)
+            self._mf_J_b = wp.zeros((worlds, rows, 6), dtype=wp.float32, device=device)
+            self._mf_MiJt_a = wp.zeros((worlds, rows, 6), dtype=wp.float32, device=device)
+            self._mf_MiJt_b = wp.zeros((worlds, rows, 6), dtype=wp.float32, device=device)
         self._mf_rhs = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         self._mf_impulses = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         self._mf_eff_mass_inv = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
@@ -9394,6 +9480,118 @@ class SolverSteel(SolverBase, CouplingInterface):
         else:
             self._rigid_velocity_limit_slot = None
             self._rigid_velocity_limit_sign = None
+
+    def _vmm_consumer_streams(self) -> tuple[wp.Stream, ...]:
+        streams = []
+        for attr in ("_stream_main", "_stream_contacts", "_stream_mass", "_stream_aux"):
+            st = getattr(self, attr, None)
+            if isinstance(st, wp.Stream):
+                streams.append(st)
+        cur = wp.get_stream(self.model.device)
+        if cur is not None:
+            streams.append(cur)
+        return tuple(streams)
+
+    def _vmm_is_stream_capturing(self) -> bool:
+        if not self.model.device.is_cuda:
+            return False
+        stream = wp.get_stream(self.model.device)
+        return bool(
+            stream.is_capturing
+            or wp._src.context.runtime.core.wp_cuda_stream_is_capturing(stream.cuda_stream)
+        )
+
+    def virtual_memory_stats(self) -> dict[str, int | bool | str]:
+        """Return virtual and physical memory statistics for SolverSteel VMM buffers."""
+        group = self._vmm_mf_group
+        sticky_demand = int(self._vmm_mf_sticky_demand.numpy()[0]) if self._vmm_mf_sticky_demand is not None else 0
+        sticky_overflow = (
+            bool(self._vmm_mf_sticky_overflow.numpy()[0]) if self._vmm_mf_sticky_overflow is not None else False
+        )
+        return {
+            "enabled": bool(self._vmm_mf_enabled),
+            "growth_policy": self._virtual_memory_growth,
+            "virtual_bytes": int(group.virtual_bytes) if group is not None else 0,
+            "resident_bytes": int(group.resident_bytes) if group is not None else 0,
+            "mapped_mf_rows": int(self._vmm_mapped_mf_rows),
+            "max_mf_rows": int(self._free_body_constraint_max),
+            "sticky_demand_mf": sticky_demand,
+            "sticky_overflow_mf": sticky_overflow,
+        }
+
+    def ensure_virtual_memory_rows(self, *, mf_rows: int | None = None, full: bool = False) -> int:
+        """Ensure at least ``mf_rows`` (or full virtual capacity when ``full=True``) are mapped."""
+        if not self._vmm_mf_enabled or self._vmm_mf_group is None:
+            return 0
+        if self._vmm_closed:
+            raise RuntimeError("Cannot grow virtual memory on a closed SolverSteel.")
+        if self._vmm_is_stream_capturing():
+            raise RuntimeError("Cannot mutate CUDA VMM mappings during stream capture.")
+        target = self._free_body_constraint_max if full else int(mf_rows or 0)
+        target = min(self._free_body_constraint_max, target)
+        if target <= self._vmm_mapped_mf_rows:
+            return 0
+        block = self._virtual_memory_row_block
+        aligned = min(self._free_body_constraint_max, ((target + block - 1) // block) * block)
+        stream = wp.get_stream(self.model.device)
+        delta = self._vmm_mf_group.ensure_mapped_elements(
+            self._world_count * aligned,
+            stream=stream,
+            consumer_streams=self._vmm_consumer_streams(),
+        )
+        self._vmm_mapped_mf_rows = aligned
+        return delta
+
+    def grow_virtual_memory(self) -> bool:
+        """Grow VMM mappings if sticky device demand exceeds currently mapped rows."""
+        if not self._vmm_mf_enabled or self._vmm_mapped_mf_rows >= self._free_body_constraint_max:
+            return False
+        if self._vmm_mf_sticky_demand is None or self._vmm_is_stream_capturing():
+            return False
+        demand = int(self._vmm_mf_sticky_demand.numpy()[0])
+        if demand <= self._vmm_mapped_mf_rows:
+            return False
+        self.ensure_virtual_memory_rows(mf_rows=demand)
+        self._vmm_mf_sticky_demand.zero_()
+        return True
+
+    def acknowledge_virtual_memory_overflow(self) -> bool:
+        """Return and clear the sticky VMM truncation flag (independent of growth)."""
+        if self._vmm_mf_sticky_overflow is None:
+            return False
+        had = bool(self._vmm_mf_sticky_overflow.numpy()[0])
+        self._vmm_mf_sticky_overflow.zero_()
+        return had
+
+    def _vmm_sync_grow_if_needed(self, mf_slot_counter: wp.array) -> None:
+        """Policy A (sync): reduce exact MF demand before vector writes and grow synchronously."""
+        if (
+            not self._vmm_mf_enabled
+            or self._virtual_memory_growth != "sync"
+            or self._vmm_mapped_mf_rows >= self._free_body_constraint_max
+            or self._vmm_mf_demand is None
+        ):
+            return
+        self._vmm_mf_demand.zero_()
+        wp.launch(
+            vmm_reduce_mf_demand,
+            dim=self._world_count,
+            inputs=[mf_slot_counter, self._vmm_mf_vlim_extra, self._free_body_constraint_max],
+            outputs=[self._vmm_mf_demand],
+            device=self.model.device,
+        )
+        demand = int(self._vmm_mf_demand.numpy()[0])
+        if demand > self._vmm_mapped_mf_rows:
+            self.ensure_virtual_memory_rows(mf_rows=demand)
+
+    def close(self) -> None:
+        """Release any CUDA VMM mappings owned by this solver after quiescing streams."""
+        if self._vmm_closed:
+            return
+        self._vmm_closed = True
+        if self._vmm_mf_group is not None:
+            self._vmm_mf_group.close(streams=self._vmm_consumer_streams())
+            self._vmm_mf_group = None
 
     def _init_tiled_kernels(self, model):
         """Resolve size-specialized Warp kernels once for this solver shape."""
@@ -9626,6 +9824,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 global_torsion_links=global_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
                 symmetric_momentum=self._symmetric_momentum,
+                mf_vec_row_major=self._vmm_mf_enabled,
             )
             self._mf_gs_row_phases = row_phases
             split_momentum = self._nesterov_momentum and (self._propagation_active or self._row_schedule == "phased")
@@ -9894,23 +10093,24 @@ class SolverSteel(SolverBase, CouplingInterface):
                 nesterov_momentum=self._nesterov_momentum,
                 symmetric_momentum=self._symmetric_momentum,
             )
-        for size, count in self._local_residual_art_counts.items():
-            if count <= 0:
-                continue
-            self._pgs_solve_local_residual_kernels[size] = _get_pgs_solve_local_owned_kernel(
-                self._articulation_constraint_max,
-                self._local_residual_max_rows,
-                size,
-                device_arch,
-                paired_dof_count=6,
-                persistent_queue=True,
-                warps_per_block=self._local_residual_warps_per_block[size],
-                free_body_constraint_max=mf_rows,
-                local_mf_max_constraints=self._local_residual_mf_max_rows,
-                dense_response_matrix=True,
-                nesterov_momentum=self._nesterov_momentum,
-                symmetric_momentum=self._symmetric_momentum,
-            )
+        if not self._vmm_mf_enabled:
+            for size, count in self._local_residual_art_counts.items():
+                if count <= 0:
+                    continue
+                self._pgs_solve_local_residual_kernels[size] = _get_pgs_solve_local_owned_kernel(
+                    self._articulation_constraint_max,
+                    self._local_residual_max_rows,
+                    size,
+                    device_arch,
+                    paired_dof_count=6,
+                    persistent_queue=True,
+                    warps_per_block=self._local_residual_warps_per_block[size],
+                    free_body_constraint_max=mf_rows,
+                    local_mf_max_constraints=self._local_residual_mf_max_rows,
+                    dense_response_matrix=True,
+                    nesterov_momentum=self._nesterov_momentum,
+                    symmetric_momentum=self._symmetric_momentum,
+                )
 
     def _pack_mf_meta(self, mf_rhs: wp.array) -> None:
         # The immediate pinch block's free-body rows read this phase's right-hand side.
@@ -10642,6 +10842,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         body_parent_f: wp.array | None,
     ) -> State:
         """Run the stages of :meth:`step` after its input checks."""
+        if self._vmm_closed:
+            raise RuntimeError("Cannot step a closed SolverSteel.")
+        if self._vmm_mf_enabled:
+            if self._vmm_is_stream_capturing():
+                if self._vmm_mapped_mf_rows < self._free_body_constraint_max:
+                    raise RuntimeError(
+                        "SolverSteel VMM buffers must be pre-mapped via ensure_virtual_memory_rows(full=True) "
+                        "before CUDA stream capture."
+                    )
+            elif self._virtual_memory_growth == "next_step":
+                self.grow_virtual_memory()
         self._check_rigid_body_velocity_limit_slots()
         if self._coupling_history_restore_pending:
             self._friction_patches.restore_history()
@@ -14114,7 +14325,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         launch(ROW_SLOTS_WRITE)
 
     def _assign_contact_slots_by_world(
-        self, contacts: Contacts, mf_slot_counter: wp.array, mf_first_rejected_slot: wp.array
+        self,
+        contacts: Contacts,
+        mf_slot_counter: wp.array,
+        mf_first_rejected_slot: wp.array,
+        mf_cap: int | None = None,
     ) -> None:
         """Sort the classified contacts by world and row family and reserve their rows in contact order."""
         device = self.model.device
@@ -14166,7 +14381,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._contact_slots_needed,
                 segment_count,
                 self._articulation_constraint_max,
-                self._free_body_constraint_max,
+                self._free_body_constraint_max if mf_cap is None else mf_cap,
                 self._propagation_max_constraints,
                 self._slot_counter,
                 mf_slot_counter,
@@ -14652,6 +14867,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             self._sparse_diagonal_row_dof.fill_(-1)
 
+        mf_cap = (
+            self._vmm_mapped_mf_rows
+            if (self._vmm_mf_enabled and self._virtual_memory_growth == "next_step")
+            else self._free_body_constraint_max
+        )
         if contacts is not None and contacts.rigid_contact_max > 0:
             recovery = contacts._mesh_recovery_contacts
             recovery_phi = self._contact_recovery_phi if recovery is not None else None
@@ -14730,7 +14950,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     int(self._propagation_same_articulation_rows),
                     int(self._propagation_active),
                     max_constraints,
-                    self._free_body_constraint_max,
+                    mf_cap,
                     self._propagation_max_constraints,
                     self._articulation_model_world,
                     self._contact_gap_limit,
@@ -14768,7 +14988,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
             if self._ordered_rows:
-                self._assign_contact_slots_by_world(contacts, mf_slot_counter, mf_first_rejected_slot)
+                self._assign_contact_slots_by_world(contacts, mf_slot_counter, mf_first_rejected_slot, mf_cap=mf_cap)
+            if mf_active:
+                self._vmm_sync_grow_if_needed(mf_slot_counter)
             wp.launch(
                 prepare_world_contact_rows,
                 dim=contact_build_threads,
@@ -15000,7 +15222,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 wp.launch(
                     finalize_mf_constraint_counts,
                     dim=self._world_count,
-                    inputs=[self._mf_slot_counter, self._free_body_constraint_max, 3, self._mf_first_rejected_slot],
+                    inputs=[self._mf_slot_counter, mf_cap, 3, self._mf_first_rejected_slot],
                     outputs=[self._mf_constraint_count],
                     device=model.device,
                 )
@@ -15033,6 +15255,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_build_rows(state_in, state_aug, None, 0, dt, None)
 
         if mf_active:
+            if contacts is None or contacts.rigid_contact_max <= 0:
+                self._vmm_sync_grow_if_needed(mf_slot_counter)
             # Contact rows precede the free-body velocity-limit rows in each world.
             wp.copy(self._mf_contact_rows_end, self._mf_slot_counter)
         if mf_active and self._rigid_velocity_limit_slot is not None:
@@ -15053,7 +15277,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._v_hat,
                         self._free_root_anchor,
                         self._velocity_limit_activation_fraction,
-                        self._free_body_constraint_max,
+                        mf_cap,
                         self._constraint_art_active,
                     ],
                     outputs=[
@@ -15097,8 +15321,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             wp.launch(
                 finalize_mf_constraint_counts,
                 dim=self._world_count,
-                inputs=[self._mf_slot_counter, self._free_body_constraint_max, 1, self._mf_first_rejected_slot],
+                inputs=[self._mf_slot_counter, mf_cap, 1, self._mf_first_rejected_slot],
                 outputs=[self._mf_constraint_count],
+                device=model.device,
+            )
+
+        if mf_active and self._vmm_mf_enabled and self._virtual_memory_growth == "next_step":
+            wp.launch(
+                vmm_record_mf_overflow,
+                dim=self._world_count,
+                inputs=[
+                    self._mf_slot_counter,
+                    self._row_dropped_mf,
+                    mf_cap,
+                    self._free_body_constraint_max,
+                ],
+                outputs=[self._vmm_mf_sticky_demand, self._vmm_mf_sticky_overflow],
                 device=model.device,
             )
 
@@ -18445,6 +18683,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         It runs one block per world, so it is on only while the worlds fit one block per SM.
         """
         self._latency_fused = False
+        if self._vmm_mf_enabled:
+            return
         if not (
             model.device.is_cuda
             and self._propagation_colored
@@ -21877,6 +22117,7 @@ def _get_pgs_solve_mf_gs_kernel(
     patch_anchors: bool = False,
     split_phases_only: bool = False,
     symmetric_momentum: bool = False,
+    mf_vec_row_major: bool = False,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -22398,7 +22639,7 @@ def _get_pgs_solve_mf_gs_kernel(
         assert dense_rolling_update.count("parent_idx + 4") == 1 and "parent_idx + 3" in dense_rolling_update
     if friction_mode == "fixed_normal":
         mf_friction_update = """                int sib = mf_par + 2;
-                int sib_mf6 = mf6_base + sib * 6;
+                long long sib_mf6 = mf6_base + (long long)sib * mf6_row_stride;
                 float2 pair = make_float2(0.0f, 0.0f);
                 // Zero load gives a zero disk; avoid the unused tangent reductions.
                 if (radius > 0.0f) {
@@ -22624,7 +22865,7 @@ def _get_pgs_solve_mf_gs_kernel(
                         const float change = __shfl_sync(MASK, e, source);
                         const int endpoints = __shfl_sync(MASK, pair, source);
                         const int a = endpoints >> 16, b = static_cast<short>(endpoints);
-                        const int k = mf6_base + 6 * (base + source) + lane;
+                        const long long k = mf6_base + (long long)(base + source) * mf6_row_stride + lane;
                         if (lane < 6 && a >= 0) s_v[a + lane] += mf_MiJt_a.data[k] * change;
                         if (lane < 6 && b >= 0) s_v[b + lane] += mf_MiJt_b.data[k] * change;
                         active &= active - 1;
@@ -22766,7 +23007,8 @@ def _get_pgs_solve_mf_gs_kernel(
     int off_mf = world * {M_MF};
     int off_meta = off_mf * 4;
     long long jy_world_base = {offset64("world", M_D * D)};
-    int mf6_base = world * {M_MF} * 6;
+    long long mf6_base = {"(long long)world * 6LL" if mf_vec_row_major else f"(long long)world * {M_MF}LL * 6LL"};
+    const long long mf6_row_stride = {"(long long)mf_J_a.shape[0] * 6LL" if mf_vec_row_major else "6LL"};
 
     __shared__ float s_v[{D}];
     __shared__ float s_lam_dense[{M_D}];
@@ -22883,7 +23125,7 @@ def _get_pgs_solve_mf_gs_kernel(
             next_i = i + 1;
             if ((meta.w & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && i == (meta.w >> {MF_META_ROW_TYPE_BITS}) + 1) next_i = i + 2;
             if (next_i < mf_main_end) {{
-                int next_mf6 = mf6_base + next_i * 6;
+                long long next_mf6 = mf6_base + (long long)next_i * mf6_row_stride;
                 pre_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + next_i * 4]);
                 if (lane < 6) {{
                     pre_Ja = mf_J_a.data[next_mf6 + lane];
@@ -22954,7 +23196,7 @@ def _get_pgs_solve_mf_gs_kernel(
             int dof_b = (meta.x << 16) >> 16;
             float mf_diag = __int_as_float(meta.y);
             if (mf_diag <= 0.0f) continue;
-            int row_mf6 = mf6_base + i * 6;
+            long long row_mf6 = mf6_base + (long long)i * mf6_row_stride;
             float my_sum = 0.0f;
             if (lane < 6 && dof_a >= 0) my_sum = mf_J_a.data[row_mf6 + lane] * s_v[dof_a + lane];
             if (lane >= 6 && lane < 12 && dof_b >= 0) my_sum = mf_J_b.data[row_mf6 + lane - 6] * s_v[dof_b + lane - 6];
@@ -23120,6 +23362,8 @@ def _get_pgs_solve_mf_gs_kernel(
         name += "_split"
     if symmetric_momentum:
         name += "_sym"
+    if mf_vec_row_major:
+        name += "_mfrm"
     if skip_local_internal_worlds:
         return _mf_gs_skip_local_kernel(snippet, name + "_local")
 
@@ -31219,9 +31463,9 @@ _MF_BISECTION_FRICTION_SOURCE = """
                 if (i != i_t1) {
                     new_impulse = s_lam_mf[i];
                 } else {
-                    int n_mf6 = mf6_base + mf_par * 6;
-                    int t1_mf6 = mf6_base + i_t1 * 6;
-                    int t2_mf6 = mf6_base + i_t2 * 6;
+                    long long n_mf6 = mf6_base + (long long)mf_par * mf6_row_stride;
+                    long long t1_mf6 = mf6_base + (long long)i_t1 * mf6_row_stride;
+                    long long t2_mf6 = mf6_base + (long long)i_t2 * mf6_row_stride;
 
                     int parent_packed_dofs = mf_meta.data[off_meta + mf_par * 4];
                     int dof_a_par = parent_packed_dofs >> 16;
@@ -31516,9 +31760,9 @@ _MF_COULOMB_NEWTON_FRICTION_SOURCE = """
                 if (i != i_t1) {
                     new_impulse = s_lam_mf[i];
                 } else {
-                    int n_mf6 = mf6_base + mf_par * 6;
-                    int t1_mf6 = mf6_base + i_t1 * 6;
-                    int t2_mf6 = mf6_base + i_t2 * 6;
+                    long long n_mf6 = mf6_base + (long long)mf_par * mf6_row_stride;
+                    long long t1_mf6 = mf6_base + (long long)i_t1 * mf6_row_stride;
+                    long long t2_mf6 = mf6_base + (long long)i_t2 * mf6_row_stride;
 
                     int parent_packed_dofs = mf_meta.data[off_meta + mf_par * 4];
                     int dof_a_par = parent_packed_dofs >> 16;

@@ -16572,3 +16572,38 @@ def clear_local_solve_diag(
     world = tid // max_constraints
     if local_solve_owner[world] != PGS_LOCAL_SOLVE_OWNER_GENERAL and row < world_constraint_count[world]:
         world_diag[world, row] = 0.0
+
+
+@wp.kernel
+def vmm_reduce_mf_demand(
+    mf_slot_counter: wp.array[int],
+    vlim_extra_per_world: wp.array[int],
+    hard_cap: int,
+    # output
+    demand: wp.array[int],
+):
+    """Reduce per-world MF row demand (including conservative velocity-limit headroom) into ``demand[0]``."""
+    w = wp.tid()
+    needed = wp.min(hard_cap, mf_slot_counter[w] + vlim_extra_per_world[w])
+    if needed > 0:
+        wp.atomic_max(demand, 0, needed)
+
+
+@wp.kernel
+def vmm_record_mf_overflow(
+    mf_slot_counter: wp.array[int],
+    row_dropped_mf: wp.array[int],
+    active_cap: int,
+    hard_cap: int,
+    # outputs
+    sticky_demand: wp.array[int],
+    sticky_overflow: wp.array[int],
+):
+    """Record sticky MF row demand and actual truncation (including velocity-only loss) against ``active_cap``."""
+    w = wp.tid()
+    requested = mf_slot_counter[w]
+    clamped = wp.min(hard_cap, requested)
+    if clamped > 0:
+        wp.atomic_max(sticky_demand, 0, clamped)
+    if active_cap < hard_cap and (requested > active_cap or row_dropped_mf[w] > 0):
+        wp.atomic_max(sticky_overflow, 0, 1)
