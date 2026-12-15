@@ -866,7 +866,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
         )
-        with kernel_overrides(hinv_jt_kernel="tiled"):
+        with kernel_overrides({"hinv_jt_kernel": "tiled"}):
             dense = SolverSteel(model, **common)
             vmm = SolverSteel(
                 model,
@@ -924,26 +924,36 @@ class TestSolverSteelVmm(unittest.TestCase):
                 friction_mode=int(newton.ShapeFrictionMode.SLIDING_TORSIONAL),
             )
             for bx in (-0.25, 0.25):
-                b = tmpl.add_body(xform=wp.transform((bx, 0.0, 0.1), wp.quat_identity()))
-                tmpl.add_shape_box(
-                    b, hx=0.08, hy=0.08, hz=0.08, cfg=cfg, custom_attributes={"steel:min_torsional_patch_radius": 0.05}
-                )
-                j = tmpl.add_joint_revolute(
-                    parent=-1,
-                    child=b,
-                    parent_xform=wp.transform((bx, 0.0, 0.25), wp.quat_identity()),
-                    child_xform=wp.transform((0.0, 0.0, 0.15), wp.quat_identity()),
-                    axis=(0.0, 0.0, 1.0),
-                )
-                tmpl.add_articulation([j])
+                parent = -1
+                for k in range(8):
+                    b = tmpl.add_body(xform=wp.transform((bx, 0.0, 0.1 + 0.12 * k), wp.quat_identity()))
+                    if k == 0:
+                        tmpl.add_shape_box(
+                            b,
+                            hx=0.08,
+                            hy=0.08,
+                            hz=0.08,
+                            cfg=cfg,
+                            custom_attributes={"steel:min_torsional_patch_radius": 0.05},
+                        )
+                    j = tmpl.add_joint_revolute(
+                        parent=parent,
+                        child=b,
+                        parent_xform=wp.transform((bx if k == 0 else 0.0, 0.0, 0.25 if k == 0 else 0.06), wp.quat_identity()),
+                        child_xform=wp.transform((0.0, 0.0, 0.15 if k == 0 else -0.06), wp.quat_identity()),
+                        axis=(0.0, 0.0, 1.0),
+                    )
+                    if k == 0:
+                        tmpl.add_articulation([j])
+                    parent = b
             tmpl.add_ground_plane()
             builder = newton.ModelBuilder()
-            builder.replicate(tmpl, world_count=1024, spacing=(1.5, 1.5, 0.0))
+            builder.replicate(tmpl, world_count=128, spacing=(1.5, 1.5, 0.0))
             model = builder.finalize(device="cuda:0")
             pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
             contacts = pipe.contacts()
             common = dict(
-                articulation_constraint_max=128,
+                articulation_constraint_max=512,
                 free_body_constraint_max=64,
                 contact_torsion_device=device_torsion,
                 pinch_blocks=False,
@@ -1013,12 +1023,12 @@ class TestSolverSteelVmm(unittest.TestCase):
 
     def test_vmm_cpu_noop_and_closed_cuda_guards(self) -> None:
         """CPU solvers treat ensure/close as no-ops; closed CUDA solvers reject step, reset, and notify."""
-        m_cpu, _, _ = _build_box_stack_scene("cpu", world_count=4, boxes_per_world=1)
+        m_cpu = _build_box_stack_scene(4, boxes_per_world=1, device="cpu")
         s_cpu = SolverSteel(m_cpu, virtual_memory_buffers=True)
         self.assertEqual(s_cpu.ensure_virtual_memory_rows(full=True), 0)
         s_cpu.close()
 
-        m_gpu, _, _ = _build_box_stack_scene("cuda:0", world_count=512, boxes_per_world=1)
+        m_gpu = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
         pipe = newton.CollisionPipeline(m_gpu, include_static_kinematic_pairs=False, rigid_contact_max=524288)
         contacts = pipe.contacts()
         s_gpu = SolverSteel(
