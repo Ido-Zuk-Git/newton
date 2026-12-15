@@ -8106,9 +8106,10 @@ def _limited_four_bar(device, worlds, heights):
 
 
 def _star_four_bar(device, worlds, heights, alternate=True):
-    """The landing four-bar with four flaps hinged on its base; flaps 1-3 mimic flap 0 (a mimic star, symmetric
-    Nesterov sweeps). ``alternate``: odd worlds mimic only flaps 1-2 (no star), so a packed warp holds both kinds (the
-    sparse direct solve needs the same mimic rows in every world)."""
+    """The landing four-bar with four flaps hinged on its base; flaps 1-3 mimic flap 0, which has a tenth of their
+    mass and inertia (a strongly coupled mimic star, symmetric Nesterov sweeps). ``alternate``: odd worlds mimic only
+    flaps 1-2 (no star), so a packed warp holds both kinds (the sparse direct solve needs the same mimic rows in every
+    world)."""
     builder = newton.ModelBuilder()
     for w in range(worlds):
         builder.begin_world()
@@ -8143,7 +8144,8 @@ def _star_four_bar(device, worlds, heights, alternate=True):
         )
         flaps = []
         for k in range(4):
-            flap = builder.add_link(mass=0.05, inertia=wp.mat33(np.eye(3) * 1.0e-4))
+            scale = 0.1 if k == 0 else 1.0
+            flap = builder.add_link(mass=0.05 * scale, inertia=wp.mat33(np.eye(3) * 1.0e-4 * scale))
             flaps.append(
                 builder.add_joint_revolute(
                     base,
