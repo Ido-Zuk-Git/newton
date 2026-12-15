@@ -825,31 +825,22 @@ class TestSolverSteelVmm(unittest.TestCase):
         # Two articulated chains per world (non-aliased) with enough touching links to exceed 32 dense rows.
         for arm_x in (-0.35, 0.35):
             parent = -1
+            arm_joints = []
             for k in range(8):
                 b = tmpl.add_body(xform=wp.transform((arm_x, 0.0, 0.09 + 0.08 * k), wp.quat_identity()))
                 tmpl.add_shape_box(b, hx=0.06, hy=0.06, hz=0.04)
-                if k == 0:
-                    j = tmpl.add_joint_revolute(
-                        parent=-1,
-                        child=b,
-                        parent_xform=wp.transform((arm_x, 0.0, 0.05), wp.quat_identity()),
-                        child_xform=wp.transform((0.0, 0.0, -0.04), wp.quat_identity()),
-                        axis=(0.0, 1.0, 0.0),
-                        limit_lower=-0.5,
-                        limit_upper=0.5,
-                    )
-                    tmpl.add_articulation([j])
-                else:
-                    j = tmpl.add_joint_revolute(
-                        parent=parent,
-                        child=b,
-                        parent_xform=wp.transform((0.0, 0.0, 0.04), wp.quat_identity()),
-                        child_xform=wp.transform((0.0, 0.0, -0.04), wp.quat_identity()),
-                        axis=(0.0, 1.0, 0.0),
-                        limit_lower=-0.5,
-                        limit_upper=0.5,
-                    )
+                j = tmpl.add_joint_revolute(
+                    parent=parent,
+                    child=b,
+                    parent_xform=wp.transform((arm_x if k == 0 else 0.0, 0.0, 0.05 if k == 0 else 0.04), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.0, -0.04), wp.quat_identity()),
+                    axis=(0.0, 1.0, 0.0),
+                    limit_lower=-0.5,
+                    limit_upper=0.5,
+                )
+                arm_joints.append(j)
                 parent = b
+            tmpl.add_articulation(arm_joints)
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
         builder.replicate(tmpl, world_count=1024, spacing=(2.0, 2.0, 0.0))
@@ -925,6 +916,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             )
             for bx in (-0.25, 0.25):
                 parent = -1
+                arm_joints = []
                 for k in range(8):
                     b = tmpl.add_body(xform=wp.transform((bx, 0.0, 0.1 + 0.12 * k), wp.quat_identity()))
                     if k == 0:
@@ -943,9 +935,9 @@ class TestSolverSteelVmm(unittest.TestCase):
                         child_xform=wp.transform((0.0, 0.0, 0.15 if k == 0 else -0.06), wp.quat_identity()),
                         axis=(0.0, 0.0, 1.0),
                     )
-                    if k == 0:
-                        tmpl.add_articulation([j])
+                    arm_joints.append(j)
                     parent = b
+                tmpl.add_articulation(arm_joints)
             tmpl.add_ground_plane()
             builder = newton.ModelBuilder()
             builder.replicate(tmpl, world_count=128, spacing=(1.5, 1.5, 0.0))
@@ -981,6 +973,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         # >128-DOF articulation + second articulation per world (non-aliased dense_trisolve route).
         tmpl_big = newton.ModelBuilder()
         parent = -1
+        big_joints = []
         for k in range(130):
             b = tmpl_big.add_body(xform=wp.transform((0.0, 0.0, 0.1 + 0.02 * k), wp.quat_identity()))
             tmpl_big.add_shape_box(b, hx=0.01, hy=0.01, hz=0.008)
@@ -991,9 +984,9 @@ class TestSolverSteelVmm(unittest.TestCase):
                 child_xform=wp.transform((0.0, 0.0, -0.01), wp.quat_identity()),
                 axis=(0.0, 1.0, 0.0),
             )
-            if k == 0:
-                tmpl_big.add_articulation([j])
+            big_joints.append(j)
             parent = b
+        tmpl_big.add_articulation(big_joints)
         b2 = tmpl_big.add_body(xform=wp.transform((0.5, 0.0, 0.1), wp.quat_identity()))
         tmpl_big.add_shape_box(b2, hx=0.05, hy=0.05, hz=0.05)
         j2 = tmpl_big.add_joint_revolute(
