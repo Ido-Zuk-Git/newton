@@ -39,7 +39,7 @@ def _build_box_stack_scene(
         b = tpl.add_body(
             xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + i * 0.195), wp.quat_identity()),
             custom_attributes=(
-                {"steel:rigid_body_max_linear_velocity": [velocity_limit, velocity_limit, velocity_limit]}
+                {"steel:rigid_body_max_linear_velocity": velocity_limit}
                 if velocity_limit is not None
                 else None
             ),
