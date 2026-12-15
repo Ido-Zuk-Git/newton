@@ -856,6 +856,8 @@ class TestSolverSteelVmm(unittest.TestCase):
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
+        from newton._src.solvers.steel._testing import kernel_overrides
+
         common = dict(
             articulation_constraint_max=256,
             free_body_constraint_max=64,
@@ -863,17 +865,17 @@ class TestSolverSteelVmm(unittest.TestCase):
             pinch_blocks=False,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
-            kernel_overrides={"hinv_jt_kernel": "tiled"},
         )
-        dense = SolverSteel(model, **common)
-        vmm = SolverSteel(
-            model,
-            **common,
-            virtual_memory_buffers=True,
-            virtual_memory_growth="sync",
-            virtual_memory_initial_rows=1,
-            virtual_memory_row_block=3,
-        )
+        with kernel_overrides(hinv_jt_kernel="tiled"):
+            dense = SolverSteel(model, **common)
+            vmm = SolverSteel(
+                model,
+                **common,
+                virtual_memory_buffers=True,
+                virtual_memory_growth="sync",
+                virtual_memory_initial_rows=1,
+                virtual_memory_row_block=3,
+            )
         try:
             self.assertTrue(vmm._vmm_dense_enabled)
             self.assertTrue(any(vmm._execution_plan.use_tiled_hinv_jt(s) for s in vmm._size_groups))
@@ -919,7 +921,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             cfg = newton.ModelBuilder.ShapeConfig(
                 mu=0.6,
                 mu_torsional=0.1,
-                friction_mode=int(newton.ShapeFrictionMode.TORSIONAL),
+                friction_mode=int(newton.ShapeFrictionMode.SLIDING_TORSIONAL),
             )
             for bx in (-0.25, 0.25):
                 b = tmpl.add_body(xform=wp.transform((bx, 0.0, 0.1), wp.quat_identity()))
@@ -1011,12 +1013,12 @@ class TestSolverSteelVmm(unittest.TestCase):
 
     def test_vmm_cpu_noop_and_closed_cuda_guards(self) -> None:
         """CPU solvers treat ensure/close as no-ops; closed CUDA solvers reject step, reset, and notify."""
-        m_cpu = _build_free_box_model("cpu", world_count=4)
+        m_cpu, _, _ = _build_box_stack_scene("cpu", world_count=4, boxes_per_world=1)
         s_cpu = SolverSteel(m_cpu, virtual_memory_buffers=True)
         self.assertEqual(s_cpu.ensure_virtual_memory_rows(full=True), 0)
         s_cpu.close()
 
-        m_gpu = _build_free_box_model("cuda:0", world_count=512)
+        m_gpu, _, _ = _build_box_stack_scene("cuda:0", world_count=512, boxes_per_world=1)
         pipe = newton.CollisionPipeline(m_gpu, include_static_kinematic_pairs=False, rigid_contact_max=524288)
         contacts = pipe.contacts()
         s_gpu = SolverSteel(
