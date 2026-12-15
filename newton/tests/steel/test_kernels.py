@@ -817,11 +817,17 @@ class TestSteelLaunchConfig(unittest.TestCase):
 
     def test_mfgs_metadata_budget_counts_drive_arrays(self):
         """Count the drive-row and fused-clamp arrays in the resident metadata budget."""
-        # The resident budget is 4 KiB: 128 rows hold 8 arrays (4 KiB) but not 9.
+        # The resident budget is 4 KiB: four arrays per row, and the drive rows' four (five with the fused clamp)
+        # arrays for at most one row per DOF. With 29 DOFs, 219 rows fit with every drive array (4,096 B), 220 do not.
         self.assertTrue(_use_resident_mfgs_metadata(128, 64, 29, 101376))
         self.assertTrue(_use_resident_mfgs_metadata(128, 64, 29, 101376, has_drive_rows=True))
-        self.assertFalse(_use_resident_mfgs_metadata(128, 64, 29, 101376, has_drive_rows=True, fuse_vel_limits=True))
-        self.assertFalse(_use_resident_mfgs_metadata(256, 64, 29, 101376, has_drive_rows=True))
+        self.assertTrue(_use_resident_mfgs_metadata(219, 64, 29, 101376, has_drive_rows=True, fuse_vel_limits=True))
+        self.assertFalse(_use_resident_mfgs_metadata(220, 64, 29, 101376, has_drive_rows=True, fuse_vel_limits=True))
+        self.assertFalse(_use_resident_mfgs_metadata(257, 64, 29, 101376))
+        # An explicit drive-row bound replaces the DOF count.
+        self.assertFalse(
+            _use_resident_mfgs_metadata(128, 64, 29, 101376, has_drive_rows=True, fuse_vel_limits=True, drive_rows=128)
+        )
 
 
 def test_drive_mode_validation(test, device):
@@ -2216,8 +2222,8 @@ class TestSteelMatrixFreePairCache(unittest.TestCase):
 
 for _name, _options in (
     ("resident_metadata", {}),
-    ("streamed_metadata", {"articulation_constraint_max": 192}),
-    ("contact_torsion", {"articulation_constraint_max": 192, "torsion_radius": 0.02}),
+    ("streamed_metadata", {"articulation_constraint_max": 288}),
+    ("contact_torsion", {"articulation_constraint_max": 288, "torsion_radius": 0.02}),
 ):
     add_function_test(
         TestSteelMatrixFreePairCache,
