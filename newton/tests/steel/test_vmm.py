@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.sim.model import ModelFlags
 from newton._src.solvers.steel import vmm as _vmm
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -281,7 +282,7 @@ class TestSolverSteelVmm(unittest.TestCase):
 
             self.assertTrue(solver.virtual_memory_stats()["sticky_overflow_mf"])
             # Shape-property notification must NOT clear sticky overflow.
-            solver.notify_model_changed(newton.solvers.SolverNotifyFlags.SHAPE_PROPERTIES)
+            solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
             self.assertTrue(solver.virtual_memory_stats()["sticky_overflow_mf"])
             # Disjoint-world masked reset must NOT clear sticky overflow.
             mask = np.zeros(512, dtype=bool)
@@ -367,17 +368,17 @@ class TestSolverSteelVmm(unittest.TestCase):
 
             # 2. Partial mapping rejected under external CUDA driver capture (cuStreamBeginCapture).
             lib = ctypes.CDLL("libcuda.so.1")
-            rc = lib.cuStreamBeginCapture_v2(ctypes.c_void_p(stream.cuda_stream), ctypes.c_int(0))
-            self.assertEqual(rc, 0)
-            try:
-                with wp.ScopedStream(stream):
+            with wp.ScopedStream(stream):
+                rc = lib.cuStreamBeginCapture_v2(ctypes.c_void_p(stream.cuda_stream), ctypes.c_int(0))
+                self.assertEqual(rc, 0)
+                try:
                     with self.assertRaisesRegex(RuntimeError, "ensure_virtual_memory_rows"):
                         solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
-            finally:
-                graph_handle = ctypes.c_void_p(0)
-                lib.cuStreamEndCapture(ctypes.c_void_p(stream.cuda_stream), ctypes.byref(graph_handle))
-                if graph_handle.value:
-                    lib.cuGraphDestroy(graph_handle)
+                finally:
+                    graph_handle = ctypes.c_void_p(0)
+                    lib.cuStreamEndCapture(ctypes.c_void_p(stream.cuda_stream), ctypes.byref(graph_handle))
+                    if graph_handle.value:
+                        lib.cuGraphDestroy(graph_handle)
 
             # 3. Full-backed capture succeeds on non-default stream and matches eager bitwise.
             solver.ensure_virtual_memory_rows(full=True)
