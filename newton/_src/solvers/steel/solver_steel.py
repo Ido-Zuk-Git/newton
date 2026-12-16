@@ -3900,8 +3900,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             closure_direct_contact_sweeps: Gauss-Seidel sweeps over the contact, joint-limit and mimic rows
                 after each closure solve, with ``closure_direct_contacts``; for those rows they take the place
                 of ``iterations``. More sweeps reduce residual penetration and slip where a mechanism rests on
-                many contacts or holds an object; fewer save time. Default 16. Our benchmark presets use 8 on
-                walking mechanisms, 2 on a suspension, and 60 to 88 on a Robotiq gripper grasp. A non-negative
+                many contacts or holds an object; fewer save time. Default 16. Our tuned benchmark presets use 2 to
+                60: 2 on a suspension, 8 on most walking mechanisms, up to 32 on legged robots, and 60 on a
+                Robotiq gripper grasp. A non-negative
                 integer; setting it without ``closure_direct_contacts`` raises :class:`ValueError`.
                 Construction-only.
             closure_direct_contact_refinements: Refinements of each swept row's response through the closure
@@ -3910,9 +3911,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 on it; each refinement ``(K + S) y_k = (H + S) y_(k-1)`` (``S`` the pivot shift, when it fires)
                 moves the response toward one that keeps the closures exactly shut. The default 1 brings the
                 per-step closure opening of a landing four-bar from about 5 um to the iterative sweep's
-                0.01 um, at 1 to 11% of a step on our benchmarks; more refinements cost more and are not more
-                accurate. ``0`` uses ``y_0``: our presets use it with a small ``closure_direct_eps``
-                (``1e-4`` or below), which already holds the loops tightly. A non-negative integer; setting it
+                0.01 um. Its cost depends on the mechanism: on our benchmarks it ranged from about 1% of a frame on
+                a gripper to more than 20% on walking mechanisms with many contacts; more refinements cost more
+                and are not more accurate. ``0`` uses ``y_0``: many of our tuned presets use it where the
+                closure gap stays within tolerance without the refinement, whether with a small
+                ``closure_direct_eps`` or at the default. A non-negative integer; setting it
                 without ``closure_direct_contacts`` raises :class:`ValueError`. Construction-only.
             closure_direct_mimic: Where the sparse direct solve puts mimic rows (joint mimics and joint
                 equalities). ``"sweep"`` (the default) solves them with the contact rows, which needs
@@ -3955,14 +3958,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             closure_ds_threads: Threads per world of the block kernel (see ``closure_direct_dense_max_dofs``).
                 ``None`` (the default) rounds the DOF count up to a power of two from 32 to 512. A small tree
                 has little parallel work per level, and one block per world caps the worlds resident per
-                multiprocessor, so a narrower block can raise throughput at scale: our 155-DOF Hoberman sphere
-                preset uses 192, and on a walker of 129 to 256 DOFs 128 threads with
+                multiprocessor, so a narrower block can raise throughput at scale: on our 155-DOF Hoberman sphere
+                benchmark 192 was fastest, and on a walker of 129 to 256 DOFs 128 threads with
                 ``closure_ds_contact_rows_per_warp=4`` cut the step from 1,046 to 770 ms at 16,384 worlds. A block too wide for the device's resources
                 may fail to launch. A multiple of 32 from 32 to 1024; setting it without
                 ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only.
             closure_ds_bc: Columns that the block kernel's supernodal factorization updates per pass. More
                 columns reuse each load of the factor more often but need more shared memory; the solver lowers
-                the value to what fits. Default 4; our Hoberman flower preset uses 8, under 1% faster. A
+                the value to what fits. Default 4; on our Hoberman flower benchmark 8 was under 1% faster. A
                 positive integer; setting it without ``closure_direct_factor="sparse"`` raises
                 :class:`ValueError`. Construction-only.
             closure_ds_contact_warps: With ``closure_direct_contacts``, warps of the block kernel that form
@@ -3983,7 +3986,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 lanes a small mechanism leaves idle. ``"auto"`` (the default) keeps one world per warp until the
                 warps no longer fit on the device at once, then packs up to 8, capped by the mechanism's size
                 and contact-row capacity. Results agree to float32 rounding, and bit for bit when ``32 / G``
-                lanes cover the longest DOF path. Our Robotiq gripper preset uses 8. A ``G`` whose shared
+                lanes cover the longest DOF path. On our Robotiq gripper benchmark 8 was the fastest. A ``G`` whose shared
                 memory does not fit raises :class:`ValueError` at construction, as does setting it without
                 ``closure_direct_contacts="elim"``. Construction-only.
 
