@@ -3641,11 +3641,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 matrix-free 6-vector row arrays, dense world Jacobian/response arrays, and friction-patch arrays.
                 Off by default; falls back cleanly to dense allocation when unsupported or below minimum size.
             virtual_memory_growth: Growth policy when ``virtual_memory_buffers=True``: ``"auto"`` (default) grows
-                synchronously on eager steps with zero rejected rows and uses clamped whole-group rejection when
-                captured inside a CUDA graph (call :meth:`prepare_for_capture` after warmup for headroom);
-                ``"sync"`` always grows synchronously and requires ``ensure_virtual_memory_rows(full=True)`` before
-                CUDA stream capture; ``"next_step"`` never synchronizes during :meth:`step` and grows only on
-                explicit :meth:`grow_virtual_memory` calls.
+                synchronously on eager steps with zero rejected VMM rows and uses clamped whole-group rejection
+                (zero VMM-growth host syncs) when captured inside a CUDA graph (call
+                :meth:`prepare_for_capture` with ``margin_factor`` after warmup for headroom); ``"sync"`` always
+                grows synchronously and requires ``ensure_virtual_memory_rows(full=True)`` before CUDA stream
+                capture; ``"next_step"`` never synchronizes for VMM growth during :meth:`step` and grows only on
+                explicit :meth:`grow_virtual_memory` calls. Stable virtual addresses do not update captured
+                capacity scalars or launch extents: after a captured VMM overflow, inspect status before
+                :meth:`reset`, discard invalid transitions, grow outside capture while sticky demand is latched,
+                restore affected state/history, recapture graphs when :attr:`vmm_mapping_generation` changes,
+                and destroy graphs before :meth:`close`.
             virtual_memory_initial_rows: Optional initial mapped row count per world for VMM-backed row buffers.
             virtual_memory_row_block: Row-count alignment granularity for VMM-backed row buffer growth.
             virtual_memory_min_worlds: Minimum ``model.world_count`` required to activate VMM pools (default
@@ -5990,8 +5995,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The torsion status is solver-wide; a cause that persists latches again on the next step.
             self._device_torsion.clear_status()
         self._unnotified_rigid_body_velocity_limit.zero_()
-        if self._vmm_closed:
-            raise RuntimeError("Cannot notify a closed SolverSteel.")
         world_mask = self._normalize_reset_world_mask(world_mask)
         if self._rod_material is not None:
             self._rod_material.reset(self.model, world_mask)
@@ -12262,7 +12265,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             and fp_vmm_enabled
             and getattr(self, "_vmm_effective_contact_count", None) is not None
         )
-        if self._vmm_patch_clamped_step:
+        record_full_patch_peak = bool(
+            contacts is not None
+            and fp_vmm_enabled
+            and not fp_vmm_partial
+            and getattr(self, "_vmm_effective_contact_count", None) is not None
+        )
+        if self._vmm_patch_clamped_step or record_full_patch_peak:
             wp.launch(
                 _vmm_clamp_contact_count,
                 dim=1,
@@ -13767,9 +13776,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                     (_OVERFLOW_CAUSE_CONTACTS, "raise the collision pipeline's rigid_contact_max"),
                     (_OVERFLOW_CAUSE_REDUCTION, "enlarge the collision pipeline's contact-reduction buffers"),
                     (_OVERFLOW_CAUSE_CROSS_WORLD, "add bodies that touch several worlds to every world"),
-                    (_OVERFLOW_CAUSE_VMM_PATCH, "grow virtual memory via grow_virtual_memory() or ensure_virtual_memory_rows(full=True)"),
-                    (_OVERFLOW_CAUSE_VMM_MF, "grow MF virtual memory via grow_virtual_memory() or prepare_for_capture()"),
-                    (_OVERFLOW_CAUSE_VMM_DENSE, "grow dense virtual memory via grow_virtual_memory() or prepare_for_capture()"),
+                    (
+                        _OVERFLOW_CAUSE_VMM_PATCH,
+                        "outside capture before reset(), grow virtual memory via grow_virtual_memory() or ensure_virtual_memory_rows(full=True) and recapture CUDA graphs when vmm_mapping_generation changes",
+                    ),
+                    (
+                        _OVERFLOW_CAUSE_VMM_MF,
+                        "outside capture before reset(), grow MF virtual memory via grow_virtual_memory() or prepare_for_capture(margin_factor=...) and recapture CUDA graphs when vmm_mapping_generation changes",
+                    ),
+                    (
+                        _OVERFLOW_CAUSE_VMM_DENSE,
+                        "outside capture before reset(), grow dense virtual memory via grow_virtual_memory() or prepare_for_capture(margin_factor=...) and recapture CUDA graphs when vmm_mapping_generation changes",
+                    ),
                 )
                 if causes[cause]
             ] or ["raise the row capacities"]

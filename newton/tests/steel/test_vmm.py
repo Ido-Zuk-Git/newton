@@ -2038,13 +2038,13 @@ class TestSolverSteelVmm(unittest.TestCase):
         builder = newton.ModelBuilder()
         builder.replicate(tmpl, copy_count=1024, spacing=(2.0, 2.0, 0.0))
         model = builder.finalize(device="cuda:0")
-        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=262144)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
         contacts = pipe.contacts()
         vmm = SolverSteel(
             model,
             articulation_constraint_max=256,
             free_body_constraint_max=256,
-            friction_anchor_beta=0.0,
+            friction_anchor_beta=0.2,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
             virtual_memory_buffers=True,
@@ -2055,9 +2055,12 @@ class TestSolverSteelVmm(unittest.TestCase):
         try:
             self.assertTrue(vmm._vmm_mf_enabled)
             self.assertTrue(vmm._vmm_dense_enabled)
+            self.assertTrue(vmm.virtual_memory_stats()["patch_vmm_enabled"])
             s0, s1, ctrl = model.state(), model.state(), model.control()
             newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
             pipe.collide(s0, contacts)
+            observed_contacts = int(contacts.rigid_contact_count.numpy()[0])
+            self.assertGreater(observed_contacts, 0)
 
             # Case 1 (asymmetric): MF fully mapped, Dense partial -> reset peaks -> eager step observes both peaks.
             vmm.ensure_virtual_memory_rows(mf_rows=256)
@@ -2073,21 +2076,26 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertEqual(prep_asym["mf"]["peak"], st_asym["peak_demand_mf"])
             self.assertEqual(prep_asym["dense"]["peak"], st_asym["peak_demand_dense"])
 
-            # Case 2 (symmetric full): both MF and Dense fully mapped -> reset peaks -> eager step observes both peaks.
+            # Case 2 (symmetric full): MF, Dense, and friction patches all fully mapped -> reset peaks -> eager step
+            # observes exact nonzero peaks on all three pools with zero VMM overflow.
             vmm.ensure_virtual_memory_rows(full=True)
             vmm.reset_virtual_memory_peaks()
             self.assertEqual(vmm.virtual_memory_stats()["peak_demand_mf"], 0)
             self.assertEqual(vmm.virtual_memory_stats()["peak_demand_dense"], 0)
+            self.assertEqual(vmm.virtual_memory_stats()["peak_demand_patch"], 0)
             vmm.step(s1, s0, ctrl, contacts, 1.0 / 240.0)
             wp.synchronize()
             st_full = vmm.virtual_memory_stats()
             prep_full = vmm.prepare_for_capture(margin_factor=1.5)
             self.assertGreater(st_full["peak_demand_mf"], 0)
             self.assertGreater(st_full["peak_demand_dense"], 0)
+            self.assertEqual(st_full["peak_demand_patch"], observed_contacts)
             self.assertEqual(prep_full["mf"]["peak"], st_full["peak_demand_mf"])
             self.assertEqual(prep_full["dense"]["peak"], st_full["peak_demand_dense"])
+            self.assertEqual(prep_full["patch"]["peak"], observed_contacts)
             self.assertFalse(st_full["sticky_overflow_mf"])
             self.assertFalse(st_full["sticky_overflow_dense"])
+            self.assertFalse(st_full["sticky_overflow_patch"])
         finally:
             vmm.close()
 
