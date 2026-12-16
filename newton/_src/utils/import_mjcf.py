@@ -2744,6 +2744,9 @@ def parse_mjcf(
                 (f, composed_world, composed_body_rel, _defaults, _childclass) for f in reversed(frame.findall("frame"))
             )
 
+    require_explicit_inertia = inertia_from_geom == "false" and not ignore_inertial_definitions
+    bodies_with_welded_inertia: set[int] = set()
+
     def parse_body(
         body,
         parent,
@@ -2786,15 +2789,6 @@ def parse_mjcf(
         body_name = sanitize_name(body_name)
         has_inertial_definition = body.find("inertial") is not None
         has_joint_definition = body.find("joint") is not None or body.find("freejoint") is not None
-        if (
-            inertia_from_geom == "false"
-            and not ignore_inertial_definitions
-            and has_joint_definition
-            and not has_inertial_definition
-        ):
-            raise ValueError(
-                f"MJCF body '{body_name}' requires an <inertial> element when compiler inertiafromgeom=\"false\"."
-            )
         infer_body_inertia_from_geoms = ignore_inertial_definitions or inertia_from_geom == "true"
         if inertia_from_geom == "auto" and not has_inertial_definition:
             infer_body_inertia_from_geoms = True
@@ -3369,11 +3363,23 @@ def parse_mjcf(
                 I_m[2, 0] = I_m[0, 2]
                 I_m[2, 1] = I_m[1, 2]
 
+            m = float(inertial_attrib.get("mass", "0"))
+            # Apply compiler bounds and balanceinertia before rotation can perturb a zero principal moment.
+            if require_explicit_inertia:
+                principal_inertia = np.maximum(np.linalg.eigvalsh(I_m), bound_inertia)
+                triangle_tolerance = 8.0 * np.finfo(np.float32).eps * principal_inertia[2]
+                if (
+                    balance_inertia
+                    and principal_inertia[0] + principal_inertia[1] < principal_inertia[2] - triangle_tolerance
+                ):
+                    principal_inertia[:] = np.mean(principal_inertia)
+                if max(m, bound_mass) >= _MJ_MINVAL and principal_inertia[0] >= _MJ_MINVAL:
+                    bodies_with_welded_inertia.add(link)
+
             rot = wp.quat_to_matrix(inertial_frame.q)
             rot_np = np.array(rot).reshape(3, 3)
             I_m = rot_np @ I_m @ rot_np.T
             I_m = wp.mat33(I_m)
-            m = float(inertial_attrib.get("mass", "0"))
             builder.body_mass[link] = m
             builder.body_inv_mass[link] = 1.0 / m if m > 0.0 else 0.0
             builder.body_com[link] = com
@@ -3386,6 +3392,9 @@ def parse_mjcf(
             # don't modify the explicitly specified mass/com/inertia.  This matches
             # MuJoCo's behavior where <inertial> completely overrides geom contributions.
             builder.body_lock_inertia[link] = True
+        elif require_explicit_inertia and bound_mass >= _MJ_MINVAL and bound_inertia >= _MJ_MINVAL:
+            # Without an inertial element both quantities start at zero.
+            bodies_with_welded_inertia.add(link)
 
         # -----------------
         # recurse
@@ -3420,6 +3429,17 @@ def parse_mjcf(
             label_prefix=body_label_path,
             infer_inertia_from_geoms=infer_body_inertia_from_geoms,
         )
+
+        # Children (including those inside frames) have now been parsed. Only a
+        # fixed joint lets a descendant supply inertia to its parent's rigid assembly.
+        if require_explicit_inertia:
+            if has_joint_definition and link not in bodies_with_welded_inertia:
+                raise ValueError(
+                    f"MJCF body '{body_name}' requires an <inertial> element with positive mass and principal "
+                    'moments on itself or a welded descendant when compiler inertiafromgeom="false".'
+                )
+            if not has_joint_definition and link in bodies_with_welded_inertia:
+                bodies_with_welded_inertia.add(parent)
 
     def parse_common_attributes(attribs):
         return {
