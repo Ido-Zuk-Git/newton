@@ -7,7 +7,7 @@ import os
 import re
 import warnings
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import cache
 from typing import Literal
@@ -32,7 +32,13 @@ from ...sim import (
     State,
     StateFlags,
 )
-from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
+from ...sim.articulation import (
+    eval_articulation_body_inertia_about_root,
+    eval_articulation_motion_subspace,
+    eval_fk,
+    eval_jacobian,
+    eval_mass_matrix,
+)
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
@@ -106,6 +112,10 @@ from .kernels import (
     MATERIAL_COMBINE_MULTIPLY,
     MF_META_ROW_TYPE_BITS,
     MF_META_ROW_TYPE_MASK,
+    MIMIC_COUPLED_ROWS,
+    MIMIC_COUPLING_SCALE,
+    MIMIC_DENSE_COUPLED_ROWS,
+    MIMIC_STAR_MIN_ROWS,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -189,6 +199,7 @@ from .kernels import (
     collect_propagation_units_ordered,
     collect_same_articulation_propagation_rows,
     compact_local_pair_candidates,
+    compare_mimic_coupling_inputs,
     compute_com_transforms,
     compute_compact_diagonal_inverse_mass,
     compute_composite_inertia,
@@ -214,7 +225,7 @@ from .kernels import (
     copy_unarticulated_body_state,
     count_propagation_joint_split,
     crba_fill_par_dof,
-    detect_active_mimic_stars,
+    detect_coupled_mimic_rows,
     diag_from_JY_par_art,
     diag_from_JY_world,
     eval_body_relative_poses,
@@ -312,6 +323,7 @@ from .kernels import (
     solve_diagonal_mass,
     solve_propagation_tree_dynamics,
     stash_body_velocities,
+    store_mimic_coupling_inputs,
     store_propagation_connect_impulses,
     subtract_arrays,
     trisolve_loop,
@@ -3474,7 +3486,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 O'Donoghue-Candes gradient restart). The squared cosine between the correction and the
                 preceding lookahead scales extrapolation. A friction patch carrying traction into the solve
                 contributes its initial tangential impulse to both directions. Patch torsion limits angular extrapolation
-                to the magnitude of the projected angular correction.
+                to the magnitude of the projected angular correction. A world with a strongly coupled mimic or
+                joint-equality row alternates forward and backward sweeps over its non-contact rows and
+                extrapolates once per pair. A row counts itself plus the other rows of its articulation, weighted
+                by their cosine in the inverse mass metric at the model's ``joint_q``. A row is strongly coupled
+                when it counts two or more (it is not diagonally dominant), however the tree is authored, unless
+                its two strongest couplings cannot come from rows that mimic one leader, as along a chain of joint
+                equalities; such a row is strongly coupled from six. An eager notification of joint, DOF, body,
+                inertial or constraint properties recounts the rows; a captured one keeps the counts. Since an
+                edit can pair any world, every articulation with three or more such rows runs kernels compiled for
+                both schedules, and its unpaired worlds pay a small per-step cost for that.
                 Can converge in fewer iterations on stacks, mass ratios and long chains; gains appear above a
                 few iterations. The position and velocity passes each start fresh history. On CUDA this
                 preserves the selected mass factorization, row ownership, scheduling and propagation fusion.
@@ -5254,8 +5275,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._has_body_prescribed = has_prescribed
         self._body_prescribed.assign(prescribed)
 
-    def _update_effective_armature(self) -> None:
-        """Rebuild the effective joint armature and its size-grouped copies on the device."""
+    def _compute_effective_armature(self) -> None:
+        """Compute the solve armature, also needed before the size groups exist."""
         model = self.model
         if model.joint_dof_count:
             wp.launch(
@@ -5265,6 +5286,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._joint_armature_device],
                 device=model.device,
             )
+
+    def _update_effective_armature(self) -> None:
+        """Rebuild the effective joint armature and its size-grouped copies on the device."""
+        model = self.model
+        self._compute_effective_armature()
         for size in self._dense_row_sizes:
             sparse_topos = self._sparse_topos_by_size.get(size, ())
             if not sparse_topos or any(topo["R"] is self._R_by_size[size] for topo in sparse_topos):
@@ -5317,6 +5343,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         :class:`NotImplementedError`. Capacity status in
         :attr:`constraint_overflow` is not cleared, see :meth:`reset`.
 
+        With ``nesterov_momentum``, an eager joint, joint DOF, DOF inertial, body, body inertial or constraint
+        notification compares the mimic row coupling's inputs that those flags cover on the device, in every world
+        whatever ``world_mask`` selects, and recounts on the host only the articulations whose inputs changed; a
+        captured one keeps the counts. The flags cover joint coordinates, frames and axes (joint), armature (joint
+        DOF, DOF inertial), kinematic DOFs (body), body mass, inertia and COM (body inertial) and the coefficients
+        (constraint). The flags only choose what triggers a recount: a recounted articulation reads all of its
+        current inputs. Before applying anything, such an eager notification raises :class:`ValueError` when one of
+        the model arrays the coupling reads was replaced by an array of another shape, dtype or device.
+
         Body, inertial, joint DOF, DOF inertial and shape changes discard the warm-start
         impulses of the worlds selected by ``world_mask``. With friction patches, shape changes
         also discard the anchors of the bodies whose collision geometry changed, in every world.
@@ -5356,6 +5391,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                 discards the warm-start impulses of every world.
         """
         world_mask = self._normalize_reset_world_mask(world_mask)
+        dof_inertial = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+        coupling_inputs = (
+            ModelFlags.JOINT_PROPERTIES
+            | dof_inertial
+            | ModelFlags.BODY_PROPERTIES
+            | ModelFlags.BODY_INERTIAL_PROPERTIES
+            | ModelFlags.CONSTRAINT_PROPERTIES
+        )
+        capturing = self.model.device.is_capturing
+        recount_coupling = bool(self._symmetric_momentum and flags & coupling_inputs and not capturing)
+        if recount_coupling:
+            # Before anything reads a replaced array.
+            self._check_mimic_coupling_sources()
         if (
             flags & ModelFlags.BODY_PROPERTIES
             and not self._has_rigid_body_velocity_limits
@@ -5368,11 +5416,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # The mimic rows read these every step; follow arrays replaced on the model.
                 self._equality_enabled = self.model.mujoco.equality_constraint_enabled
                 self._equality_polycoef = self.model.mujoco.equality_constraint_polycoef
+            if self._mimic_count and self.model.joint_mimic_coeffs is not None:
+                self._joint_mimic_coeffs = self.model.joint_mimic_coeffs
         self._coupling_history_snapshot_pending = False
         self._coupling_history_restore_pending = False
         if self._sleeping is not None:
             self._sleeping.notify(flags)
-        dof_inertial = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
         if flags & (
             ModelFlags.JOINT_PROPERTIES
             | dof_inertial
@@ -5443,7 +5492,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.SHAPE_PROPERTIES
         ):
             self._clear_warmstart_history(world_mask)
-        capturing = self.model.device.is_capturing
+        if recount_coupling:
+            self._update_mimic_coupling(int(flags))
         if self._enable_joint_friction and flags & dof_force and not capturing:
             self._validate_joint_friction()
         joint_inputs = ModelFlags.JOINT_PROPERTIES | dof_force | dof_inertial
@@ -6480,7 +6530,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mimic_art_start_np = None
         self._mimic_sizes = frozenset()
         self._mimic_slot = None
-        self._mimic_dof_degree = None
+        self._mimic_row_coupling = None
         self._world_symmetric_momentum = wp.zeros(max(self._world_count, 1), dtype=wp.int32, device=model.device)
         if not model.articulation_count or not model.joint_count:
             return
@@ -6573,14 +6623,23 @@ class SolverSteel(SolverBase, CouplingInterface):
         n = len(dof0)
         if n == 0:
             return
-        dof_counts = np.bincount(np.concatenate((dof0, dof1)))
-        self._has_mimic_star = bool(np.any(dof_counts >= 3))
         row_art_np = np.asarray(row_art, dtype=np.int32)
         row_world_np = articulation_world[row_art_np]
+        dof0_np, dof1_np = np.asarray(dof0), np.asarray(dof1)
         order = np.argsort(row_art_np, kind="stable").astype(np.int32)
         counts = np.bincount(row_art_np, minlength=model.articulation_count)
         art_start = np.zeros(model.articulation_count + 1, dtype=np.int32)
         art_start[1:] = np.cumsum(counts)
+        # Only Nesterov momentum reads the coupling, which is evaluated for articulations with enough rows.
+        coupling_arts = []
+        if self._nesterov_momentum:
+            coupling_arts = [
+                (art, order[art_start[art] : art_start[art + 1]])
+                for art in np.flatnonzero(counts >= MIMIC_STAR_MIN_ROWS).tolist()
+            ]
+        # Worlds can switch schedules when inertia, armature, configuration or coefficients change, so the paired
+        # schedule is available wherever a row can reach its count.
+        self._has_mimic_star = any(rows.shape[0] >= MIMIC_COUPLED_ROWS for _, rows in coupling_arts)
 
         device = model.device
         self._mimic_art_start_np = art_start
@@ -6595,15 +6654,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mimic_equality = wp.array(equality, dtype=wp.int32, device=device)
         self._mimic_owner = wp.array(owner, dtype=wp.int32, device=device)
         self._mimic_reads_equality = bool(equality_rows.size)
-        if self._has_mimic_star:
-            if self._mimic_reads_equality:
-                self._mimic_dof_degree = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.int32, device=device)
-            else:
-                star_worlds = np.zeros(max(self._world_count, 1), dtype=np.int32)
-                for w_idx, d0_v, d1_v in zip(row_world_np.tolist(), dof0, dof1, strict=True):
-                    if dof_counts[d0_v] >= 3 or dof_counts[d1_v] >= 3:
-                        star_worlds[w_idx] = 1
-                self._world_symmetric_momentum = wp.array(star_worlds, dtype=wp.int32, device=device)
         if self._mimic_reads_equality:
             self._equality_enabled = model.mujoco.equality_constraint_enabled
             self._equality_polycoef = model.mujoco.equality_constraint_polycoef
@@ -6617,6 +6667,316 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._mimic_slot = wp.full((n,), -1, dtype=wp.int32, device=device)
         self._mimic_count = n
+        if self._has_mimic_star:
+            self._mimic_coupling_arts = coupling_arts
+            self._mimic_dof0_np, self._mimic_dof1_np = dof0_np, dof1_np
+            self._mimic_row_world_np = row_world_np
+            self._mimic_equality_np, self._mimic_owner_np = np.asarray(equality), np.asarray(owner)
+            self._mimic_row_coupling_np = np.zeros(n, dtype=np.int64)
+            self._mimic_row_witness_np = np.full((n, 2), -1, dtype=np.int32)
+            self._build_mimic_coupling_compare(model, row_art_np, joint_articulation)
+            if self._mimic_reads_equality:
+                # Equality rows switch on and off at runtime, so each step sums the pairs of its active rows.
+                pairs = [rows[np.stack(np.triu_indices(rows.shape[0], 1))] for _, rows in coupling_arts]
+                self._mimic_pair_start = np.cumsum([0, *(pair.shape[1] for pair in pairs)])
+                pairs = np.concatenate(pairs, axis=1)
+                self._mimic_pair_row0 = wp.array(pairs[0], dtype=wp.int32, device=device)
+                self._mimic_pair_row1 = wp.array(pairs[1], dtype=wp.int32, device=device)
+                self._mimic_pair_weight = wp.zeros(pairs.shape[1], dtype=wp.int32, device=device)
+                self._mimic_pair_weight_np = np.zeros(pairs.shape[1], dtype=np.int32)
+                self._mimic_row_witness = wp.full((n, 2), -1, dtype=wp.int32, device=device)
+                self._mimic_row_coupling = wp.zeros(n, dtype=wp.int32, device=device)
+            self._update_mimic_coupling()
+
+    def _build_mimic_coupling_compare(self, model, row_art: np.ndarray, joint_articulation: np.ndarray) -> None:
+        """Index the 32-bit words of the model entries the coupling reads, per notification flag and articulation."""
+        device = model.device
+        member_count = len(self._mimic_coupling_arts)
+        art_member = np.full(model.articulation_count + 1, -1, dtype=np.int64)
+        art_member[[art for art, _ in self._mimic_coupling_arts]] = np.arange(member_count)
+        # Owned joints are the tree prefix of their articulation; loop-closing joints are unowned.
+        joint_member = art_member[joint_articulation]
+        dof_member = np.repeat(joint_member, np.diff(model.joint_qd_start.numpy()))
+        coord_member = np.repeat(joint_member, np.diff(model.joint_q_start.numpy()))
+        tree_joint = np.flatnonzero(joint_member >= 0)
+        tree_body = model.joint_child.numpy()[tree_joint]
+        row_member = art_member[row_art]
+        equality_rows = np.flatnonzero((self._mimic_equality_np >= 0) & (row_member >= 0))
+        owner_rows = np.flatnonzero((self._mimic_owner_np >= 0) & (row_member >= 0))
+        joint_flags = ModelFlags.JOINT_PROPERTIES
+        armature_flags = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+        inertial_flags = ModelFlags.BODY_INERTIAL_PROPERTIES
+        constraint_flags = ModelFlags.CONSTRAINT_PROPERTIES
+        dofs = np.flatnonzero(dof_member >= 0)
+        # (flags, source, element index into the source, its articulation member, component of a 2-D source row)
+        entries = [
+            (joint_flags, "joint_q", np.flatnonzero(coord_member >= 0), coord_member[coord_member >= 0], None),
+            (joint_flags, "joint_X_p", tree_joint, joint_member[tree_joint], None),
+            (joint_flags, "joint_X_c", tree_joint, joint_member[tree_joint], None),
+            (joint_flags, "joint_axis", dofs, dof_member[dofs], None),
+            (armature_flags, "joint_armature", dofs, dof_member[dofs], None),
+            (ModelFlags.BODY_PROPERTIES, "kinematic_dof_mask", dofs, dof_member[dofs], None),
+            (inertial_flags, "body_mass", tree_body, joint_member[tree_joint], None),
+            (inertial_flags, "body_inertia", tree_body, joint_member[tree_joint], None),
+            (inertial_flags, "body_com", tree_body, joint_member[tree_joint], None),
+            (constraint_flags, "joint_mimic_coeffs", self._mimic_owner_np[owner_rows], row_member[owner_rows], 1),
+            (constraint_flags, "polycoef", self._mimic_equality_np[equality_rows], row_member[equality_rows], 1),
+        ]
+        self._mimic_coupling_compare = []
+        for flags, name, element, member, component in entries:
+            if element.size == 0:
+                continue
+            source = self._mimic_coupling_source(name)
+            words = wp.types.type_size_in_bytes(source.dtype) // 4
+            if component is None:
+                element_words = np.arange(words)
+            else:
+                # The coupling reads one column (the linear coefficient) of each row of a 2-D source.
+                words *= source.shape[1] if source.ndim == 2 else 1
+                element_words = np.array([component])
+            word = (element[:, None] * words + element_words[None, :]).reshape(-1)
+            word_member = np.repeat(member, element_words.shape[0])
+            self._mimic_coupling_compare.append(
+                (
+                    int(flags),
+                    name,
+                    wp.array(word, dtype=int, device=device),
+                    wp.array(word_member, dtype=int, device=device),
+                    wp.zeros(word.shape[0], dtype=wp.int32, device=device),
+                    (source.shape, source.dtype),
+                )
+            )
+        self._mimic_coupling_changed = wp.zeros(max(member_count, 1), dtype=int, device=device)
+
+    def _mimic_coupling_source(self, name: str) -> wp.array:
+        """Return the current array an input of the mimic row coupling is read from."""
+        if name == "kinematic_dof_mask":
+            return self._kinematic_dof_mask
+        if name == "polycoef":
+            return self.model.mujoco.equality_constraint_polycoef
+        return getattr(self.model, name)
+
+    def _check_mimic_coupling_sources(self) -> None:
+        """Raise :class:`ValueError` when an input of the mimic row coupling no longer has its construction layout."""
+        for _, name, _, _, _, (shape, dtype) in self._mimic_coupling_compare:
+            source = self._mimic_coupling_source(name)
+            if source.shape != shape or source.dtype != dtype or source.device != self.model.device:
+                raise ValueError(
+                    f"SolverSteel: model {name} changed shape, dtype or device since construction; reconstruct the solver"
+                )
+
+    def _mimic_coupling_words(self, name: str) -> tuple[wp.array, wp.array]:
+        """Return an input of the mimic row coupling as contiguous 32-bit words, and the array that owns them."""
+        source = self._mimic_coupling_source(name)
+        if not source.is_contiguous:
+            contiguous = wp.empty(source.shape, dtype=source.dtype, device=source.device)
+            wp.copy(contiguous, source)
+            source = contiguous
+        return _int32_words(source), source
+
+    def _update_mimic_coupling(self, flags: int | None = None) -> None:
+        """Recount the coupling of the articulations whose inputs of ``D`` changed, and rewrite the world flags.
+
+        ``flags`` selects the notified inputs to compare on the device; ``None`` recounts every articulation.
+        """
+        model = self.model
+        member_count = len(self._mimic_coupling_arts)
+        changed = self._mimic_coupling_changed
+        if flags is None:
+            members = np.arange(member_count)
+        else:
+            changed.zero_()
+            sources = []
+            for input_flags, name, word, member, previous, _ in self._mimic_coupling_compare:
+                if flags & input_flags:
+                    sources.append(self._mimic_coupling_words(name))
+                    wp.launch(
+                        compare_mimic_coupling_inputs,
+                        word.shape[0],
+                        inputs=[sources[-1][0], word, member, previous],
+                        outputs=[changed],
+                        device=model.device,
+                    )
+            members = np.flatnonzero(changed.numpy()[:member_count])
+            if members.size == 0:
+                return
+        equality, owner = self._mimic_equality_np, self._mimic_owner_np
+        coefficient = np.zeros(equality.shape[0], dtype=np.float64)
+        if np.any(equality >= 0):
+            coefficient[equality >= 0] = model.mujoco.equality_constraint_polycoef.numpy()[equality[equality >= 0], 1]
+        if model.joint_mimic_coeffs is not None:
+            coefficient[owner >= 0] = model.joint_mimic_coeffs.numpy()[owner[owner >= 0], 1]
+        row_coupling, row_witness = self._mimic_row_coupling_np, self._mimic_row_witness_np
+        recounted = np.concatenate([self._mimic_coupling_arts[member][1] for member in members])
+        row_coupling[recounted] = 0
+        row_witness[recounted] = -1
+        for chunk, weight in self._mimic_coupling_weights(model, coefficient, members):
+            member_rows = np.stack([self._mimic_coupling_arts[member][1] for member in chunk])
+            row0, row1 = np.triu_indices(member_rows.shape[1], 1)
+            np.add.at(row_coupling, member_rows[:, row0], weight)
+            np.add.at(row_coupling, member_rows[:, row1], weight)
+            witness = _mimic_row_witnesses(weight, member_rows.shape[1])
+            exempt = witness[..., 0] >= 0
+            row_witness[member_rows[exempt]] = np.take_along_axis(member_rows[:, None, :], witness, axis=2)[exempt]
+            if self._mimic_reads_equality:
+                self._mimic_pair_weight_np[self._mimic_pair_start[chunk][:, None] + np.arange(row0.shape[0])] = weight
+        if self._mimic_reads_equality:
+            self._mimic_pair_weight.assign(self._mimic_pair_weight_np)
+            self._mimic_row_witness.assign(row_witness)
+        else:
+            coupled_count = np.where(row_witness[:, 0] >= 0, MIMIC_DENSE_COUPLED_ROWS, MIMIC_COUPLED_ROWS)
+            # A row's own weight is left out of the sums, so each threshold is one row below its count.
+            coupled = row_coupling >= (coupled_count - 1) * MIMIC_COUPLING_SCALE
+            star_worlds = np.zeros(max(self._world_count, 1), dtype=np.int32)
+            star_worlds[self._mimic_row_world_np[coupled]] = 1
+            self._world_symmetric_momentum.assign(star_worlds)
+        # The recount read every current input of these articulations, notified or not; compare against those next.
+        recounted = np.zeros(member_count, dtype=np.int32)
+        recounted[members] = 1
+        changed.assign(recounted)
+        sources = [self._mimic_coupling_words(name) for _, name, _, _, _, _ in self._mimic_coupling_compare]
+        for (_, _, word, member, previous, _), (words, _) in zip(self._mimic_coupling_compare, sources, strict=True):
+            wp.launch(
+                store_mimic_coupling_inputs,
+                word.shape[0],
+                inputs=[words, word, member, changed],
+                outputs=[previous],
+                device=model.device,
+            )
+        wp.synchronize_device(model.device)
+
+    def _mimic_coupling_weights(
+        self, model, coefficient: np.ndarray, members: np.ndarray
+    ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """Yield chunks of the ``members`` of ``_mimic_coupling_arts`` and the weights of their row pairs.
+
+        A pair's weight is ``|D_ij| / sqrt(D_ii D_jj)`` for ``D = J H^-1 J^T`` at ``joint_q``, in units of
+        ``1 / MIMIC_COUPLING_SCALE``, over ``np.triu_indices`` of the rows. Rows whose ``H`` is singular count as fully
+        coupled.
+        """
+        device = model.device
+        mask = np.zeros(model.articulation_count, dtype=bool)
+        mask[[self._mimic_coupling_arts[member][0] for member in members]] = True
+        mask_device = wp.array(mask, dtype=wp.bool, device=device)
+        state = model.state()
+        eval_fk(model, model.joint_q, model.joint_qd, state, mask=mask_device)
+        # H = sum over bodies of J_b^T I_b J_b, from per-DOF motion subspaces and per-body inertias about the root.
+        joint_S_s = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.spatial_vector, device=device)
+        body_I = wp.zeros((max(model.body_count, 1), 6, 6), dtype=float, device=device)
+        wp.launch(
+            eval_articulation_motion_subspace,
+            dim=model.joint_count,
+            inputs=[
+                model.joint_articulation,
+                mask_device,
+                model.joint_type,
+                model.joint_parent,
+                model.joint_child,
+                model.joint_q_start,
+                model.joint_qd_start,
+                model.joint_X_p,
+                model.joint_axis,
+                model.joint_q,
+                model.joint_dof_dim,
+                state.body_q,
+                model.body_com,
+            ],
+            outputs=[joint_S_s],
+            device=device,
+        )
+        wp.launch(
+            eval_articulation_body_inertia_about_root,
+            dim=(model.joint_count, 6),
+            inputs=[
+                model.joint_articulation,
+                model.articulation_start,
+                mask_device,
+                model.joint_child,
+                model.body_inertia,
+                model.body_mass,
+                model.body_com,
+                state.body_q,
+            ],
+            outputs=[body_I],
+            device=device,
+        )
+        motion = joint_S_s.numpy()
+        body_inertia = body_I.numpy()
+        body_q = state.body_q.numpy()
+        # The solve's armature, which construction fills in only after the first count.
+        self._compute_effective_armature()
+        armature = self._joint_armature_device.numpy().astype(np.float64)
+        articulation_start = model.articulation_start.numpy()
+        joint_qd_start = model.joint_qd_start.numpy()
+        joint_child = model.joint_child.numpy()
+        joint_ancestor = model.joint_ancestor.numpy()
+        tree_end = self._model_plan.articulation_joint_end
+        # Articulations with the same tree, rows and coefficients are evaluated together.
+        groups: dict[bytes, list[int]] = {}
+        for member in members.tolist():
+            art, rows = self._mimic_coupling_arts[member]
+            joint_start, joint_end = int(articulation_start[art]), int(tree_end[art])
+            dof_start = int(joint_qd_start[joint_start])
+            ancestors = joint_ancestor[joint_start:joint_end]
+            ancestors = np.where(ancestors < 0, -1, ancestors - joint_start)
+            offsets = joint_qd_start[joint_start : joint_end + 1] - dof_start
+            local0, local1 = self._mimic_dof0_np[rows] - dof_start, self._mimic_dof1_np[rows] - dof_start
+            key = b"|".join(a.tobytes() for a in (ancestors, offsets, local0, local1, coefficient[rows]))
+            groups.setdefault(key, []).append(member)
+        for members in map(np.asarray, groups.values()):
+            art0, rows0 = self._mimic_coupling_arts[members[0]]
+            joint_start, joint_end = int(articulation_start[art0]), int(tree_end[art0])
+            joint_count = joint_end - joint_start
+            dof_start = int(joint_qd_start[joint_start])
+            dof_count = int(joint_qd_start[joint_end]) - dof_start
+            count = rows0.shape[0]
+            # path[k, d]: DOF d moves the child body of tree joint k.
+            path = np.zeros((joint_count, dof_count))
+            for k in range(joint_count):
+                a = joint_start + k
+                while a >= joint_start:
+                    path[k, joint_qd_start[a] - dof_start : joint_qd_start[a + 1] - dof_start] = 1.0
+                    a = int(joint_ancestor[a])
+            jacobian = np.zeros((count, dof_count))
+            jacobian[np.arange(count), self._mimic_dof0_np[rows0] - dof_start] = 1.0
+            jacobian[np.arange(count), self._mimic_dof1_np[rows0] - dof_start] -= coefficient[rows0]
+            row0, row1 = np.triu_indices(count, 1)
+            member_joint_start = articulation_start[[self._mimic_coupling_arts[m][0] for m in members]]
+            # Chunks bound the host memory of the per-body Jacobians.
+            chunk = max(1, (1 << 20) // (joint_count * 6 * dof_count))
+            for first_member in range(0, len(members), chunk):
+                batch = np.arange(first_member, min(first_member + chunk, len(members)))
+                weight = np.full((batch.shape[0], row0.shape[0]), MIMIC_COUPLING_SCALE, dtype=np.int32)
+                batch_dofs = joint_qd_start[member_joint_start[batch]][:, None] + np.arange(dof_count)
+                # Motion subspaces about the root body origin, as the composite rigid body algorithm takes them.
+                origin = body_q[joint_child[member_joint_start[batch]], :3].astype(np.float64)
+                subspace = motion[batch_dofs].astype(np.float64)
+                subspace[..., :3] += np.cross(subspace[..., 3:], origin[:, None, :])
+                children = joint_child[member_joint_start[batch][:, None] + np.arange(joint_count)]
+                jacobian_bodies = path[None, :, None, :] * np.swapaxes(subspace, 1, 2)[:, None, :, :]
+                momentum = body_inertia[children].astype(np.float64) @ jacobian_bodies
+                flat = (batch.shape[0], joint_count * 6, dof_count)
+                h = np.swapaxes(jacobian_bodies.reshape(flat), 1, 2) @ momentum.reshape(flat)
+                h[:, np.arange(dof_count), np.arange(dof_count)] += armature[batch_dofs]
+                try:
+                    factor, factored = np.linalg.cholesky(h), np.arange(batch.shape[0])
+                except np.linalg.LinAlgError:
+                    factors, factored = [], []
+                    for local, h_member in enumerate(h):
+                        try:
+                            factors.append(np.linalg.cholesky(h_member))
+                            factored.append(local)
+                        except np.linalg.LinAlgError:
+                            pass
+                    factor = np.stack(factors) if factors else None
+                if factor is not None:
+                    response = np.linalg.solve(factor, np.broadcast_to(jacobian.T, (len(factored), dof_count, count)))
+                    delassus = np.swapaxes(response, 1, 2) @ response
+                    scale = np.sqrt(np.diagonal(delassus, axis1=1, axis2=2))
+                    norm = scale[:, row0] * scale[:, row1]
+                    cosine = np.divide(np.abs(delassus[:, row0, row1]), norm, out=np.ones_like(norm), where=norm > 0.0)
+                    weight[factored] = np.rint(np.minimum(cosine, 1.0) * MIMIC_COUPLING_SCALE)
+                yield members[batch], weight
 
     def _build_joint_limit_gap(self, model) -> None:
         """Build the per-DOF limit-row activation gap.
@@ -7151,12 +7511,19 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._reserve_rows(self._mimic_world_index, self._slot_counter, launch_mimic, ordered=True)
         if self._symmetric_momentum and self._mimic_reads_equality:
             self._world_symmetric_momentum.zero_()
-            self._mimic_dof_degree.zero_()
+            self._mimic_row_coupling.zero_()
             wp.launch(
-                detect_active_mimic_stars,
-                dim=self._mimic_count,
-                inputs=[self._mimic_slot, self._mimic_dof0, self._mimic_dof1, self._mimic_world],
-                outputs=[self._mimic_dof_degree, self._world_symmetric_momentum],
+                detect_coupled_mimic_rows,
+                dim=self._mimic_pair_row0.shape[0],
+                inputs=[
+                    self._mimic_slot,
+                    self._mimic_pair_row0,
+                    self._mimic_pair_row1,
+                    self._mimic_pair_weight,
+                    self._mimic_row_witness,
+                    self._mimic_world,
+                ],
+                outputs=[self._mimic_row_coupling, self._world_symmetric_momentum],
                 device=model.device,
             )
         for size in self._size_groups:
@@ -33139,3 +33506,38 @@ _MF_COULOMB_NEWTON_FRICTION_SOURCE = """
                     new_impulse = new_lambda_t1;
                 }
 """
+
+
+def _mimic_row_witnesses(weight: np.ndarray, rows: int) -> np.ndarray:
+    """Return, per articulation and row, the local indices of the two rows that exempt it from pairing below six, or -1.
+
+    ``weight`` holds the integer pair weights of each articulation over ``np.triu_indices(rows, 1)``. Independent
+    followers of a common leader couple as ``u_i u_j`` (``0 <= u <= 1``), so any three of them satisfy ``a b <= c`` for
+    their edges ``a >= b >= c``. A row whose two strongest couplings, strictly above its third, reach one row and break
+    that by more than the rounding of three edges, as consecutive rows of a chain do, keeps per-sweep momentum below
+    the dense count.
+    """
+    scale = np.int64(MIMIC_COUPLING_SCALE)
+    w = np.zeros((weight.shape[0], rows, rows), dtype=np.int64)
+    row0, row1 = np.triu_indices(rows, 1)
+    w[:, row0, row1] = weight
+    w[:, row1, row0] = weight
+    # The three strongest other rows, the lower index first among equal weights; the row itself sorts last.
+    key = w * rows - np.arange(rows)
+    key[:, np.arange(rows), np.arange(rows)] = -rows
+    top = np.argsort(-key, axis=2, kind="stable")[..., :3]
+    j, k, third = top[..., 0], top[..., 1], top[..., 2]
+    art = np.arange(weight.shape[0])[:, None]
+    row = np.arange(rows)[None, :]
+    w_j, w_k = w[art, row, j], w[art, row, k]
+    edges = np.sort(np.stack((w_j, w_k, w[art, j, k]), axis=-1), axis=-1)
+    c, b, a = edges[..., 0], edges[..., 1], edges[..., 2]
+    # A tie between the second and third couplings leaves the witnesses to the authoring order, so it keeps two.
+    exempt = (w_j + w_k >= scale) & (w_k > w[art, row, third]) & (c * scale + 2 * scale < a * b)
+    return np.where(exempt[..., None], top[..., :2], -1).astype(np.int32)
+
+
+def _int32_words(array: wp.array) -> wp.array:
+    """Return a zero-copy view of a contiguous array's memory as 32-bit words."""
+    words = array.size * wp.types.type_size_in_bytes(array.dtype) // 4
+    return wp.array(ptr=array.ptr, dtype=wp.int32, shape=(words,), device=array.device, copy=False)
