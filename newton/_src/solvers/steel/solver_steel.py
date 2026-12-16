@@ -3632,6 +3632,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "set friction_anchor_beta=0 for point friction"
             )
         self._contact_compliance = bool(contact_compliance)
+        self._contact_torsion_device = bool(contact_torsion_device)
         self._compliance = None
         super().__init__(model)
         self._solve_mode = solve_mode
