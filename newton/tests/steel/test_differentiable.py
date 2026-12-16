@@ -30,6 +30,8 @@ _MIRRORED = steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrore
 def SolverSteel(model, **kwargs):
     """Construct Steel on plain sweeps; a differentiable step mirrors that forward and unrolls its sweeps."""
     kwargs.setdefault("nesterov_momentum", False)
+    # The mirrored forward clamps velocity limits statelessly.
+    kwargs.setdefault("velocity_limit_mode", "stateless")
     if kwargs.get("differentiable"):
         kwargs.setdefault("differentiable_options", _MIRRORED)
     return newton.solvers.SolverSteel(model, **kwargs)
@@ -218,6 +220,7 @@ def test_rejects_unsupported_configs(test, device):
             differentiable=True,
             enable_joint_limits=False,
             enable_joint_velocity_limits=True,
+            velocity_limit_mode="releasable",
         )
     newton.solvers.SolverSteel(
         _build_limited_chain(device, velocity_limit=1.0),
@@ -2104,12 +2107,7 @@ _LIMIT_CASES = (
     ({"enable_joint_limits": True, "joint_limit_activation_gap": 0.2}, 1.0e6),
     ({"enable_joint_limits": True}, 1.0e6),
     (
-        {
-            "enable_joint_limits": False,
-            "enable_joint_velocity_limits": True,
-            "velocity_limit_activation_fraction": 0.7,
-            "velocity_limit_mode": "stateless",
-        },
+        {"enable_joint_limits": False, "enable_joint_velocity_limits": True, "velocity_limit_activation_fraction": 0.7},
         1.5,
     ),
     (
@@ -2118,7 +2116,6 @@ _LIMIT_CASES = (
             "joint_limit_activation_gap": 0.2,
             "enable_joint_velocity_limits": True,
             "velocity_limit_activation_fraction": 0.7,
-            "velocity_limit_mode": "stateless",
             "deterministic": wp.DeterministicMode.RUN_TO_RUN,
         },
         1.5,
