@@ -19,6 +19,7 @@ import numpy as np
 import warp as wp
 
 from ...core.types import MAXVAL
+from ...geometry.flags import ShapeFlags
 from ...geometry.utils import scan_with_total
 from ...sim import Contacts, Control, Model, State
 from ...sim.articulation import eval_fk
@@ -193,6 +194,8 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
     plan = solver._model_plan
     mirrored = (solver._differentiable_options or DifferentiableOptions()).forward == "mirrored"
     velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
+    model = solver.model
+    hydroelastic = model.shape_count > 0 and bool(np.any(model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)))
     checks = (
         (solver._velocity_limits_fused, "fuse_joint_velocity_limits=False"),
         # The mirrored sweeps clamp velocity limits statelessly; the default step releases them.
@@ -209,6 +212,8 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         (solver._adhesion_enabled, "no steel:adhesion"),
         (solver._distance_limit_count, "no DISTANCE joint limits"),
         (solver._articulated_rolling_friction, "articulated_rolling_friction=False"),
+        # Hydroelastic spin rows turn about the footprint's mean normal with its measured radius.
+        (solver._contact_torsion_enabled and hydroelastic, "no hydroelastic shapes with contact torsion"),
     )
     for unsupported, requirement in checks:
         if unsupported:
@@ -4395,6 +4400,15 @@ class DifferentiableStep:
                         device=device,
                     )
                 if solver._contact_torsion_enabled:
+                    # The step's spin rows turn about their lead contact's normal (stop-gradient).
+                    wp.launch(
+                        _lead_contact_torsion_axis,
+                        dim=o.dense_slot_contact.shape,
+                        inputs=[c.row_count, c.row_type, c.row_parent, o.dense_slot_contact, c.normal],
+                        outputs=[o.torsion_row_axis],
+                        device=device,
+                        record_tape=False,
+                    )
                     wp.launch(
                         self._ordered(_taped_accumulate_torsion_wrenches_from_impulses),
                         dim=o.dense_slot_contact.shape,
@@ -4403,6 +4417,7 @@ class DifferentiableStep:
                             c.row_type,
                             c.row_parent,
                             c.impulses[-1],
+                            o.torsion_row_axis,
                             o.dense_slot_contact,
                             0,
                             c.count,
@@ -4410,7 +4425,6 @@ class DifferentiableStep:
                             c.world,
                             c.slot,
                             c.path,
-                            c.normal,
                             c.shape0,
                             c.shape1,
                             model.shape_body,
@@ -9299,6 +9313,7 @@ class _ObservableBuffers:
         self.dense_slot_contact = wp.full(
             (solver._world_count, max(solver._articulation_constraint_max, 1)), -1, dtype=int, device=device
         )
+        self.torsion_row_axis = wp.zeros(self.dense_slot_contact.shape, dtype=wp.vec3, device=device)
         self._contact_force = None
 
     def contact_force(self, count: int) -> wp.array:
@@ -9712,6 +9727,30 @@ def _forward_mismatch(
         for i in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
             largest = wp.max(largest, wp.abs(shadow_qd[i] - forward_qd[i]))
     mismatch[world] = largest
+
+
+@wp.kernel(enable_backward=False)
+def _lead_contact_torsion_axis(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    dense_slot_contact: wp.array2d[int],
+    contact_normal: wp.array[wp.vec3],
+    # outputs
+    axis: wp.array2d[wp.vec3],
+):
+    """Each spin row's axis, the negative normal of its lead contact; the wrench kernel checks the slot map itself."""
+    world, row = wp.tid()
+    axis[world, row] = wp.vec3(0.0)
+    if row >= row_count[world] or row_type[world, row] != PGS_CONSTRAINT_TYPE_TORSION:
+        return
+    lead = row_parent[world, row]
+    if lead < 0:
+        return
+    c = dense_slot_contact[world, lead]
+    if c < 0 or c >= contact_normal.shape[0]:
+        return
+    axis[world, row] = -contact_normal[c]
 
 
 @wp.kernel(enable_backward=False)

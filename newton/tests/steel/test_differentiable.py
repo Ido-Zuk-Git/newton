@@ -239,6 +239,11 @@ def test_rejects_unsupported_configs(test, device):
             )
         with test.assertRaisesRegex(ValueError, "articulated_rolling_friction=False"):
             SolverSteel(model, differentiable=True, articulated_rolling_friction=True)
+        # Contact torsion runs on CUDA only.
+        hydro = _build_torsion_scene(device, "sphere")
+        hydro.shape_flags.assign(hydro.shape_flags.numpy() | int(newton.ShapeFlags.HYDROELASTIC))
+        with test.assertRaisesRegex(ValueError, "no hydroelastic shapes with contact torsion"):
+            SolverSteel(hydro, differentiable=True, **_TORSION_OPTIONS)
 
     # The CUDA default turns momentum on; the mirrored forward resolves it to plain sweeps, the default
     # (production) forward keeps the default step's choice.
