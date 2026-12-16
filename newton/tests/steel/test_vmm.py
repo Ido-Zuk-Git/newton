@@ -1650,6 +1650,269 @@ class TestSolverSteelVmm(unittest.TestCase):
         finally:
             vmm.close()
 
+    def test_vmm_ordered_dense_boundary_whole_contact_rejection_and_replay(self) -> None:
+        """Ordered Dense rejects whole 3-row contacts at the 30+3 vs mapped=32 boundary, rejects later contacts, and replays bitwise."""
+        # 6 articulated box links resting on ground -> 24 contacts (72 rows) with enable_joint_limits=False,
+        # so the 10th contact fills slots 27..29 (30 rows) and the 11th sits on the exact 30+3 vs 32 boundary.
+        tmpl = newton.ModelBuilder()
+        links = []
+        joints = []
+        for i in range(6):
+            parent = -1 if i == 0 else links[-1]
+            lk = tmpl.add_link(xform=wp.transform((0.12 * i, 0.0, 0.05), wp.quat_identity()))
+            tmpl.add_shape_box(lk, hx=0.05, hy=0.05, hz=0.05)
+            j = (
+                tmpl.add_joint_free(lk)
+                if i == 0
+                else tmpl.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
+            )
+            links.append(lk)
+            joints.append(j)
+        tmpl.add_articulation(joints)
+        # Second articulation per world so _jy_world_aliased is False and Dense _J_world VMM activates.
+        lk2 = tmpl.add_link(xform=wp.transform((0.0, 0.4, 0.05), wp.quat_identity()))
+        tmpl.add_shape_box(lk2, hx=0.05, hy=0.05, hz=0.05)
+        j2 = tmpl.add_joint_free(lk2)
+        tmpl.add_articulation([j2])
+        tmpl.add_ground_plane()
+        builder = newton.ModelBuilder()
+        builder.replicate(tmpl, world_count=1024, spacing=(2.0, 2.0, 0.0))
+        model = builder.finalize(device="cuda:0")
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=262144)
+        contacts = pipe.contacts()
+        common = {
+            "articulation_constraint_max": 256,
+            "free_body_constraint_max": 64,
+            "enable_joint_limits": False,
+            "friction_anchor_beta": 0.0,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
+        dense = SolverSteel(model, **common)
+        vmm = SolverSteel(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_initial_rows=32,
+        )
+        try:
+            self.assertTrue(vmm._ordered_rows)
+            self.assertTrue(vmm.virtual_memory_stats()["dense_vmm_enabled"])
+            self.assertEqual(vmm.virtual_memory_stats()["mapped_dense_rows"], 32)
+            s_d0, s_d1 = model.state(), model.state()
+            s_v0, s_v1 = model.state(), model.state()
+            ctrl = model.control()
+            newton.eval_fk(model, s_d0.joint_q, s_d0.joint_qd, s_d0)
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            pipe.collide(s_v0, contacts)
+
+            # Captured step at mapped_dense_rows=32: 10 contacts fit (30 rows), 11th (30+3>32) and all later contacts
+            # must be rejected wholesale (slot=-1, path=-1), leaving constraint_count==30 (never 31 or 32).
+            with wp.ScopedCapture(device="cuda:0") as cap1:
+                vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap1.graph)
+            wp.synchronize()
+
+            counts = vmm._constraint_count.numpy()[: model.world_count]
+            self.assertTrue(np.all(counts == 30), f"Expected exact whole-contact count 30, got unique={np.unique(counts)}")
+            n_contacts = int(contacts.rigid_contact_count.numpy()[0])
+            c_world = vmm._contact_world.numpy()[:n_contacts]
+            c_slot = vmm._contact_slot.numpy()[:n_contacts]
+            c_path = vmm._contact_path.numpy()[:n_contacts]
+            w0_mask = c_world == 0
+            w0_slots = c_slot[w0_mask]
+            w0_paths = c_path[w0_mask]
+            # Second articulation (lk2) is a single free box routed to MF (path == 1); isolate Dense + rejected contacts.
+            dense_admitted = (w0_slots >= 0) & (w0_paths == 0)
+            rejected = w0_slots == -1
+            self.assertEqual(int(np.sum(dense_admitted)), 10)
+            self.assertGreaterEqual(int(np.sum(rejected)), 2)
+            self.assertTrue(np.all(w0_paths[rejected] == -1))
+            np.testing.assert_array_equal(np.sort(w0_slots[dense_admitted]), np.arange(0, 30, 3))
+
+            causes = vmm._overflow_causes.numpy()[: model.world_count]
+            self.assertTrue(bool(np.all(causes[:, int(_OVERFLOW_CAUSE_VMM_DENSE)] != 0)))
+            self.assertFalse(bool(np.any(causes[:, int(_OVERFLOW_CAUSE_DENSE)] != 0)))
+            st1 = vmm.virtual_memory_stats()
+            self.assertTrue(st1["sticky_overflow_dense"])
+            expected_demand = int(np.sum(dense_admitted) + np.sum(rejected)) * 3
+            self.assertEqual(st1["sticky_demand_dense"], expected_demand)
+
+            # Grow, acknowledge, reset, and replay captured step -> bitwise match with dense.
+            self.assertTrue(vmm.grow_virtual_memory(margin_factor=1.5))
+            self.assertTrue(vmm.acknowledge_virtual_memory_overflow())
+            newton.eval_fk(model, s_d0.joint_q, s_d0.joint_qd, s_d0)
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            dense.reset(s_d0)
+            vmm.reset(s_v0)
+            pipe.collide(s_d0, contacts)
+            with wp.ScopedCapture(device="cuda:0") as cap2:
+                vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            dense.step(s_d0, s_d1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap2.graph)
+            wp.synchronize()
+            self.assertFalse(bool(np.any(vmm.constraint_overflow.numpy())))
+            self.assertTrue(np.all(vmm._constraint_count.numpy()[: model.world_count] == expected_demand))
+            np.testing.assert_array_equal(s_v1.body_q.numpy().view(np.uint32), s_d1.body_q.numpy().view(np.uint32))
+            np.testing.assert_array_equal(s_v1.body_qd.numpy().view(np.uint32), s_d1.body_qd.numpy().view(np.uint32))
+        finally:
+            vmm.close()
+
+    def test_vmm_margin_validation_and_patch_warmup_failure_atomic_commit(self) -> None:
+        """Invalid margin_factor raises ValueError without clearing demand; patch warmup failure leaves capacity/gen uncommitted."""
+        tmpl = newton.ModelBuilder()
+        for k in range(6):
+            b = tmpl.add_body(xform=wp.transform((0.3 * k, 0.0, 0.05), wp.quat_identity()))
+            tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+        tmpl.add_ground_plane()
+        builder = newton.ModelBuilder()
+        builder.replicate(tmpl, world_count=1024, spacing=(3.0, 0.5, 0.0))
+        model = builder.finalize(device="cuda:0")
+        newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        vmm = SolverSteel(
+            model,
+            free_body_constraint_max=256,
+            friction_anchor_beta=0.2,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_initial_rows=64,
+        )
+        try:
+            vmm._vmm_mf_sticky_demand.fill_(80)
+            for bad in (0.5, 0.0, -1.0, float("nan"), float("inf")):
+                with self.assertRaises(ValueError):
+                    vmm.grow_virtual_memory(margin_factor=bad)
+                with self.assertRaises(ValueError):
+                    vmm.prepare_for_capture(margin_factor=bad)
+            # Demand must remain intact after rejected margin_factor calls.
+            self.assertEqual(int(vmm._vmm_mf_sticky_demand.numpy()[0]), 80)
+
+            fp = vmm._friction_patches
+            self.assertIsNotNone(fp)
+            self.assertTrue(fp._vmm_enabled)
+            cap0 = fp._active_capacity
+            gen0 = getattr(fp, "_vmm_generation", 0)
+            target = cap0 + 65536
+            orig_sort = wp.utils.radix_sort_pairs
+            sort_calls = {"count": 0}
+
+            def _flaky_sort(*args, **kwargs):
+                sort_calls["count"] += 1
+                if sort_calls["count"] == 1:
+                    raise RuntimeError("simulated radix_sort_pairs failure")
+                return orig_sort(*args, **kwargs)
+
+            with mock.patch.object(wp.utils, "radix_sort_pairs", side_effect=_flaky_sort):
+                with self.assertRaisesRegex(RuntimeError, "simulated radix_sort_pairs failure"):
+                    fp.ensure_capacity(target)
+                # Capacity and generation must NOT be committed on failure.
+                self.assertEqual(fp._active_capacity, cap0)
+                self.assertEqual(getattr(fp, "_vmm_generation", 0), gen0)
+                # Retry must re-run radix_sort_pairs and commit capacity + generation.
+                new_cap = fp.ensure_capacity(target)
+                self.assertGreaterEqual(new_cap, target)
+                self.assertEqual(fp._active_capacity, new_cap)
+                self.assertEqual(getattr(fp, "_vmm_generation", 0), gen0 + 1)
+                self.assertEqual(sort_calls["count"], 2)
+        finally:
+            vmm.close()
+
+    def test_vmm_drain_pending_pinned_frees_mixed_success_exception_and_retry(self) -> None:
+        """drain_pending_pinned_frees retires succeeded entries immediately so exceptions never double-free them."""
+        calls: list[int] = []
+        state = {"p2_raised": False, "p3_failed": False}
+
+        class _MixedLib:
+            def cuMemFreeHost(self, ptr):
+                addr = int(ptr.value)
+                calls.append(addr)
+                if addr == 0x2000 and not state["p2_raised"]:
+                    state["p2_raised"] = True
+                    raise RuntimeError("simulated driver exception on ptr2")
+                if addr == 0x3000 and not state["p3_failed"]:
+                    state["p3_failed"] = True
+                    return 700
+                return 0
+
+        lib = _MixedLib()
+        _vmm._PENDING_PINNED_FREES.clear()
+        _vmm._PENDING_PINNED_FREES.extend(
+            [
+                (lib, self.device, ctypes.c_void_p(0x1000)),
+                (lib, self.device, ctypes.c_void_p(0x2000)),
+                (lib, self.device, ctypes.c_void_p(0x3000)),
+            ]
+        )
+        try:
+            with self.assertRaisesRegex(RuntimeError, "simulated driver exception on ptr2"):
+                _vmm.drain_pending_pinned_frees()
+            # ptr1 retired immediately; ptr2 and ptr3 retained.
+            self.assertEqual(calls, [0x1000, 0x2000])
+            self.assertEqual([int(p.value) for _, _, p in _vmm._PENDING_PINNED_FREES], [0x2000, 0x3000])
+
+            # Second drain: ptr2 succeeds, ptr3 returns nonzero -> only ptr3 remains, ptr1 never retried.
+            self.assertEqual(_vmm.drain_pending_pinned_frees(), 1)
+            self.assertEqual(calls, [0x1000, 0x2000, 0x2000, 0x3000])
+            self.assertEqual([int(p.value) for _, _, p in _vmm._PENDING_PINNED_FREES], [0x3000])
+
+            # Third drain: ptr3 succeeds -> empty.
+            self.assertEqual(_vmm.drain_pending_pinned_frees(), 0)
+            self.assertEqual(calls, [0x1000, 0x2000, 0x2000, 0x3000, 0x3000])
+        finally:
+            _vmm._PENDING_PINNED_FREES.clear()
+
+    def test_vmm_reset_peaks_and_fully_mapped_sticky_agreement(self) -> None:
+        """reset_virtual_memory_peaks clears fulfilled in-cap demand, preserves unmet demand, and stats agree when fully mapped."""
+        model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
+        vmm = SolverSteel(
+            model,
+            free_body_constraint_max=512,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_initial_rows=64,
+            virtual_memory_row_block=32,
+        )
+        try:
+            self.assertTrue(vmm.virtual_memory_stats()["enabled"])
+            self.assertEqual(vmm.virtual_memory_stats()["mapped_mf_rows"], 64)
+            # Case A: fulfilled in-cap sticky demand (50 <= 64) is cleared on reset so it cannot resurface.
+            vmm._vmm_mf_peak_demand = 50
+            vmm._vmm_mf_sticky_demand.fill_(50)
+            vmm._vmm_mf_sticky_overflow.zero_()
+            vmm.reset_virtual_memory_peaks()
+            st_a = vmm.virtual_memory_stats()
+            self.assertEqual(st_a["peak_demand_mf"], 0)
+            self.assertEqual(st_a["sticky_demand_mf"], 0)
+            prep_a = vmm.prepare_for_capture(margin_factor=1.5)
+            self.assertEqual(prep_a["mf"]["peak"], 0)
+            self.assertEqual(prep_a["mf"]["mapped"], 64)
+
+            # Case B: unmet sticky demand (96 > 64) is preserved across reset_virtual_memory_peaks.
+            vmm._vmm_mf_sticky_demand.fill_(96)
+            vmm._vmm_mf_sticky_overflow.fill_(1)
+            vmm.reset_virtual_memory_peaks()
+            st_b = vmm.virtual_memory_stats()
+            self.assertEqual(st_b["sticky_demand_mf"], 96)
+            self.assertTrue(st_b["sticky_overflow_mf"])
+            self.assertTrue(vmm.grow_virtual_memory(margin_factor=1.0))
+            self.assertGreaterEqual(vmm.virtual_memory_stats()["mapped_mf_rows"], 96)
+            vmm.acknowledge_virtual_memory_overflow()
+
+            # Case C: fully mapped pool still reads sticky demand so prepare_for_capture and stats agree.
+            vmm.ensure_virtual_memory_rows(full=True)
+            self.assertEqual(vmm.virtual_memory_stats()["mapped_mf_rows"], 512)
+            vmm._vmm_mf_peak_demand = 0
+            vmm._vmm_mf_sticky_demand.fill_(300)
+            prep_c = vmm.prepare_for_capture(margin_factor=1.5)
+            st_c = vmm.virtual_memory_stats()
+            self.assertEqual(prep_c["mf"]["peak"], 300)
+            self.assertEqual(st_c["peak_demand_mf"], 300)
+        finally:
+            vmm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

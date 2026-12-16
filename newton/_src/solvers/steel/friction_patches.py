@@ -1943,9 +1943,8 @@ class _FrictionPatchState:
                     inputs=[buf.view((end,), wp.int64), start, end],
                     device=self._device,
                 )
-        self._active_capacity = target
-        self._flood_tiles = min(target // (_FLOOD_MIN_CONTACTS + 1) + 1, 1024)
-        # Prewarm CUB radix-sort scratch at the new active_capacity outside capture without touching `previous`.
+        # Prewarm CUB radix-sort scratch at the new target outside capture without touching `previous`,
+        # committing _active_capacity and _vmm_generation only after warmup and sentinel reset succeed.
         wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, target, 0, self._sort_end_bit)
         wp.launch(
             _fill_int64_sentinel,
@@ -1953,6 +1952,8 @@ class _FrictionPatchState:
             inputs=[self.current.keys, 0, target * 2],
             device=self._device,
         )
+        self._active_capacity = target
+        self._flood_tiles = min(target // (_FLOOD_MIN_CONTACTS + 1) + 1, 1024)
         self._vmm_generation = getattr(self, "_vmm_generation", 0) + 1
         return self._active_capacity
 

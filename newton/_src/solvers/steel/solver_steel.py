@@ -10108,6 +10108,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def grow_virtual_memory(self, *, margin_factor: float = 1.0, apply_margin_to_peak: bool = False) -> bool:
         """Grow VMM mappings (MF, dense, and/or friction patches) from sticky or peak device demand."""
+        if not math.isfinite(margin_factor) or margin_factor < 1.0:
+            raise ValueError(f"margin_factor must be finite and >= 1.0, got {margin_factor!r}")
         if self._vmm_closed or self._vmm_is_stream_capturing():
             return False
         mf_target: int | None = None
@@ -10117,7 +10119,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         dense_had_sticky = False
         patch_had_sticky = False
 
-        if self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max:
+        if self._vmm_mf_enabled:
             sticky = 0
             if self._vmm_mf_sticky_demand is not None:
                 sticky = (
@@ -10127,34 +10129,36 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             if sticky > self._vmm_mf_peak_demand:
                 self._vmm_mf_peak_demand = int(sticky)
-            basis = self._vmm_mf_peak_demand if apply_margin_to_peak else sticky
-            if apply_margin_to_peak:
-                desired = min(self._free_body_constraint_max, int(math.ceil(basis * margin_factor)))
-                if desired > self._vmm_mapped_mf_rows:
-                    mf_target = desired
-                    mf_had_sticky = sticky > 0
-            elif sticky > self._vmm_mapped_mf_rows:
-                mf_target = min(self._free_body_constraint_max, int(math.ceil(sticky * margin_factor)))
-                mf_had_sticky = True
+            if self._vmm_mapped_mf_rows < self._free_body_constraint_max:
+                basis = self._vmm_mf_peak_demand if apply_margin_to_peak else sticky
+                if apply_margin_to_peak:
+                    desired = min(self._free_body_constraint_max, int(math.ceil(basis * margin_factor)))
+                    if desired > self._vmm_mapped_mf_rows:
+                        mf_target = desired
+                        mf_had_sticky = sticky > 0
+                elif sticky > self._vmm_mapped_mf_rows:
+                    mf_target = min(self._free_body_constraint_max, int(math.ceil(sticky * margin_factor)))
+                    mf_had_sticky = True
 
-        if self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max:
+        if self._vmm_dense_enabled:
             d_sticky = (
                 int(self._vmm_dense_sticky_demand.numpy()[0]) if self._vmm_dense_sticky_demand is not None else 0
             )
             if d_sticky > self._vmm_dense_peak_demand:
                 self._vmm_dense_peak_demand = int(d_sticky)
-            d_basis = self._vmm_dense_peak_demand if apply_margin_to_peak else d_sticky
-            if apply_margin_to_peak:
-                d_desired = min(self._articulation_constraint_max, int(math.ceil(d_basis * margin_factor)))
-                if d_desired > self._vmm_mapped_dense_rows:
-                    dense_target = d_desired
-                    dense_had_sticky = d_sticky > 0
-            elif d_sticky > self._vmm_mapped_dense_rows:
-                dense_target = min(self._articulation_constraint_max, int(math.ceil(d_sticky * margin_factor)))
-                dense_had_sticky = True
+            if self._vmm_mapped_dense_rows < self._articulation_constraint_max:
+                d_basis = self._vmm_dense_peak_demand if apply_margin_to_peak else d_sticky
+                if apply_margin_to_peak:
+                    d_desired = min(self._articulation_constraint_max, int(math.ceil(d_basis * margin_factor)))
+                    if d_desired > self._vmm_mapped_dense_rows:
+                        dense_target = d_desired
+                        dense_had_sticky = d_sticky > 0
+                elif d_sticky > self._vmm_mapped_dense_rows:
+                    dense_target = min(self._articulation_constraint_max, int(math.ceil(d_sticky * margin_factor)))
+                    dense_had_sticky = True
 
         fp = self._friction_patches
-        if fp is not None and fp._vmm_enabled and fp._active_capacity < fp.capacity:
+        if fp is not None and fp._vmm_enabled:
             p_sticky = 0
             if getattr(self, "_vmm_patch_sticky_demand", None) is not None:
                 p_sticky = (
@@ -10164,15 +10168,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             if p_sticky > fp._vmm_peak_demand:
                 fp._vmm_peak_demand = int(p_sticky)
-            p_basis = fp._vmm_peak_demand if apply_margin_to_peak else p_sticky
-            if apply_margin_to_peak:
-                p_desired = min(fp.capacity, int(math.ceil(p_basis * margin_factor)))
-                if p_desired > fp._active_capacity:
-                    patch_target = p_desired
-                    patch_had_sticky = p_sticky > 0
-            elif p_sticky > fp._active_capacity:
-                patch_target = min(fp.capacity, int(math.ceil(p_sticky * margin_factor)))
-                patch_had_sticky = True
+            if fp._active_capacity < fp.capacity:
+                p_basis = fp._vmm_peak_demand if apply_margin_to_peak else p_sticky
+                if apply_margin_to_peak:
+                    p_desired = min(fp.capacity, int(math.ceil(p_basis * margin_factor)))
+                    if p_desired > fp._active_capacity:
+                        patch_target = p_desired
+                        patch_had_sticky = p_sticky > 0
+                elif p_sticky > fp._active_capacity:
+                    patch_target = min(fp.capacity, int(math.ceil(p_sticky * margin_factor)))
+                    patch_had_sticky = True
 
         if mf_target is None and dense_target is None and patch_target is None:
             return False
@@ -10200,8 +10205,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise RuntimeError("Cannot prepare a closed SolverSteel for capture.")
         if self._vmm_is_stream_capturing():
             raise RuntimeError("prepare_for_capture() must be called outside CUDA stream capture.")
-        if margin_factor < 1.0:
-            raise ValueError(f"margin_factor must be >= 1.0, got {margin_factor}")
+        if not math.isfinite(margin_factor) or margin_factor < 1.0:
+            raise ValueError(f"margin_factor must be finite and >= 1.0, got {margin_factor!r}")
         self.grow_virtual_memory(margin_factor=margin_factor, apply_margin_to_peak=True)
 
         def _entry(mapped: int, peak: int, hard: int) -> dict[str, int | float | None]:
@@ -10224,11 +10229,40 @@ class SolverSteel(SolverBase, CouplingInterface):
         }
 
     def reset_virtual_memory_peaks(self) -> None:
-        """Reset monotonic observed VMM peak demand counters."""
+        """Reset monotonic observed VMM peak counters and fulfilled in-cap sticky demands while preserving unmet demand."""
+        if self._vmm_closed:
+            return
+        if self._vmm_is_stream_capturing():
+            raise RuntimeError("Cannot reset virtual memory peaks during stream capture.")
         self._vmm_mf_peak_demand = 0
         self._vmm_dense_peak_demand = 0
-        if self._friction_patches is not None:
-            self._friction_patches._vmm_peak_demand = 0
+        if (
+            self._vmm_mf_sticky_demand is not None
+            and (self._vmm_mf_sticky_overflow is None or not bool(self._vmm_mf_sticky_overflow.numpy()[0]))
+            and int(self._vmm_mf_sticky_demand.numpy()[0]) <= self._vmm_mapped_mf_rows
+        ):
+            self._vmm_mf_sticky_demand.zero_()
+        if (
+            getattr(self, "_vmm_dense_sticky_demand", None) is not None
+            and (
+                getattr(self, "_vmm_dense_sticky_overflow", None) is None
+                or not bool(self._vmm_dense_sticky_overflow.numpy()[0])
+            )
+            and int(self._vmm_dense_sticky_demand.numpy()[0]) <= self._vmm_mapped_dense_rows
+        ):
+            self._vmm_dense_sticky_demand.zero_()
+        fp = self._friction_patches
+        if fp is not None:
+            fp._vmm_peak_demand = 0
+            if (
+                getattr(self, "_vmm_patch_sticky_demand", None) is not None
+                and (
+                    getattr(self, "_vmm_patch_sticky_overflow", None) is None
+                    or not bool(self._vmm_patch_sticky_overflow.numpy()[0])
+                )
+                and int(self._vmm_patch_sticky_demand.numpy()[0]) <= fp._active_capacity
+            ):
+                self._vmm_patch_sticky_demand.zero_()
 
     def acknowledge_virtual_memory_overflow(self) -> bool:
         """Return and clear the sticky VMM truncation flags (independent of growth)."""
@@ -15330,6 +15364,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         contacts: Contacts,
         mf_slot_counter: wp.array,
         mf_first_rejected_slot: wp.array,
+        dense_cap: int | None = None,
         mf_cap: int | None = None,
     ) -> None:
         """Sort the classified contacts by world and row family and reserve their rows in contact order."""
@@ -15381,7 +15416,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 slot_offsets,
                 self._contact_slots_needed,
                 segment_count,
-                self._articulation_constraint_max,
+                self._articulation_constraint_max if dense_cap is None else dense_cap,
                 self._free_body_constraint_max if mf_cap is None else mf_cap,
                 self._propagation_max_constraints,
                 self._slot_counter,
@@ -16005,7 +16040,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
             if self._ordered_rows:
-                self._assign_contact_slots_by_world(contacts, mf_slot_counter, mf_first_rejected_slot, mf_cap=mf_cap)
+                self._assign_contact_slots_by_world(
+                    contacts, mf_slot_counter, mf_first_rejected_slot, dense_cap=max_constraints, mf_cap=mf_cap
+                )
             if mf_active or self._vmm_dense_enabled:
                 self._vmm_sync_grow_if_needed(mf_slot_counter)
             wp.launch(
