@@ -3051,7 +3051,9 @@ def test_immediate_colored_sleeping_cuda_graph_capture(test, device):
     # Push wakes chain 0 while chains 1 and 2 stay asleep and frozen, then chain 0 sleeps again.
     test.assertTrue(np.all(awake_e[150, :links] == 1))
     test.assertTrue(np.all(awake_e[150, links:] == 0))
-    np.testing.assert_array_equal(poses_e[150:, links:], np.broadcast_to(poses_e[149, links:], poses_e[150:, links:].shape))
+    np.testing.assert_array_equal(
+        poses_e[150:, links:], np.broadcast_to(poses_e[149, links:], poses_e[150:, links:].shape)
+    )
     np.testing.assert_array_equal(awake_e[-1], 0)
     np.testing.assert_array_equal(colors_g[-1], 0)
     # Captured replay matches eager bitwise.

@@ -12261,6 +12261,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._propagation_active:
 
             def solve_propagation():
+                if not self._closure_ds_active or self._closure_ds_sweep:
+                    self._pack_mf_meta(self._mf_rhs)
                 if not self._contact_compliance:
                     self._propagation_setup(state_in, state_aug, dt)
                 if self._contact_warmstart:
