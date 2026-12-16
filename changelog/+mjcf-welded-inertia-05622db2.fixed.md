@@ -1,0 +1,1 @@
+Allow MJCF moving frames to receive inertia from welded descendants when the compiler disables geometry-based inertia, and reject moving bodies whose mass or principal inertia remains zero after compiler bounds and ``balanceinertia``.
