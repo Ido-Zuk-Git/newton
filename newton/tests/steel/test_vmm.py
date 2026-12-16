@@ -47,9 +47,7 @@ def _build_box_stack_scene(
         b = tpl.add_body(
             xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + i * 0.195), wp.quat_identity()),
             custom_attributes=(
-                {"steel:rigid_body_max_linear_velocity": velocity_limit}
-                if velocity_limit is not None
-                else None
+                {"steel:rigid_body_max_linear_velocity": velocity_limit} if velocity_limit is not None else None
             ),
         )
         tpl.add_shape_box(b, hx=0.1, hy=0.1, hz=0.1)
@@ -303,7 +301,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             update_mass_matrix_interval=2,
             friction_anchor_beta=0.2,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
@@ -313,7 +312,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.NOT_GUARANTEED,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
@@ -419,7 +419,8 @@ class TestSolverSteelVmm(unittest.TestCase):
                 pinch_blocks=False,
                 deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 warn_constraint_overflow=False,
-                virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+                virtual_memory_buffers=True,
+                virtual_memory_min_worlds=0,
                 virtual_memory_growth="sync",
                 virtual_memory_initial_rows=16,
                 virtual_memory_row_block=32,
@@ -479,7 +480,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="next_step",
             virtual_memory_initial_rows=5,
             virtual_memory_row_block=32,
@@ -546,7 +548,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="next_step",
             virtual_memory_initial_rows=10,
             virtual_memory_row_block=32,
@@ -600,10 +603,16 @@ class TestSolverSteelVmm(unittest.TestCase):
                 ]
             )
             ref_vlim = np.array(
-                [int(np.sum(ref_types[w, : int(ref_cnt[w])] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)) for w in range(512)]
+                [
+                    int(np.sum(ref_types[w, : int(ref_cnt[w])] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT))
+                    for w in range(512)
+                ]
             )
             cap_vlim = np.array(
-                [int(np.sum(cap_types[w, : int(cap_cnt[w])] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)) for w in range(512)]
+                [
+                    int(np.sum(cap_types[w, : int(cap_cnt[w])] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT))
+                    for w in range(512)
+                ]
             )
 
             self.assertTrue(np.all(ref_cf > 0))
@@ -629,7 +638,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
@@ -685,17 +695,24 @@ class TestSolverSteelVmm(unittest.TestCase):
         c_a, c_b = p_a.contacts(), p_b.contacts()
 
         s_dense = SolverSteel(
-            m_a, free_body_constraint_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN, virtual_memory_buffers=False
+            m_a,
+            free_body_constraint_max=512,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            virtual_memory_buffers=False,
         )
         s_vmm = SolverSteel(
             m_b,
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_initial_rows=16,
         )
         s_b_ref = SolverSteel(
-            m_b, free_body_constraint_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN, virtual_memory_buffers=False
+            m_b,
+            free_body_constraint_max=512,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            virtual_memory_buffers=False,
         )
         try:
             self.assertNotEqual(s_dense._pgs_solve_mf_gs_kernel.key, s_vmm._pgs_solve_mf_gs_kernel.key)
@@ -740,7 +757,8 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
@@ -786,7 +804,8 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
@@ -847,7 +866,9 @@ class TestSolverSteelVmm(unittest.TestCase):
                 j = tmpl.add_joint_revolute(
                     parent=parent,
                     child=b,
-                    parent_xform=wp.transform((arm_x if k == 0 else 0.0, 0.0, 0.05 if k == 0 else 0.04), wp.quat_identity()),
+                    parent_xform=wp.transform(
+                        (arm_x if k == 0 else 0.0, 0.0, 0.05 if k == 0 else 0.04), wp.quat_identity()
+                    ),
                     child_xform=wp.transform((0.0, 0.0, -0.04), wp.quat_identity()),
                     axis=(0.0, 1.0, 0.0),
                     limit_lower=-0.5,
@@ -858,7 +879,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             tmpl.add_articulation(arm_joints)
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=1024, spacing=(2.0, 2.0, 0.0))
+        builder.replicate(tmpl, copy_count=1024, spacing=(2.0, 2.0, 0.0))
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
@@ -872,14 +893,16 @@ class TestSolverSteelVmm(unittest.TestCase):
         }
         with kernel_overrides({"hinv_jt_kernel": "tiled"}):
             dense = SolverSteel(model, **common)
-            vmm = SolverSteel(
-                model,
-                **common,
-                virtual_memory_buffers=True, virtual_memory_min_worlds=0,
-                virtual_memory_growth="sync",
-                virtual_memory_initial_rows=1,
-                virtual_memory_row_block=3,
-            )
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                vmm = SolverSteel(
+                    model,
+                    **common,
+                    virtual_memory_buffers=True,
+                    virtual_memory_min_worlds=0,
+                    virtual_memory_growth="sync",
+                    virtual_memory_initial_rows=1,
+                    virtual_memory_row_block=3,
+                )
         try:
             self.assertTrue(vmm._vmm_dense_enabled)
             self.assertTrue(any(vmm._execution_plan.use_tiled_hinv_jt(s) for s in vmm._size_groups))
@@ -944,7 +967,9 @@ class TestSolverSteelVmm(unittest.TestCase):
                     j = tmpl.add_joint_revolute(
                         parent=parent,
                         child=b,
-                        parent_xform=wp.transform((bx if k == 0 else 0.0, 0.0, 0.25 if k == 0 else 0.06), wp.quat_identity()),
+                        parent_xform=wp.transform(
+                            (bx if k == 0 else 0.0, 0.0, 0.25 if k == 0 else 0.06), wp.quat_identity()
+                        ),
                         child_xform=wp.transform((0.0, 0.0, 0.15 if k == 0 else -0.06), wp.quat_identity()),
                         axis=(0.0, 0.0, 1.0),
                     )
@@ -953,7 +978,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 tmpl.add_articulation(arm_joints)
             tmpl.add_ground_plane()
             builder = newton.ModelBuilder()
-            builder.replicate(tmpl, world_count=128, spacing=(1.5, 1.5, 0.0))
+            builder.replicate(tmpl, copy_count=128, spacing=(1.5, 1.5, 0.0))
             model = builder.finalize(device="cuda:0")
             pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
             contacts = pipe.contacts()
@@ -966,9 +991,15 @@ class TestSolverSteelVmm(unittest.TestCase):
                 "warn_constraint_overflow": False,
             }
             dense = SolverSteel(model, **common)
-            vmm = SolverSteel(
-                model, **common, virtual_memory_buffers=True, virtual_memory_min_worlds=0, virtual_memory_growth="sync", virtual_memory_initial_rows=32
-            )
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                vmm = SolverSteel(
+                    model,
+                    **common,
+                    virtual_memory_buffers=True,
+                    virtual_memory_min_worlds=0,
+                    virtual_memory_growth="sync",
+                    virtual_memory_initial_rows=32,
+                )
             try:
                 self.assertTrue(vmm._contact_torsion_enabled)
                 self.assertFalse(vmm._vmm_dense_enabled)
@@ -1012,16 +1043,18 @@ class TestSolverSteelVmm(unittest.TestCase):
         tmpl_big.add_articulation([j2])
         tmpl_big.add_ground_plane()
         b_big = newton.ModelBuilder()
-        b_big.replicate(tmpl_big, world_count=16, spacing=(2.0, 2.0, 0.0))
+        b_big.replicate(tmpl_big, copy_count=16, spacing=(2.0, 2.0, 0.0))
         m_big = b_big.finalize(device="cuda:0")
-        s_big = SolverSteel(
-            m_big,
-            articulation_constraint_max=256,
-            free_body_constraint_max=64,
-            pinch_blocks=False,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
-            virtual_memory_growth="sync",
-        )
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            s_big = SolverSteel(
+                m_big,
+                articulation_constraint_max=256,
+                free_body_constraint_max=64,
+                pinch_blocks=False,
+                virtual_memory_buffers=True,
+                virtual_memory_min_worlds=0,
+                virtual_memory_growth="sync",
+            )
         try:
             self.assertFalse(s_big._vmm_dense_enabled)
         finally:
@@ -1030,7 +1063,8 @@ class TestSolverSteelVmm(unittest.TestCase):
     def test_vmm_cpu_noop_and_closed_cuda_guards(self) -> None:
         """CPU solvers treat ensure/close as no-ops; closed CUDA solvers reject step, reset, and notify."""
         m_cpu = _build_box_stack_scene(4, boxes_per_world=1, device="cpu")
-        s_cpu = SolverSteel(m_cpu, virtual_memory_buffers=True)
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            s_cpu = SolverSteel(m_cpu, virtual_memory_buffers=True)
         self.assertEqual(s_cpu.ensure_virtual_memory_rows(full=True), 0)
         s_cpu.close()
 
@@ -1041,7 +1075,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             m_gpu,
             free_body_constraint_max=512,
             friction_anchor_beta=0.2,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
         )
         state = m_gpu.state()
@@ -1097,7 +1132,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
+        builder.replicate(tmpl, copy_count=2048, spacing=(4.0, 0.5, 0.0))
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(
             model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
@@ -1113,7 +1148,8 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=32,
             virtual_memory_row_block=32,
@@ -1162,7 +1198,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
+        builder.replicate(tmpl, copy_count=2048, spacing=(4.0, 0.5, 0.0))
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(
             model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
@@ -1179,7 +1215,8 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="next_step",
             virtual_memory_initial_rows=32,
             virtual_memory_row_block=32,
@@ -1272,7 +1309,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(builder)
-        builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
+        builder.replicate(tmpl, copy_count=2048, spacing=(4.0, 0.5, 0.0))
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(
             model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
@@ -1286,7 +1323,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             sleep_skip_constraints=True,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="next_step",
             virtual_memory_initial_rows=32,
             virtual_memory_row_block=32,
@@ -1338,7 +1376,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=2048, spacing=(1.0, 1.0, 0.0))
+        builder.replicate(tmpl, copy_count=2048, spacing=(1.0, 1.0, 0.0))
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
         contacts = pipe.contacts()
@@ -1354,7 +1392,8 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_initial_rows=32,
             virtual_memory_row_block=32,
         )
@@ -1421,7 +1460,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
+        builder.replicate(tmpl, copy_count=2048, spacing=(4.0, 0.5, 0.0))
         model = builder.finalize(device="cuda:0")
         newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
         vmm = SolverSteel(
@@ -1429,7 +1468,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=128,
             friction_anchor_beta=0.2,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="next_step",
             virtual_memory_initial_rows=32,
             virtual_memory_row_block=32,
@@ -1503,7 +1543,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=1024, spacing=(2.0, 1.0, 0.0))
+        builder.replicate(tmpl, copy_count=1024, spacing=(2.0, 1.0, 0.0))
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
         contacts = pipe.contacts()
@@ -1585,7 +1625,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         tmpl.add_articulation([j2])
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=1024, spacing=(2.0, 2.0, 0.0))
+        builder.replicate(tmpl, copy_count=1024, spacing=(2.0, 2.0, 0.0))
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=262144)
         contacts = pipe.contacts()
@@ -1598,13 +1638,15 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         dense = SolverSteel(model, **common)
-        vmm = SolverSteel(
-            model,
-            **common,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
-            virtual_memory_growth="auto",
-            virtual_memory_initial_rows=32,
-        )
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            vmm = SolverSteel(
+                model,
+                **common,
+                virtual_memory_buffers=True,
+                virtual_memory_min_worlds=0,
+                virtual_memory_growth="auto",
+                virtual_memory_initial_rows=32,
+            )
         try:
             self.assertTrue(vmm.virtual_memory_stats()["dense_vmm_enabled"])
             self.assertEqual(vmm.virtual_memory_stats()["mapped_dense_rows"], 32)
@@ -1662,11 +1704,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             parent = -1 if i == 0 else links[-1]
             lk = tmpl.add_link(xform=wp.transform((0.12 * i, 0.0, 0.05), wp.quat_identity()))
             tmpl.add_shape_box(lk, hx=0.05, hy=0.05, hz=0.05)
-            j = (
-                tmpl.add_joint_free(lk)
-                if i == 0
-                else tmpl.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
-            )
+            j = tmpl.add_joint_free(lk) if i == 0 else tmpl.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
             links.append(lk)
             joints.append(j)
         tmpl.add_articulation(joints)
@@ -1677,7 +1715,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         tmpl.add_articulation([j2])
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=1024, spacing=(2.0, 2.0, 0.0))
+        builder.replicate(tmpl, copy_count=1024, spacing=(2.0, 2.0, 0.0))
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=262144)
         contacts = pipe.contacts()
@@ -1690,13 +1728,15 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         dense = SolverSteel(model, **common)
-        vmm = SolverSteel(
-            model,
-            **common,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
-            virtual_memory_growth="auto",
-            virtual_memory_initial_rows=32,
-        )
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            vmm = SolverSteel(
+                model,
+                **common,
+                virtual_memory_buffers=True,
+                virtual_memory_min_worlds=0,
+                virtual_memory_growth="auto",
+                virtual_memory_initial_rows=32,
+            )
         try:
             self.assertTrue(vmm._ordered_rows)
             self.assertTrue(vmm.virtual_memory_stats()["dense_vmm_enabled"])
@@ -1716,7 +1756,9 @@ class TestSolverSteelVmm(unittest.TestCase):
             wp.synchronize()
 
             counts = vmm._constraint_count.numpy()[: model.world_count]
-            self.assertTrue(np.all(counts == 30), f"Expected exact whole-contact count 30, got unique={np.unique(counts)}")
+            self.assertTrue(
+                np.all(counts == 30), f"Expected exact whole-contact count 30, got unique={np.unique(counts)}"
+            )
             n_contacts = int(contacts.rigid_contact_count.numpy()[0])
             c_world = vmm._contact_world.numpy()[:n_contacts]
             c_slot = vmm._contact_slot.numpy()[:n_contacts]
@@ -1768,7 +1810,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=1024, spacing=(3.0, 0.5, 0.0))
+        builder.replicate(tmpl, copy_count=1024, spacing=(3.0, 0.5, 0.0))
         model = builder.finalize(device="cuda:0")
         newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
         vmm = SolverSteel(
@@ -1776,7 +1818,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=256,
             friction_anchor_beta=0.2,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="auto",
             virtual_memory_initial_rows=64,
         )
@@ -1871,7 +1914,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             model,
             free_body_constraint_max=512,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
+            virtual_memory_buffers=True,
+            virtual_memory_min_worlds=0,
             virtual_memory_growth="auto",
             virtual_memory_initial_rows=64,
             virtual_memory_row_block=32,
@@ -1934,7 +1978,10 @@ class TestSolverSteelVmm(unittest.TestCase):
             )
         self.assertFalse(s_above.virtual_memory_stats()["enabled"])
         self.assertTrue(
-            any(issubclass(w.category, NewtonWarning) and "virtual_memory_min_worlds=513" in str(w.message) for w in caught_hi)
+            any(
+                issubclass(w.category, NewtonWarning) and "virtual_memory_min_worlds=513" in str(w.message)
+                for w in caught_hi
+            )
         )
         s_at = SolverSteel(
             model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=512
@@ -1950,15 +1997,17 @@ class TestSolverSteelVmm(unittest.TestCase):
         self.assertIsNotNone(lib)
         dev_arr = wp.array([17, 42], dtype=wp.int32, device=self.device)
         pinned = _vmm.CudaPinnedInt32(2, self.device)
-        popped = ctypes.c_void_p(0)
+        saved_ctx = ctypes.c_void_p(0)
+        self.assertEqual(lib.cuCtxGetCurrent(ctypes.byref(saved_ctx)), 0)
+        self.assertTrue(bool(saved_ctx.value))
         try:
-            # Pop the thread's current CUDA context so current context is NULL while wp.get_device() stays cuda:0.
-            rc = lib.cuCtxPopCurrent_v2(ctypes.byref(popped))
-            self.assertEqual(rc, 0)
-            self.assertTrue(bool(popped.value))
+            # Clear the thread's current CUDA context explicitly while wp.get_device() stays at self.device.
+            self.assertEqual(wp.get_device(), self.device)
+            self.assertEqual(lib.cuCtxSetCurrent(ctypes.c_void_p(0)), 0)
             cur_before = ctypes.c_void_p(0)
             self.assertEqual(lib.cuCtxGetCurrent(ctypes.byref(cur_before)), 0)
             self.assertFalse(bool(cur_before.value))
+            self.assertEqual(wp.get_device(), self.device)
             vals = pinned.read_from_device(dev_arr)
             self.assertEqual(vals, (17, 42))
             # ScopedDevice must have restored the prior NULL current context.
@@ -1966,8 +2015,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertEqual(lib.cuCtxGetCurrent(ctypes.byref(cur_after)), 0)
             self.assertFalse(bool(cur_after.value))
         finally:
-            if popped.value:
-                lib.cuCtxPushCurrent_v2(popped)
+            lib.cuCtxSetCurrent(saved_ctx)
             pinned.close()
 
     def test_vmm_full_and_asymmetric_eager_peak_tracking_after_reset(self) -> None:
@@ -1979,11 +2027,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             parent = -1 if i == 0 else links[-1]
             lk = tmpl.add_link(xform=wp.transform((0.12 * i, 0.0, 0.05), wp.quat_identity()))
             tmpl.add_shape_box(lk, hx=0.05, hy=0.05, hz=0.05)
-            j = (
-                tmpl.add_joint_free(lk)
-                if i == 0
-                else tmpl.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
-            )
+            j = tmpl.add_joint_free(lk) if i == 0 else tmpl.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
             links.append(lk)
             joints.append(j)
         tmpl.add_articulation(joints)
@@ -1992,7 +2036,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         tmpl.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05)
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=1024, spacing=(2.0, 2.0, 0.0))
+        builder.replicate(tmpl, copy_count=1024, spacing=(2.0, 2.0, 0.0))
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=262144)
         contacts = pipe.contacts()
