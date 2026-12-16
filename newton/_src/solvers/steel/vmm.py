@@ -521,30 +521,24 @@ class CudaPinnedInt32:
             raise RuntimeError("Cannot read into a closed CudaPinnedInt32.")
         st = stream if stream is not None else wp.get_stream(self.device)
         st_ptr = ctypes.c_void_p(int(st.cuda_stream))
-        need_scope = wp.get_device() != self.device
-        if need_scope:
-            with wp.ScopedDevice(self.device):
-                return self._read_on_current_device(dev_arr, st_ptr)
-        return self._read_on_current_device(dev_arr, st_ptr)
-
-    def _read_on_current_device(self, dev_arr: wp.array, st_ptr: ctypes.c_void_p) -> tuple[int, ...]:
-        _cu_check(
-            self._cu_dtoh(
-                self._ptr,
-                ctypes.c_uint64(int(dev_arr.ptr)),
-                self._nbytes_c,
-                st_ptr,
-            ),
-            "cuMemcpyDtoHAsync_v2",
-        )
-        rc = self._cu_ev_rec(self._event, st_ptr)
-        if rc != 0:
-            self._cu_st_sync(st_ptr)
-            _cu_check(rc, "cuEventRecord")
-        rc = self._cu_ev_sync(self._event)
-        if rc != 0:
-            self._cu_st_sync(st_ptr)
-            _cu_check(rc, "cuEventSynchronize")
+        with wp.ScopedDevice(self.device):
+            _cu_check(
+                self._cu_dtoh(
+                    self._ptr,
+                    ctypes.c_uint64(int(dev_arr.ptr)),
+                    self._nbytes_c,
+                    st_ptr,
+                ),
+                "cuMemcpyDtoHAsync_v2",
+            )
+            rc = self._cu_ev_rec(self._event, st_ptr)
+            if rc != 0:
+                self._cu_st_sync(st_ptr)
+                _cu_check(rc, "cuEventRecord")
+            rc = self._cu_ev_sync(self._event)
+            if rc != 0:
+                self._cu_st_sync(st_ptr)
+                _cu_check(rc, "cuEventSynchronize")
         return tuple(int(self._arr[i]) for i in range(self.count))
 
     def close(self) -> None:

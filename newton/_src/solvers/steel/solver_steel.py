@@ -9870,10 +9870,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         )
         if self._virtual_memory_buffers and not vmm_eligible:
+            reasons: list[str] = []
+            if worlds < self._virtual_memory_min_worlds:
+                reasons.append(f"world_count={worlds} < virtual_memory_min_worlds={self._virtual_memory_min_worlds}")
+            if not _vmm.is_vmm_supported(device):
+                reasons.append("CUDA VMM unsupported")
+            if vec_virtual_bytes < (4 * 1024 * 1024):
+                reasons.append("virtual MF vector size < 4 MiB")
+            if self._solve_mode != "serial" or not self._mf_rows_possible:
+                reasons.append("requires serial MF-GS route")
+            reason_str = "; ".join(reasons) if reasons else "ineligible solver route"
             warnings.warn(
-                "SolverSteel virtual_memory_buffers requested, falling back to dense allocation "
-                "(requires CUDA VMM support, serial MF-GS route, and >=4 MiB virtual MF vector size).",
-                RuntimeWarning,
+                f"SolverSteel matrix-free VMM buffers falling back to dense allocation ({reason_str}).",
+                NewtonWarning,
                 stacklevel=3,
             )
         if vmm_eligible:
@@ -16394,7 +16403,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-        if mf_active and self._vmm_mf_enabled and self._vmm_step_clamped:
+        if (
+            mf_active
+            and self._vmm_mf_enabled
+            and (self._vmm_step_clamped or self._vmm_mapped_mf_rows >= self._free_body_constraint_max)
+        ):
             wp.launch(
                 vmm_record_mf_overflow,
                 dim=self._world_count,
@@ -16408,7 +16421,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-        if self._vmm_dense_enabled and self._vmm_step_clamped and self._vmm_dense_sticky_demand is not None:
+        if (
+            self._vmm_dense_enabled
+            and self._vmm_dense_sticky_demand is not None
+            and (self._vmm_step_clamped or self._vmm_mapped_dense_rows >= self._articulation_constraint_max)
+        ):
             wp.launch(
                 vmm_record_mf_overflow,
                 dim=self._world_count,

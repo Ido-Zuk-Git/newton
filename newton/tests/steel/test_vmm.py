@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton import NewtonWarning
 from newton._src.sim.model import ModelFlags
 from newton._src.solvers.steel import vmm as _vmm
 from newton._src.solvers.steel.kernels import (
@@ -720,7 +721,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             warnings.simplefilter("always")
             s_small = SolverSteel(m_small, free_body_constraint_max=64, virtual_memory_buffers=True)
         self.assertFalse(s_small.virtual_memory_stats()["enabled"])
-        self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
+        self.assertTrue(any(issubclass(w.category, NewtonWarning) for w in caught))
 
     def test_vmm_sync_with_sleeping_actually_sleeps(self) -> None:
         """VMM Policy A matches dense bitwise when passive-island sleeping actually puts bodies to sleep."""
@@ -1914,7 +1915,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             vmm.close()
 
     def test_vmm_min_worlds_threshold_fallback_and_override(self) -> None:
-        """Default virtual_memory_min_worlds=2048 falls back to dense at W<2048; explicit 0 enables VMM; <0 raises ValueError."""
+        """Default virtual_memory_min_worlds=2048 falls back at W<threshold with NewtonWarning; inclusive boundary enables."""
         model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
         with self.assertRaises(ValueError):
             SolverSteel(model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=-1)
@@ -1922,14 +1923,129 @@ class TestSolverSteelVmm(unittest.TestCase):
             warnings.simplefilter("always")
             s_default = SolverSteel(model, free_body_constraint_max=512, virtual_memory_buffers=True)
         self.assertFalse(s_default.virtual_memory_stats()["enabled"])
-        self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
-        s_override = SolverSteel(
-            model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=0
+        self.assertTrue(
+            any(issubclass(w.category, NewtonWarning) and "virtual_memory_min_worlds" in str(w.message) for w in caught)
+        )
+        # Inclusive boundary: threshold == world_count (512) enables VMM; threshold == 513 falls back.
+        with warnings.catch_warnings(record=True) as caught_hi:
+            warnings.simplefilter("always")
+            s_above = SolverSteel(
+                model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=513
+            )
+        self.assertFalse(s_above.virtual_memory_stats()["enabled"])
+        self.assertTrue(
+            any(issubclass(w.category, NewtonWarning) and "virtual_memory_min_worlds=513" in str(w.message) for w in caught_hi)
+        )
+        s_at = SolverSteel(
+            model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=512
         )
         try:
-            self.assertTrue(s_override.virtual_memory_stats()["enabled"])
+            self.assertTrue(s_at.virtual_memory_stats()["enabled"])
         finally:
-            s_override.close()
+            s_at.close()
+
+    def test_vmm_pinned_read_restores_cleared_cuda_context(self) -> None:
+        """CudaPinnedInt32.read_from_device succeeds and restores a cleared current CUDA context when Warp default is unchanged."""
+        lib = _vmm._load_libcuda()
+        self.assertIsNotNone(lib)
+        dev_arr = wp.array([17, 42], dtype=wp.int32, device=self.device)
+        pinned = _vmm.CudaPinnedInt32(2, self.device)
+        popped = ctypes.c_void_p(0)
+        try:
+            # Pop the thread's current CUDA context so current context is NULL while wp.get_device() stays cuda:0.
+            rc = lib.cuCtxPopCurrent_v2(ctypes.byref(popped))
+            self.assertEqual(rc, 0)
+            self.assertTrue(bool(popped.value))
+            cur_before = ctypes.c_void_p(0)
+            self.assertEqual(lib.cuCtxGetCurrent(ctypes.byref(cur_before)), 0)
+            self.assertFalse(bool(cur_before.value))
+            vals = pinned.read_from_device(dev_arr)
+            self.assertEqual(vals, (17, 42))
+            # ScopedDevice must have restored the prior NULL current context.
+            cur_after = ctypes.c_void_p(0)
+            self.assertEqual(lib.cuCtxGetCurrent(ctypes.byref(cur_after)), 0)
+            self.assertFalse(bool(cur_after.value))
+        finally:
+            if popped.value:
+                lib.cuCtxPushCurrent_v2(popped)
+            pinned.close()
+
+    def test_vmm_full_and_asymmetric_eager_peak_tracking_after_reset(self) -> None:
+        """Eager auto mode tracks real peaks on fully mapped MF/Dense pools (symmetric and asymmetric) after peak reset."""
+        tmpl = newton.ModelBuilder()
+        links = []
+        joints = []
+        for i in range(4):
+            parent = -1 if i == 0 else links[-1]
+            lk = tmpl.add_link(xform=wp.transform((0.12 * i, 0.0, 0.05), wp.quat_identity()))
+            tmpl.add_shape_box(lk, hx=0.05, hy=0.05, hz=0.05)
+            j = (
+                tmpl.add_joint_free(lk)
+                if i == 0
+                else tmpl.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
+            )
+            links.append(lk)
+            joints.append(j)
+        tmpl.add_articulation(joints)
+        # Free box per world exercises MF alongside Dense.
+        fb = tmpl.add_body(xform=wp.transform((0.0, 0.4, 0.05), wp.quat_identity()))
+        tmpl.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05)
+        tmpl.add_ground_plane()
+        builder = newton.ModelBuilder()
+        builder.replicate(tmpl, world_count=1024, spacing=(2.0, 2.0, 0.0))
+        model = builder.finalize(device="cuda:0")
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=262144)
+        contacts = pipe.contacts()
+        vmm = SolverSteel(
+            model,
+            articulation_constraint_max=256,
+            free_body_constraint_max=256,
+            friction_anchor_beta=0.0,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            self.assertTrue(vmm._vmm_mf_enabled)
+            self.assertTrue(vmm._vmm_dense_enabled)
+            s0, s1, ctrl = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+            pipe.collide(s0, contacts)
+
+            # Case 1 (asymmetric): MF fully mapped, Dense partial -> reset peaks -> eager step observes both peaks.
+            vmm.ensure_virtual_memory_rows(mf_rows=256)
+            self.assertEqual(vmm.virtual_memory_stats()["mapped_mf_rows"], 256)
+            self.assertLess(vmm.virtual_memory_stats()["mapped_dense_rows"], 256)
+            vmm.reset_virtual_memory_peaks()
+            vmm.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            st_asym = vmm.virtual_memory_stats()
+            prep_asym = vmm.prepare_for_capture(margin_factor=1.5)
+            self.assertGreater(st_asym["peak_demand_mf"], 0)
+            self.assertGreater(st_asym["peak_demand_dense"], 0)
+            self.assertEqual(prep_asym["mf"]["peak"], st_asym["peak_demand_mf"])
+            self.assertEqual(prep_asym["dense"]["peak"], st_asym["peak_demand_dense"])
+
+            # Case 2 (symmetric full): both MF and Dense fully mapped -> reset peaks -> eager step observes both peaks.
+            vmm.ensure_virtual_memory_rows(full=True)
+            vmm.reset_virtual_memory_peaks()
+            self.assertEqual(vmm.virtual_memory_stats()["peak_demand_mf"], 0)
+            self.assertEqual(vmm.virtual_memory_stats()["peak_demand_dense"], 0)
+            vmm.step(s1, s0, ctrl, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            st_full = vmm.virtual_memory_stats()
+            prep_full = vmm.prepare_for_capture(margin_factor=1.5)
+            self.assertGreater(st_full["peak_demand_mf"], 0)
+            self.assertGreater(st_full["peak_demand_dense"], 0)
+            self.assertEqual(prep_full["mf"]["peak"], st_full["peak_demand_mf"])
+            self.assertEqual(prep_full["dense"]["peak"], st_full["peak_demand_dense"])
+            self.assertFalse(st_full["sticky_overflow_mf"])
+            self.assertFalse(st_full["sticky_overflow_dense"])
+        finally:
+            vmm.close()
 
 
 if __name__ == "__main__":
