@@ -2854,6 +2854,256 @@ for _name in (
     add_function_test(TestSteelSleepingColoredPropagation, _name, globals()[_name], devices=devices)
 
 
+def _resting_chains_model(device, *, n_chains=3, links_per_chain=4, with_pusher=False):
+    """Passive articulated capsule chains resting on a plane, optionally with a driven prismatic pusher."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    link_len = 0.12
+    radius = 0.025
+    for c in range(n_chains):
+        y = c * 0.30
+        prev = -1
+        joints = []
+        for i in range(links_per_chain):
+            x = i * link_len
+            body = builder.add_link(xform=wp.transform(wp.vec3(x, y, radius + 0.002), wp.quat_identity()))
+            builder.add_shape_capsule(body, radius=radius, half_height=link_len * 0.35)
+            if i == 0:
+                joints.append(builder.add_joint_free(parent=-1, child=body))
+            else:
+                joints.append(
+                    builder.add_joint_revolute(
+                        parent=prev,
+                        child=body,
+                        parent_xform=wp.transform(wp.vec3(link_len * 0.5, 0.0, 0.0), wp.quat_identity()),
+                        child_xform=wp.transform(wp.vec3(-link_len * 0.5, 0.0, 0.0), wp.quat_identity()),
+                        axis=(0.0, 1.0, 0.0),
+                        armature=1.0e-3,
+                    )
+                )
+            prev = body
+        builder.add_articulation(joints)
+    if with_pusher:
+        body = builder.add_link(xform=wp.transform(wp.vec3(-0.30, 0.0, radius + 0.03), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+        joint = builder.add_joint_prismatic(
+            parent=-1,
+            child=body,
+            parent_xform=wp.transform(wp.vec3(-0.30, 0.0, radius + 0.03), wp.quat_identity()),
+            child_xform=wp.transform_identity(),
+            axis=(1.0, 0.0, 0.0),
+            target_ke=800.0,
+            target_kd=40.0,
+        )
+        builder.add_articulation([joint])
+    return builder.finalize(device=device)
+
+
+def test_immediate_colored_resting_chains_sleep_and_wake_on_contact(test, device):
+    """Sleep passive articulated chains under immediate colored sweeps and wake only the chain hit by a pusher."""
+    links = 4
+    model = _resting_chains_model(device, n_chains=3, links_per_chain=links, with_pusher=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512)
+    solver = SolverSteel(
+        model,
+        solve_mode="colored",
+        articulated_contact_response="immediate",
+        articulation_constraint_max=512,
+        enable_sleeping=True,
+        sleep_quiet_time=0.05,
+        iterations=12,
+        friction_anchor_beta=0.0,
+    )
+    test.assertTrue(solver._color_immediate)
+    test.assertIsNotNone(solver._immediate_colors)
+    states = [model.state(), model.state()]
+    control = model.control()
+    contacts = pipeline.contacts()
+    obs = solver.observables({SolverSteel.ObservableKind.BODY_AWAKE})
+
+    # Phase 1: chains settle and fall asleep while the driven pusher stays awake and clear of the chains.
+    for _ in range(150):
+        states[0].clear_forces()
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], control, contacts, DT, observables=obs)
+        states.reverse()
+
+    awake = obs.body_awake.numpy()
+    test.assertFalse(np.any(awake[: 3 * links]), "all resting chains must be asleep")
+    test.assertTrue(bool(awake[-1]), "driven pusher must remain awake")
+    frozen_before = states[0].body_q.numpy()[: 3 * links].copy()
+
+    # Phase 2: drive the pusher forward into chain 0 (at y=0); chains 1 and 2 remain untouched.
+    target = np.zeros(control.joint_target_q.size, dtype=np.float32)
+    target[-1] = 0.45
+    control.joint_target_q.assign(target)
+    chain0_woke = False
+    for _ in range(120):
+        states[0].clear_forces()
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], control, contacts, DT, observables=obs)
+        states.reverse()
+        cur_awake = obs.body_awake.numpy()
+        if np.all(cur_awake[:links]):
+            chain0_woke = True
+        # Untouched chains 1 and 2 must remain asleep throughout.
+        test.assertFalse(np.any(cur_awake[links : 3 * links]))
+
+    test.assertTrue(chain0_woke, "chain 0 must wake on contact with the moving pusher")
+    after = states[0].body_q.numpy()
+    test.assertGreater(float(np.max(np.abs(after[:links, :3] - frozen_before[:links, :3]))), 0.02)
+    np.testing.assert_array_equal(after[links : 3 * links], frozen_before[links : 3 * links])
+
+
+def test_immediate_colored_sleep_skip_constraints_parity(test, device):
+    """Match sleep and contact-wake behavior between sleep_skip_constraints=True and False under immediate coloring."""
+    traces = {}
+    for skip in (True, False):
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        for x in (0.0, 0.5):
+            body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.1), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+        solver = SolverSteel(
+            model,
+            solve_mode="colored",
+            articulated_contact_response="immediate",
+            enable_sleeping=True,
+            sleep_skip_constraints=skip,
+            sleep_quiet_time=0.05,
+            iterations=16,
+            friction_anchor_beta=0.0,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+        test.assertTrue(solver._color_immediate)
+        states = [model.state(), model.state()]
+        control = model.control()
+        contacts = pipeline.contacts()
+        force = np.zeros((2, 6), dtype=np.float32)
+        force[0, 0] = 8000.0
+        awake, poses, colors = [], [], []
+        for k in range(240):
+            if k == 120:
+                states[0].body_f.assign(force)
+            else:
+                states[0].clear_forces()
+            pipeline.collide(states[0], contacts)
+            solver.step(states[0], states[1], control, contacts, DT)
+            states.reverse()
+            awake.append(solver._sleeping.body_awake.numpy().copy())
+            poses.append(states[0].body_q.numpy().copy())
+            colors.append(int(solver._immediate_colors.count.numpy()[0]))
+        traces[skip] = (np.array(awake), np.array(poses), np.array(colors))
+
+    awake_skip, poses_skip, colors_skip = traces[True]
+    awake_full, poses_full, colors_full = traces[False]
+    slept = int(np.argmax(awake_skip.sum(axis=1) == 0))
+    test.assertGreater(slept, 0, "both boxes must fall asleep before the force")
+    test.assertLess(slept, 120)
+    hit = 120 + int(np.argmax(awake_skip[120:, 1] == 1))
+    test.assertGreater(hit, 120, "box 1 must wake on contact with box 0")
+    np.testing.assert_array_equal(awake_skip, awake_full)
+    np.testing.assert_allclose(poses_skip, poses_full, atol=1.0e-4, rtol=0.0)
+    # Skipping constraints leaves zero colors while all sleep; keeping them retains nonzero colors.
+    np.testing.assert_array_equal(colors_skip[slept + 1 : 120], 0)
+    test.assertTrue(np.all(colors_full[slept + 1 : 120] > 0))
+    test.assertGreater(int(colors_skip[120]), 0)
+    np.testing.assert_array_equal(awake_skip[-1], [0, 0])
+
+
+def test_immediate_colored_sleeping_cuda_graph_capture(test, device):
+    """Match eager sleep, all-asleep graph skip, force-wake and re-sleep bitwise under wp.ScopedCapture."""
+    links = 3
+    model = _resting_chains_model(device, n_chains=3, links_per_chain=links, with_pusher=False)
+    force_np = np.zeros((3 * links, 6), dtype=np.float32)
+    force_np[0, 0] = 50.0
+
+    traces = {}
+    for use_graph in (False, True):
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=512)
+        solver = SolverSteel(
+            model,
+            solve_mode="colored",
+            articulated_contact_response="immediate",
+            articulation_constraint_max=512,
+            enable_sleeping=True,
+            sleep_skip_constraints=True,
+            sleep_quiet_time=0.05,
+            iterations=12,
+            friction_anchor_beta=0.0,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+        test.assertTrue(solver._color_immediate)
+        states = [model.state(), model.state()]
+        control = model.control()
+        contacts = pipeline.contacts()
+        zero_f = wp.zeros_like(states[0].body_f)
+        push_f = wp.array(force_np, dtype=wp.spatial_vector, device=device)
+
+        def step_with(ext_f, pipeline=pipeline, contacts=contacts, solver=solver, states=states, control=control):
+            wp.copy(states[0].body_f, ext_f)
+            pipeline.collide(states[0], contacts)
+            solver.step(states[0], states[1], control, contacts, DT)
+            for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                wp.copy(getattr(states[0], name), getattr(states[1], name))
+
+        if use_graph:
+            graphs = []
+            for ext_f in (zero_f, push_f):
+                with wp.ScopedCapture(device=model.device) as capture:
+                    step_with(ext_f)
+                graphs.append(capture.graph)
+
+            def run(idx, graphs=graphs):
+                wp.capture_launch(graphs[idx])
+        else:
+
+            def run(idx, step_with=step_with, forces=(zero_f, push_f)):
+                step_with(forces[idx])
+
+        awake, poses, colors = [], [], []
+        for k in range(320):
+            run(1 if 150 <= k < 155 else 0)
+            awake.append(solver._sleeping.body_awake.numpy().copy())
+            poses.append(states[0].body_q.numpy().copy())
+            colors.append(int(solver._immediate_colors.count.numpy()[0]))
+        traces[use_graph] = (np.array(awake), np.array(poses), np.array(colors))
+
+    awake_e, poses_e, colors_e = traces[False]
+    awake_g, poses_g, colors_g = traces[True]
+    slept = int(np.argmax(awake_e.sum(axis=1) == 0))
+    test.assertGreater(slept, 0, "chains must fall asleep before the push")
+    test.assertLess(slept, 150)
+    # While all chains sleep, the immediate colored count drops to zero (eager and captured).
+    np.testing.assert_array_equal(colors_e[slept + 1 : 150], 0)
+    np.testing.assert_array_equal(colors_g[slept + 1 : 150], 0)
+    # Push wakes chain 0 while chains 1 and 2 stay asleep and frozen, then chain 0 sleeps again.
+    test.assertTrue(np.all(awake_e[150, :links] == 1))
+    test.assertTrue(np.all(awake_e[150, links:] == 0))
+    np.testing.assert_array_equal(
+        poses_e[150:, links:], np.broadcast_to(poses_e[149, links:], poses_e[150:, links:].shape)
+    )
+    np.testing.assert_array_equal(awake_e[-1], 0)
+    np.testing.assert_array_equal(colors_g[-1], 0)
+    # Captured replay matches eager bitwise.
+    np.testing.assert_array_equal(awake_g, awake_e)
+    np.testing.assert_array_equal(poses_g, poses_e)
+
+
+class TestSteelSleepingColoredImmediate(unittest.TestCase):
+    pass
+
+
+for _name in (
+    "test_immediate_colored_resting_chains_sleep_and_wake_on_contact",
+    "test_immediate_colored_sleep_skip_constraints_parity",
+    "test_immediate_colored_sleeping_cuda_graph_capture",
+):
+    add_function_test(TestSteelSleepingColoredImmediate, _name, globals()[_name], devices=devices)
+
+
 class _Heap:
     """Colored-propagation solver on arm-on-heap worlds, stepped in place so steps can be captured."""
 

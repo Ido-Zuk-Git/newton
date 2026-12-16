@@ -3374,7 +3374,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 skipped islands are left out of the coloring, the colored sweep and the
                 propagation trees, and, where CUDA conditional graph nodes are supported, a
                 captured step in which every articulation that can sleep sleeps skips the
-                propagation solve. :meth:`step` raises :class:`ValueError` for a nonpositive or
+                contact solve (for both ``"immediate"`` and ``"propagation"`` responses).
+                :meth:`step` raises :class:`ValueError` for a nonpositive or
                 nonfinite ``dt`` and when ``state_in`` and ``state_out`` share arrays. The
                 sleeping options are runtime solver settings with no USD schema.
             sleep_linear_threshold: Body center-of-mass speed below which a body is quiet
@@ -12854,17 +12855,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._propagation_active:
                 self._propagation_setup(state_in, state_aug, dt)
             _contact_compliance.prepare_rows(self, contacts, dt)
-        if self._immediate_colors is not None:
-            self._immediate_colors.prepare(self, contacts)
-        if self._immediate_block is not None:
-            self._immediate_block.prepare(self, contacts, regularize=True)
-        if not self._closure_ds_active or self._closure_ds_sweep:
-            # The sparse direct solve has no free-body rows and never reads the packed metadata.
-            self._pack_mf_meta(self._mf_rhs)
         friction_start = self._friction_start_iteration(self._iterations)
         if self._propagation_active:
 
             def solve_propagation():
+                if not self._closure_ds_active or self._closure_ds_sweep:
+                    self._pack_mf_meta(self._mf_rhs)
                 if not self._contact_compliance:
                     self._propagation_setup(state_in, state_aug, dt)
                 if self._contact_warmstart:
@@ -12900,12 +12896,27 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                 )
         else:
-            self._launch_pgs_solve(
-                self._rhs,
-                self._iterations,
-                regularize=self._regularization_enabled,
-                friction_start_iteration=friction_start,
-            )
+
+            def solve_immediate():
+                if self._immediate_colors is not None:
+                    self._immediate_colors.prepare(self, contacts)
+                if self._immediate_block is not None:
+                    self._immediate_block.prepare(self, contacts, regularize=True)
+                if not self._closure_ds_active or self._closure_ds_sweep:
+                    # The sparse direct solve has no free-body rows and never reads the packed metadata.
+                    self._pack_mf_meta(self._mf_rhs)
+                self._launch_pgs_solve(
+                    self._rhs,
+                    self._iterations,
+                    regularize=self._regularization_enabled,
+                    friction_start_iteration=friction_start,
+                )
+
+            def clear_immediate():
+                if self._immediate_colors is not None:
+                    self._immediate_colors.count.zero_()
+
+            self._run_if_any_awake(solve_immediate, on_all_asleep=clear_immediate)
 
     def _friction_start_iteration(self, iterations: int) -> int:
         """Return the first of ``iterations`` position iterations that solves friction rows."""
@@ -18639,7 +18650,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-    def _run_propagation(self, solve) -> None:
+    def _run_if_any_awake(self, solve, *, on_all_asleep=None) -> None:
         """Run ``solve``; a step captured with sleeping runs it only while an articulation that can sleep is awake.
 
         A step whose articulations all sleep keeps their frozen state, so skipping ``solve`` there
@@ -18652,7 +18663,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not (self._sleep_skips_dynamics and warp_capture and wp.is_conditional_graph_supported()):
             solve()
             return
-        wp.capture_if(self._propagation_dynamics_active, on_true=solve)
+        if on_all_asleep is None:
+            wp.capture_if(self._propagation_dynamics_active, on_true=solve)
+        else:
+            wp.capture_if(self._propagation_dynamics_active, on_true=solve, on_false=on_all_asleep)
+
+    def _run_propagation(self, solve) -> None:
+        """Run ``solve`` while any sleepable articulation is awake under conditional graph capture."""
+        self._run_if_any_awake(solve)
 
     def _propagation_refresh_twists(self, *, force: bool, first: bool = True) -> None:
         """Recompute the propagation body twists from ``v_out``.
