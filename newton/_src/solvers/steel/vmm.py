@@ -509,6 +509,11 @@ class CudaPinnedInt32:
                     self._ptr = ctypes.c_void_p(0)
                 _cu_check(rc, "cuEventCreate")
         self._arr = (ctypes.c_int32 * self.count).from_address(int(self._ptr.value))
+        self._nbytes_c = ctypes.c_size_t(self._nbytes)
+        self._cu_dtoh = self._lib.cuMemcpyDtoHAsync_v2
+        self._cu_ev_rec = self._lib.cuEventRecord
+        self._cu_ev_sync = self._lib.cuEventSynchronize
+        self._cu_st_sync = self._lib.cuStreamSynchronize
 
     def read_from_device(self, dev_arr: wp.array, *, stream: wp.Stream | None = None) -> tuple[int, ...]:
         """Copy ``count`` int32 values from ``dev_arr`` asynchronously on ``stream`` and wait on an event."""
@@ -516,24 +521,30 @@ class CudaPinnedInt32:
             raise RuntimeError("Cannot read into a closed CudaPinnedInt32.")
         st = stream if stream is not None else wp.get_stream(self.device)
         st_ptr = ctypes.c_void_p(int(st.cuda_stream))
-        with wp.ScopedDevice(self.device):
-            _cu_check(
-                self._lib.cuMemcpyDtoHAsync_v2(
-                    self._ptr,
-                    ctypes.c_uint64(int(dev_arr.ptr)),
-                    ctypes.c_size_t(self._nbytes),
-                    st_ptr,
-                ),
-                "cuMemcpyDtoHAsync_v2",
-            )
-            rc = self._lib.cuEventRecord(self._event, st_ptr)
-            if rc != 0:
-                self._lib.cuStreamSynchronize(st_ptr)
-                _cu_check(rc, "cuEventRecord")
-            rc = self._lib.cuEventSynchronize(self._event)
-            if rc != 0:
-                self._lib.cuStreamSynchronize(st_ptr)
-                _cu_check(rc, "cuEventSynchronize")
+        need_scope = wp.get_device() != self.device
+        if need_scope:
+            with wp.ScopedDevice(self.device):
+                return self._read_on_current_device(dev_arr, st_ptr)
+        return self._read_on_current_device(dev_arr, st_ptr)
+
+    def _read_on_current_device(self, dev_arr: wp.array, st_ptr: ctypes.c_void_p) -> tuple[int, ...]:
+        _cu_check(
+            self._cu_dtoh(
+                self._ptr,
+                ctypes.c_uint64(int(dev_arr.ptr)),
+                self._nbytes_c,
+                st_ptr,
+            ),
+            "cuMemcpyDtoHAsync_v2",
+        )
+        rc = self._cu_ev_rec(self._event, st_ptr)
+        if rc != 0:
+            self._cu_st_sync(st_ptr)
+            _cu_check(rc, "cuEventRecord")
+        rc = self._cu_ev_sync(self._event)
+        if rc != 0:
+            self._cu_st_sync(st_ptr)
+            _cu_check(rc, "cuEventSynchronize")
         return tuple(int(self._arr[i]) for i in range(self.count))
 
     def close(self) -> None:

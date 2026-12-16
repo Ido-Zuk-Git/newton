@@ -302,7 +302,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             update_mass_matrix_interval=2,
             friction_anchor_beta=0.2,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
@@ -312,7 +312,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.NOT_GUARANTEED,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
@@ -418,7 +418,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 pinch_blocks=False,
                 deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 warn_constraint_overflow=False,
-                virtual_memory_buffers=True,
+                virtual_memory_buffers=True, virtual_memory_min_worlds=0,
                 virtual_memory_growth="sync",
                 virtual_memory_initial_rows=16,
                 virtual_memory_row_block=32,
@@ -478,7 +478,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="next_step",
             virtual_memory_initial_rows=5,
             virtual_memory_row_block=32,
@@ -545,7 +545,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="next_step",
             virtual_memory_initial_rows=10,
             virtual_memory_row_block=32,
@@ -628,7 +628,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
@@ -690,7 +690,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             m_b,
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_initial_rows=16,
         )
         s_b_ref = SolverSteel(
@@ -739,7 +739,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
@@ -785,7 +785,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
@@ -874,7 +874,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             vmm = SolverSteel(
                 model,
                 **common,
-                virtual_memory_buffers=True,
+                virtual_memory_buffers=True, virtual_memory_min_worlds=0,
                 virtual_memory_growth="sync",
                 virtual_memory_initial_rows=1,
                 virtual_memory_row_block=3,
@@ -966,7 +966,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             }
             dense = SolverSteel(model, **common)
             vmm = SolverSteel(
-                model, **common, virtual_memory_buffers=True, virtual_memory_growth="sync", virtual_memory_initial_rows=32
+                model, **common, virtual_memory_buffers=True, virtual_memory_min_worlds=0, virtual_memory_growth="sync", virtual_memory_initial_rows=32
             )
             try:
                 self.assertTrue(vmm._contact_torsion_enabled)
@@ -1018,7 +1018,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             articulation_constraint_max=256,
             free_body_constraint_max=64,
             pinch_blocks=False,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
         )
         try:
@@ -1040,7 +1040,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             m_gpu,
             free_body_constraint_max=512,
             friction_anchor_beta=0.2,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
         )
         state = m_gpu.state()
@@ -1112,7 +1112,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="sync",
             virtual_memory_initial_rows=32,
             virtual_memory_row_block=32,
@@ -1178,7 +1178,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="next_step",
             virtual_memory_initial_rows=32,
             virtual_memory_row_block=32,
@@ -1285,7 +1285,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             sleep_skip_constraints=True,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="next_step",
             virtual_memory_initial_rows=32,
             virtual_memory_row_block=32,
@@ -1353,7 +1353,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_initial_rows=32,
             virtual_memory_row_block=32,
         )
@@ -1428,7 +1428,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=128,
             friction_anchor_beta=0.2,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="next_step",
             virtual_memory_initial_rows=32,
             virtual_memory_row_block=32,
@@ -1514,7 +1514,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         dense = SolverSteel(model, **common)
-        vmm = SolverSteel(model, **common, virtual_memory_buffers=True)
+        vmm = SolverSteel(model, **common, virtual_memory_buffers=True, virtual_memory_min_worlds=0)
         try:
             self.assertEqual(vmm.virtual_memory_stats()["growth_policy"], "auto")
             s_d0, s_d1 = model.state(), model.state()
@@ -1600,7 +1600,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="auto",
             virtual_memory_initial_rows=32,
         )
@@ -1692,7 +1692,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         vmm = SolverSteel(
             model,
             **common,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="auto",
             virtual_memory_initial_rows=32,
         )
@@ -1775,7 +1775,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             free_body_constraint_max=256,
             friction_anchor_beta=0.2,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="auto",
             virtual_memory_initial_rows=64,
         )
@@ -1870,7 +1870,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             model,
             free_body_constraint_max=512,
             warn_constraint_overflow=False,
-            virtual_memory_buffers=True,
+            virtual_memory_buffers=True, virtual_memory_min_worlds=0,
             virtual_memory_growth="auto",
             virtual_memory_initial_rows=64,
             virtual_memory_row_block=32,
@@ -1912,6 +1912,24 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertEqual(st_c["peak_demand_mf"], 300)
         finally:
             vmm.close()
+
+    def test_vmm_min_worlds_threshold_fallback_and_override(self) -> None:
+        """Default virtual_memory_min_worlds=2048 falls back to dense at W<2048; explicit 0 enables VMM; <0 raises ValueError."""
+        model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
+        with self.assertRaises(ValueError):
+            SolverSteel(model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=-1)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            s_default = SolverSteel(model, free_body_constraint_max=512, virtual_memory_buffers=True)
+        self.assertFalse(s_default.virtual_memory_stats()["enabled"])
+        self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
+        s_override = SolverSteel(
+            model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=0
+        )
+        try:
+            self.assertTrue(s_override.virtual_memory_stats()["enabled"])
+        finally:
+            s_override.close()
 
 
 if __name__ == "__main__":

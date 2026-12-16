@@ -2099,6 +2099,7 @@ class _FrictionPatchState:
         dt=0.0,
         contact_count=None,
         allow_partial_capture: bool = False,
+        capturing: bool | None = None,
     ):
         """Build this step's friction patches.
 
@@ -2110,7 +2111,8 @@ class _FrictionPatchState:
         if self.compact and frozen_bodies is not None and frozen_bodies.shape[0] > 0:
             raise NotImplementedError("compact friction history does not support frozen (sleeping) body pairs yet")
         if self._vmm_enabled and self._active_capacity < self.capacity and not allow_partial_capture:
-            if _vmm.is_stream_capturing(wp.get_stream(model.device)):
+            is_cap = _vmm.is_stream_capturing(wp.get_stream(model.device)) if capturing is None else capturing
+            if is_cap:
                 raise RuntimeError(
                     "SolverSteel VMM buffers must be pre-mapped via ensure_virtual_memory_rows(full=True) "
                     "before CUDA stream capture."

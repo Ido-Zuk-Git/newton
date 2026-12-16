@@ -2490,6 +2490,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     virtual_memory_growth = _ConstructionOption()
     virtual_memory_initial_rows = _ConstructionOption()
     virtual_memory_row_block = _ConstructionOption()
+    virtual_memory_min_worlds = _ConstructionOption()
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -2791,6 +2792,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         virtual_memory_growth: Literal["auto", "sync", "next_step"] = "auto",
         virtual_memory_initial_rows: int | None = None,
         virtual_memory_row_block: int = 32,
+        virtual_memory_min_worlds: int = 2048,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -3600,6 +3602,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 explicit :meth:`grow_virtual_memory` calls.
             virtual_memory_initial_rows: Optional initial mapped row count per world for VMM-backed row buffers.
             virtual_memory_row_block: Row-count alignment granularity for VMM-backed row buffer growth.
+            virtual_memory_min_worlds: Minimum ``model.world_count`` required to activate VMM pools (default
+                ``2048``). Below this threshold, ``virtual_memory_buffers=True`` falls back cleanly to dense
+                world-major allocations so small-world runs incur zero stride or eager-sync overhead. Pass ``0``
+                to allow VMM at any world count meeting the byte/contact thresholds.
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
@@ -3757,13 +3763,17 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError(f"virtual_memory_row_block must be >= 1, got {virtual_memory_row_block}")
         if virtual_memory_initial_rows is not None and virtual_memory_initial_rows < 1:
             raise ValueError(f"virtual_memory_initial_rows must be >= 1, got {virtual_memory_initial_rows}")
+        if virtual_memory_min_worlds < 0:
+            raise ValueError(f"virtual_memory_min_worlds must be >= 0, got {virtual_memory_min_worlds}")
         self._virtual_memory_buffers = bool(virtual_memory_buffers)
         self._virtual_memory_growth = virtual_memory_growth
         self._virtual_memory_initial_rows = (
             int(virtual_memory_initial_rows) if virtual_memory_initial_rows is not None else None
         )
         self._virtual_memory_row_block = int(virtual_memory_row_block)
+        self._virtual_memory_min_worlds = int(virtual_memory_min_worlds)
         self._vmm_step_clamped = False
+        self._vmm_step_capturing = False
         self._vmm_mf_enabled = False
         self._vmm_mf_group: _vmm.CudaVmmBufferGroup | None = None
         self._vmm_mapped_mf_rows = self._free_body_constraint_max
@@ -9618,6 +9628,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         patch_vmm = bool(
             self._virtual_memory_buffers
+            and self._world_count >= self._virtual_memory_min_worlds
             and self._friction_anchors_enabled
             and max_contacts >= 393216
             and not self._friction_history_compact
@@ -9718,6 +9729,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             dense_vec_bytes = worlds * d_rows * d_dofs * 4
             dense_vmm_eligible = (
                 self._virtual_memory_buffers
+                and worlds >= self._virtual_memory_min_worlds
                 and self._virtual_memory_growth in ("auto", "sync", "next_step")
                 and _vmm.is_vmm_supported(device)
                 and dense_vec_bytes >= (4 * 1024 * 1024)
@@ -9841,6 +9853,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         vec_virtual_bytes = worlds * rows * 6 * 4
         vmm_eligible = (
             self._virtual_memory_buffers
+            and worlds >= self._virtual_memory_min_worlds
             and self._mf_rows_possible
             and _vmm.is_vmm_supported(device)
             and vec_virtual_bytes >= (4 * 1024 * 1024)
@@ -10287,19 +10300,17 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         need_mf = self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max
         need_dense = self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max
-        track_mf = self._vmm_mf_enabled and self._virtual_memory_growth == "auto"
-        track_dense = self._vmm_dense_enabled and self._virtual_memory_growth == "auto"
-        if not need_mf and not need_dense and not track_mf and not track_dense:
+        if not need_mf and not need_dense:
             return
-        if (need_dense or track_dense) and self._vmm_demand_pair is not None and self._vmm_pinned_pair is not None:
+        if need_dense and self._vmm_demand_pair is not None and self._vmm_pinned_pair is not None:
             self._vmm_demand_pair.zero_()
             wp.launch(
                 vmm_reduce_pair_demand,
                 dim=self._world_count,
                 inputs=[
-                    mf_slot_counter if (need_mf or track_mf) else self._slot_counter,
-                    self._vmm_mf_vlim_extra if (need_mf or track_mf) else self._slot_counter,
-                    self._free_body_constraint_max if (need_mf or track_mf) else 0,
+                    mf_slot_counter if need_mf else self._slot_counter,
+                    self._vmm_mf_vlim_extra if need_mf else self._slot_counter,
+                    self._free_body_constraint_max if need_mf else 0,
                     self._slot_counter,
                     self._articulation_constraint_max,
                 ],
@@ -10307,17 +10318,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=self.model.device,
             )
             mf_demand, dense_demand = self._vmm_pinned_pair.read_from_device(self._vmm_demand_pair)
-            if (need_mf or track_mf) and mf_demand > self._vmm_mf_peak_demand:
+            if need_mf and mf_demand > self._vmm_mf_peak_demand:
                 self._vmm_mf_peak_demand = int(mf_demand)
             if dense_demand > self._vmm_dense_peak_demand:
                 self._vmm_dense_peak_demand = int(dense_demand)
-            if (need_mf and mf_demand > self._vmm_mapped_mf_rows) or (need_dense and dense_demand > self._vmm_mapped_dense_rows):
+            if (need_mf and mf_demand > self._vmm_mapped_mf_rows) or (dense_demand > self._vmm_mapped_dense_rows):
                 self.ensure_virtual_memory_rows(
                     mf_rows=mf_demand if need_mf else None,
-                    dense_rows=dense_demand if need_dense else None,
+                    dense_rows=dense_demand,
                 )
             return
-        if (need_mf or track_mf) and self._vmm_mf_demand is not None:
+        if need_mf and self._vmm_mf_demand is not None:
             self._vmm_mf_demand.zero_()
             wp.launch(
                 vmm_reduce_mf_demand,
@@ -10333,7 +10344,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             if demand > self._vmm_mf_peak_demand:
                 self._vmm_mf_peak_demand = int(demand)
-            if need_mf and demand > self._vmm_mapped_mf_rows:
+            if demand > self._vmm_mapped_mf_rows:
                 self.ensure_virtual_memory_rows(mf_rows=demand)
 
     def close(self) -> None:
@@ -11804,6 +11815,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         capturing = (
             self._vmm_is_stream_capturing() if (self._vmm_mf_enabled or self._vmm_dense_enabled or fp_vmm_enabled) else False
         )
+        self._vmm_step_capturing = capturing
         if capturing and self._virtual_memory_growth == "sync":
             if (
                 (self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max)
@@ -15974,6 +15986,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     dt=dt,
                     contact_count=self._vmm_step_contact_count(contacts),
                     allow_partial_capture=self._vmm_step_clamped,
+                    capturing=self._vmm_step_capturing,
                 )
 
             wp.launch(
