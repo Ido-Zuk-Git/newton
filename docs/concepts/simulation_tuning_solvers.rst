@@ -266,7 +266,10 @@ repository examples spend tuning effort, not a shared solver API.
        ``row_watermark``, ``row_schedule``, ``use_parallel_streams``,
        ``double_buffer``, ``friction_mode``, ``nesterov_momentum``,
        ``velocity_terms_theta``,
-       ``closure_row_basis``.
+       ``closure_row_basis``, ``mass_solve``,
+       ``parallel_tree_ab_factor_max_articulations``, and the sparse direct
+       closure solver's ``closure_direct_*``, ``closure_dd_*``, ``closure_ds_*``,
+       ``closure_sweep_row_offset`` and ``closure_compact_worlds_per_warp``.
      - Experimental. The solve is matrix-free; ``solve_mode`` selects its
        Gauss-Seidel sweep order: ``"serial"`` (the default) sweeps each world's rows
        in order, ``"colored"`` solves the propagation contact rows in parallel
@@ -432,7 +435,16 @@ repository examples spend tuning effort, not a shared solver API.
        the eigenbasis of each row group, so a direction the tree cannot move
        the closure along (the normal of a tilted planar loop, an unturned hinge
        normal of a Sarrus linkage) stays an inert row instead of a near copy of
-       a live one; ``"world"`` keeps the rows of earlier releases. On CUDA,
+       a live one; ``"world"`` keeps the rows of earlier releases.
+       ``closure_direct_factor="sparse"`` (experimental, CUDA) instead solves
+       the closures directly each substep with a sparse Cholesky factorization
+       of the regularized closure system, so loops close to that
+       regularization in one solve rather than as far as ``iterations``
+       converge them; ``closure_direct_contacts`` adds the world's contact,
+       joint-limit and mimic rows to it. Large articulations and looped
+       mechanisms can pair it with ``mass_solve="articulated_body"``, which
+       replaces the dense mass-matrix factor by articulated-body recursions
+       whose cost grows linearly with the DOF count. On CUDA,
        branched articulations with up to 128 DOFs—including batches that mix
        multiple articulation sizes or topologies—select sparse mass factors
        automatically from the model's structure when every articulated topology

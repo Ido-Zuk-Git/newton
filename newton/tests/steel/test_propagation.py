@@ -3015,19 +3015,29 @@ def _build_looped_fingers(device="cpu", *, worlds=2, free_root=False):
 
 
 class TestSteelTreePlan(unittest.TestCase):
-    def test_ab_factor_cap_is_a_validated_kernel_override(self):
-        """Keep the cap out of the constructor, default to no cap and reject overrides that are not
-        non-negative integers."""
-        self.assertNotIn("parallel_tree_ab_factor_max_articulations", inspect.signature(SolverSteel).parameters)
+    def test_ab_factor_cap_is_a_validated_option(self):
+        """Default to no cap and reject values that are not non-negative integers, as a constructor option and as a
+        kernel override."""
+        parameter = inspect.signature(SolverSteel).parameters["parallel_tree_ab_factor_max_articulations"]
+        self.assertIsNone(parameter.default)
         model = _build_fingers(articulations=2)
         self.assertIsNone(SolverSteel(model)._parallel_tree_ab_factor_max_articulations)
+        ab = {"mass_solve": "articulated_body", "parallel_tree": True}
+        self.assertEqual(
+            SolverSteel(
+                model, **ab, parallel_tree_ab_factor_max_articulations=4
+            )._parallel_tree_ab_factor_max_articulations,
+            4,
+        )
         for value in (-1, 1.5, True):
-            with (
-                self.subTest(value=value),
-                kernel_overrides({"parallel_tree_ab_factor_max_articulations": value}),
-                self.assertRaisesRegex(ValueError, "non-negative integer"),
-            ):
-                SolverSteel(model)
+            with self.subTest(value=value):
+                with (
+                    kernel_overrides({"parallel_tree_ab_factor_max_articulations": value}),
+                    self.assertRaisesRegex(ValueError, "non-negative integer"),
+                ):
+                    SolverSteel(model)
+                with self.assertRaisesRegex(ValueError, "non-negative integer"):
+                    SolverSteel(model, **ab, parallel_tree_ab_factor_max_articulations=value)
 
     def test_parallel_tree_is_keyword_only_and_defaults_to_serial(self):
         """Require an explicit keyword-only opt-in."""

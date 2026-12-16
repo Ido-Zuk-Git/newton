@@ -17,8 +17,9 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_FRICTION
-from newton._src.solvers.steel.solver_steel import _ConstructionOption, _StepOption
+from newton._src.solvers.steel.solver_steel import _KERNEL_OPTION_DEFAULTS, _ConstructionOption, _StepOption
 from newton.solvers import SolverSteel
 from newton.tests.steel._fixtures import (
     DT,
@@ -1422,6 +1423,121 @@ class TestSteelSolveModeOptions(unittest.TestCase):
         self.assertFalse(solver.nesterov_momentum)
         with self.assertRaises(AttributeError):
             solver.nesterov_momentum = True
+
+    def test_articulation_and_closure_options_default_to_the_solver_choices(self):
+        """Expose the articulated-body and loop-closure options with defaults that keep the solver's own choices."""
+        parameters = inspect.signature(SolverSteel.__init__).parameters
+        self.assertEqual(
+            {name: parameters[name].default for name in _KERNEL_OPTION_DEFAULTS}, dict(_KERNEL_OPTION_DEFAULTS)
+        )
+        for name, choices in (
+            ("mass_solve", ("cholesky", "articulated_body")),
+            ("closure_direct_bias", ("baumgarte", "implicit")),
+            ("closure_direct_contacts", ("off", "elim", "sweep")),
+            ("closure_direct_mimic", ("sweep", "factor")),
+        ):
+            with self.subTest(option=name):
+                self.assertEqual(typing.get_args(parameters[name].annotation), choices)
+        model, _ = _build_plane_model("cpu", separation=0.0, restitution=0.0)
+        for kwargs in ({}, dict(_KERNEL_OPTION_DEFAULTS)):
+            solver = SolverSteel(model, **kwargs)
+            # Nothing reaches the kernel choices, so the solver selects as without the options.
+            self.assertEqual(solver._kernel_overrides, {})
+            self.assertEqual(solver.mass_solve, "cholesky")
+            self.assertIsNone(solver.closure_direct_factor)
+            self.assertEqual(solver.closure_direct_contacts, "off")
+            self.assertEqual(solver.closure_compact_worlds_per_warp, "auto")
+            self.assertIsNone(solver.closure_ds_threads)
+
+    def test_articulation_and_closure_options_validate_their_values(self):
+        """Reject invalid values and options set without the options they act with; the test seam's keys win."""
+        model, _ = _build_plane_model("cpu", separation=0.0, restitution=0.0)
+        direct = {"closure_direct_factor": "sparse"}
+        elim = {**direct, "closure_direct_contacts": "elim"}
+        for options, message in (
+            ({"mass_solve": "featherstone"}, "mass_solve must be 'cholesky' or 'articulated_body'"),
+            (
+                {
+                    "mass_solve": "articulated_body",
+                    "parallel_tree": True,
+                    "parallel_tree_ab_factor_max_articulations": -1,
+                },
+                "parallel_tree_ab_factor_max_articulations must be None or a non-negative integer",
+            ),
+            (
+                {"mass_solve": "articulated_body", "parallel_tree_ab_factor_max_articulations": 4096},
+                "parallel_tree_ab_factor_max_articulations requires mass_solve='articulated_body' and parallel_tree=True",
+            ),
+            ({"closure_direct_factor": "dense"}, "closure_direct_factor must be None or 'sparse'"),
+            ({"closure_direct_eps": 1.0e-4}, "closure_direct_eps requires closure_direct_factor='sparse'"),
+            ({"closure_direct_contacts": "elim"}, "closure_direct_contacts requires closure_direct_factor='sparse'"),
+            ({**direct, "closure_direct_eps": 0.0}, "closure_direct_eps must be positive and finite"),
+            ({**direct, "closure_direct_pivot_shift": float("inf")}, "closure_direct_pivot_shift must be positive"),
+            (
+                {**direct, "closure_direct_pivot_floor": -1.0e-4},
+                "closure_direct_pivot_floor must be None or non-negative",
+            ),
+            ({**direct, "closure_direct_bias": "spring"}, "closure_direct_bias must be 'baumgarte' or 'implicit'"),
+            (
+                {**direct, "closure_direct_timeconst": 0.01},
+                "closure_direct_timeconst requires closure_direct_bias='implicit'",
+            ),
+            (
+                {**direct, "closure_direct_bias": "implicit", "closure_direct_dampratio": -1.0},
+                "closure_direct_dampratio must be positive and finite",
+            ),
+            ({**direct, "closure_direct_contacts": "all"}, "closure_direct_contacts must be 'off', 'elim' or 'sweep'"),
+            (
+                {**direct, "closure_direct_contact_sweeps": 8},
+                "closure_direct_contact_sweeps requires closure_direct_contacts='elim' or 'sweep'",
+            ),
+            (
+                {**elim, "closure_direct_contact_sweeps": 2.5},
+                "closure_direct_contact_sweeps must be a non-negative integer",
+            ),
+            (
+                {**elim, "closure_direct_contact_refinements": True},
+                "closure_direct_contact_refinements must be a non-negative integer",
+            ),
+            ({**direct, "closure_direct_mimic": "rows"}, "closure_direct_mimic must be 'sweep' or 'factor'"),
+            (
+                {**elim, "closure_sweep_row_offset": True},
+                "closure_sweep_row_offset requires closure_direct_contacts='sweep'",
+            ),
+            (
+                {**direct, "closure_direct_dense_max_dofs": -1},
+                "closure_direct_dense_max_dofs must be None or a non-negative",
+            ),
+            ({**direct, "closure_dd_lanes": 3}, "closure_dd_lanes must be None or one of 1, 2, 4, 8, 16, 32"),
+            ({**direct, "closure_dd_threads": 48}, "closure_dd_threads must be None or a multiple of 32"),
+            ({**direct, "closure_ds_threads": 2048}, "closure_ds_threads must be None or a multiple of 32"),
+            ({**direct, "closure_ds_bc": 0}, "closure_ds_bc must be a positive integer"),
+            (
+                {**direct, "closure_ds_contact_warps": 2},
+                "closure_ds_contact_warps requires closure_direct_contacts='elim' or 'sweep'",
+            ),
+            (
+                {**direct, "closure_direct_contacts": "sweep", "closure_ds_contact_rows_per_warp": 4},
+                "closure_ds_contact_rows_per_warp requires closure_direct_contacts='elim'",
+            ),
+            (
+                {**elim, "closure_compact_worlds_per_warp": 3},
+                "closure_compact_worlds_per_warp must be 'auto' or one of",
+            ),
+            (
+                {**direct, "closure_direct_contacts": "sweep", "closure_compact_worlds_per_warp": 8},
+                "closure_compact_worlds_per_warp requires closure_direct_contacts='elim'",
+            ),
+        ):
+            with self.subTest(**options), self.assertRaisesRegex(ValueError, re.escape(message)):
+                SolverSteel(model, **options)
+        # A key the test seam gives replaces the constructor option and satisfies the options that need it.
+        with kernel_overrides({"mass_solve": "cholesky"}):
+            self.assertEqual(SolverSteel(model, mass_solve="articulated_body").mass_solve, "cholesky")
+        with kernel_overrides({"mass_solve": "articulated_body"}):
+            solver = SolverSteel(model, parallel_tree=True, parallel_tree_ab_factor_max_articulations=8)
+        self.assertEqual(solver.mass_solve, "articulated_body")
+        self.assertEqual(solver.parallel_tree_ab_factor_max_articulations, 8)
 
     def test_colored_sleeping_requires_cuda(self):
         """On CPU the colored mode runs the serial propagation sweep, so sleeping with it names CUDA, not the mode."""
