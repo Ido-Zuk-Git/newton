@@ -1,0 +1,1 @@
+Fix the solver torque of `SensorHydroelasticTactile` for a moving shape 0 under `SolverVBD` and `SolverXPBD`: their contact torques are about the body's center of mass after the step, which `update()` now reads from its `state` argument, required with these solvers' observables. `SolverMuJoCo` and `SolverKamino` keep the collision pose.
