@@ -1270,7 +1270,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             pipe.collide(s0, contacts)
             raw_n = int(contacts.rigid_contact_count.numpy()[0])
             self.assertGreater(raw_n, 65536)
-            obs = vmm.observables(vmm.ObservableKind.CONTACT_F)
+            obs = vmm.observables({vmm.ObservableKind.CONTACT_F}, contacts=contacts)
             # Poison tail of contact_f and persistent sleeping force history before replay.
             obs.contact_f.fill_(wp.spatial_vector(99.0, 99.0, 99.0, 0.0, 0.0, 0.0))
             vmm._sleeping.contact_force_history.fill_(wp.vec3(77.0, 77.0, 77.0))
