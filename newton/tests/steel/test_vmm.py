@@ -1203,7 +1203,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), raw_before)
             # Overflow flags + distinct VMM_PATCH cause column must latch across worlds.
             self.assertTrue(bool(np.all(vmm.constraint_overflow.numpy()[: model.world_count])))
-            causes = vmm._constraint_status_arrays()["overflow_causes"].numpy()[: model.world_count]
+            causes = vmm._overflow_causes.numpy()[: model.world_count]
             self.assertTrue(bool(np.all(causes[:, int(_OVERFLOW_CAUSE_VMM_PATCH)] != 0)))
             st1 = vmm.virtual_memory_stats()
             self.assertTrue(st1["sticky_overflow_patch"])
@@ -1331,12 +1331,12 @@ class TestSolverSteelVmm(unittest.TestCase):
         tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
         tmpl.add_ground_plane()
         builder = newton.ModelBuilder()
-        builder.replicate(tmpl, world_count=1024, spacing=(1.0, 1.0, 0.0))
+        builder.replicate(tmpl, world_count=2048, spacing=(1.0, 1.0, 0.0))
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
         contacts = pipe.contacts()
         common = {
-            "free_body_constraint_max": 128,
+            "free_body_constraint_max": 512,
             "friction_anchor_beta": 0.2,
             "friction_history_compact": True,
             "friction_locations_max": 1024,
