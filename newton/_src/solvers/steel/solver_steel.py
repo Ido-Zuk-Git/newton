@@ -957,7 +957,9 @@ def _finalize_constraint_status(
         if dense_count[world] > dense_capacity or (dropped[0, world] > 0 and dense_mapped_capacity >= dense_capacity):
             overflow_causes[slot, _OVERFLOW_CAUSE_DENSE] = 1
             lost = True
-        if dense_mapped_capacity < dense_capacity and (dense_count[world] > dense_mapped_capacity or dropped[0, world] > 0):
+        if dense_mapped_capacity < dense_capacity and (
+            dense_count[world] > dense_mapped_capacity or dropped[0, world] > 0
+        ):
             overflow_causes[slot, _OVERFLOW_CAUSE_VMM_DENSE] = 1
             lost = True
         if mf_count[world] > mf_capacity or (dropped[1, world] > 0 and mf_mapped_capacity >= mf_capacity):
@@ -3809,7 +3811,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError(f"velocity_terms_theta must be in [0, 0.5], got {velocity_terms_theta}")
         self._velocity_terms_theta = velocity_terms_theta
         if virtual_memory_growth not in ("auto", "sync", "next_step"):
-            raise ValueError(f"virtual_memory_growth must be 'auto', 'sync' or 'next_step', got {virtual_memory_growth!r}")
+            raise ValueError(
+                f"virtual_memory_growth must be 'auto', 'sync' or 'next_step', got {virtual_memory_growth!r}"
+            )
         if virtual_memory_row_block < 1:
             raise ValueError(f"virtual_memory_row_block must be >= 1, got {virtual_memory_row_block}")
         if virtual_memory_initial_rows is not None and virtual_memory_initial_rows < 1:
@@ -10034,14 +10038,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_slots_needed = wp.zeros((max_contacts,), dtype=wp.int32, device=device)
         # Friction patches own their history, independently of collision contact matching.
         # Row builders read a zero anchor displacement when patches are off (and no per-contact displacements).
-        patch_vmm_next_step_ok = (
-            self._virtual_memory_growth == "sync"
-            or (
-                not self._contact_compliance
-                and not self._adhesion_enabled
-                and not (self._articulated_contact_response == "immediate" and self._solve_mode == "colored")
-                and not (self._contact_torsion_enabled and not self._contact_torsion_device)
-            )
+        patch_vmm_next_step_ok = self._virtual_memory_growth == "sync" or (
+            not self._contact_compliance
+            and not self._adhesion_enabled
+            and not (self._articulated_contact_response == "immediate" and self._solve_mode == "colored")
+            and not (self._contact_torsion_enabled and not self._contact_torsion_device)
         )
         patch_vmm = bool(
             self._virtual_memory_buffers
@@ -10580,9 +10581,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     mf_had_sticky = True
 
         if self._vmm_dense_enabled:
-            d_sticky = (
-                int(self._vmm_dense_sticky_demand.numpy()[0]) if self._vmm_dense_sticky_demand is not None else 0
-            )
+            d_sticky = int(self._vmm_dense_sticky_demand.numpy()[0]) if self._vmm_dense_sticky_demand is not None else 0
             if d_sticky > self._vmm_dense_peak_demand:
                 self._vmm_dense_peak_demand = int(d_sticky)
             if self._vmm_mapped_dense_rows < self._articulation_constraint_max:
@@ -10659,7 +10658,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         fp = self._friction_patches
         return {
             "mf": _entry(self._vmm_mapped_mf_rows, self._vmm_mf_peak_demand, self._free_body_constraint_max),
-            "dense": _entry(self._vmm_mapped_dense_rows, self._vmm_dense_peak_demand, self._articulation_constraint_max),
+            "dense": _entry(
+                self._vmm_mapped_dense_rows, self._vmm_dense_peak_demand, self._articulation_constraint_max
+            ),
             "patch": _entry(
                 fp._active_capacity if fp is not None else 0,
                 fp._vmm_peak_demand if fp is not None else 0,
@@ -12243,7 +12244,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         fp_vmm_enabled = self._friction_patches is not None and self._friction_patches._vmm_enabled
         fp_vmm_partial = fp_vmm_enabled and self._friction_patches._active_capacity < self._friction_patches.capacity
         capturing = (
-            self._vmm_is_stream_capturing() if (self._vmm_mf_enabled or self._vmm_dense_enabled or fp_vmm_enabled) else False
+            self._vmm_is_stream_capturing()
+            if (self._vmm_mf_enabled or self._vmm_dense_enabled or fp_vmm_enabled)
+            else False
         )
         self._vmm_step_capturing = capturing
         if capturing and self._virtual_memory_growth == "sync":
@@ -15845,7 +15848,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         wp.launch(
             fill_contact_family_sort_keys,
             dim=count,
-            inputs=[self._vmm_step_contact_count(contacts), self._contact_path, self._contact_world, segment_count, count],
+            inputs=[
+                self._vmm_step_contact_count(contacts),
+                self._contact_path,
+                self._contact_world,
+                segment_count,
+                count,
+            ],
             outputs=[self._contact_sort_keys, self._contact_sort_values, self._contact_slot_scan_length],
             device=device,
         )
@@ -24537,7 +24546,9 @@ def _get_pgs_solve_mf_gs_kernel(
         # have no diagonal of their own.
         if friction_mode in ("bisection", "bisection_desaxce"):
             dense_friction_update = (
-                _DENSE_BISECTION_FRICTION_SOURCE.replace("__JY_STRIDE__", "jy_row_stride" if jy_world_row_major else str(D))
+                _DENSE_BISECTION_FRICTION_SOURCE.replace(
+                    "__JY_STRIDE__", "jy_row_stride" if jy_world_row_major else str(D)
+                )
                 .replace("__D__", str(D))
                 .replace("__DENSE_META_ROW_TYPE_BITS__", str(type_bits))
                 .replace("// __DENSE_DESAXCE_BIAS__", "")
@@ -24856,9 +24867,7 @@ def _get_pgs_solve_mf_gs_kernel(
         symmetric_iter_init = """
         const bool reverse_internal = sym_world && (global_iter & 1) != 0;
         const int first_dense_row = (reverse_internal && internal_end > 0) ? internal_end - 1 : 0;"""
-        symmetric_first_jy = (
-            f"\n            const long long first_jy_base = jy_world_base + {jy_stride_term.format(r='first_dense_row')};"
-        )
+        symmetric_first_jy = f"\n            const long long first_jy_base = jy_world_base + {jy_stride_term.format(r='first_dense_row')};"
 
     # Fast path for fixed_normal dense friction pairs: reuse pre_dJ/pre_dY for sibling T2 and skip the dead
     # T2 iteration. Legacy dense_friction_update still handles coupled modes, iter-0 eager_rebuild scans,
@@ -24965,7 +24974,7 @@ def _get_pgs_solve_mf_gs_kernel(
                     __syncwarp();
                     continue;
                 }}
-                long long sib_row_base = jy_world_base + {jy_stride_term.format(r='sib')};
+                long long sib_row_base = jy_world_base + {jy_stride_term.format(r="sib")};
                 float new_impulse = 0.0f;
                 float sib_new = 0.0f;
                 float sib_delta = -old_sib;
@@ -25028,7 +25037,7 @@ def _get_pgs_solve_mf_gs_kernel(
             }}
             const int next_dense_row = {dense_next_expr};
             if (!is_first_friction && next_dense_row < dense_main_end) {{
-                long long next_jy_base = jy_world_base + {jy_stride_term.format(r='next_dense_row')};
+                long long next_jy_base = jy_world_base + {jy_stride_term.format(r="next_dense_row")};
                 // __PREFETCH_NEXT_META__
 {dense_prefetch_next}
             }}
@@ -25044,7 +25053,7 @@ def _get_pgs_solve_mf_gs_kernel(
 {dense_consume}
             if (step_i + 1 < dense_main_end) {{
                 const int next_dense_row = {dense_next_plain_expr};
-                long long next_jy_base = jy_world_base + {jy_stride_term.format(r='next_dense_row')};
+                long long next_jy_base = jy_world_base + {jy_stride_term.format(r="next_dense_row")};
                 // __PREFETCH_NEXT_META__
 {dense_prefetch_next}
             }}

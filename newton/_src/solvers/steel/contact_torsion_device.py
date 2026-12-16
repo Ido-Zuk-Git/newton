@@ -1112,7 +1112,11 @@ class DeviceTorsionPreparation:
                 ),
                 int(patches),
                 s._friction_patches.current.owner if patches else self._dummy_owner,
-                s._vmm_step_contact_count(contacts),
+                (
+                    s._vmm_step_contact_count(contacts)
+                    if getattr(s, "_vmm_step_contact_count", None) is not None
+                    else contacts.rigid_contact_count
+                ),
                 w,
             ],
             device=device,

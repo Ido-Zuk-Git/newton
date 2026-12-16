@@ -1,4 +1,7 @@
-"""Tests for SolverSteel Stage 1 CUDA virtual-memory (VMM) MF 6-vector buffers."""
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for SolverSteel CUDA virtual-memory (VMM) buffers."""
 
 from __future__ import annotations
 

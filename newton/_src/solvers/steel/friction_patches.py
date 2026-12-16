@@ -1721,6 +1721,7 @@ def _fill_int64_sentinel(arr: wp.array[wp.int64], start: int, end: int):
     if i < end:
         arr[i] = wp.int64(0x7FFFFFFFFFFFFFFF)
 
+
 class _FrictionPatchState:
     """Own preallocated patch frames; never read device counters on the host unless VMM growth is active."""
 
@@ -1874,6 +1875,7 @@ class _FrictionPatchState:
         prev_fields = _CARRIED_HISTORY_FIELDS | _PREVIOUS_SCRATCH_FIELDS
 
         for frame, keep in ((self.current, None), (self.previous, prev_fields)):
+
             def _want(name: str, _keep=keep) -> bool:
                 return _keep is None or name in _keep
 

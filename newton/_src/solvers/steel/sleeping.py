@@ -308,7 +308,11 @@ class _SleepState:
         """Build conservative islands and propagate input wake events."""
         model = self.model
         device = model.device
-        cc = contact_count if contact_count is not None else (contacts.rigid_contact_count if contacts is not None else None)
+        cc = (
+            contact_count
+            if contact_count is not None
+            else (contacts.rigid_contact_count if contacts is not None else None)
+        )
         self.root_awake.zero_()
         self.root_veto.zero_()
         self.root_supported.zero_()
