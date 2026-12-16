@@ -2403,6 +2403,8 @@ class SolverSteel(SolverBase, CouplingInterface):
     use_parallel_streams = _ConstructionOption()
     double_buffer = _ConstructionOption()
     friction_anchor_beta = _ConstructionOption()
+    friction_history_compact = _ConstructionOption()
+    friction_locations_max = _ConstructionOption()
     reuse_kinematics = _ConstructionOption()
     contact_regularization = _ConstructionOption()
     velocity_iterations = _ConstructionOption()
@@ -2699,6 +2701,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         use_parallel_streams: bool = False,
         double_buffer: bool = False,
         friction_anchor_beta: float | None = None,
+        friction_history_compact: bool = False,
+        friction_locations_max: int | None = None,
         contact_regularization: float = 0.0,
         velocity_iterations: int = 0,
         velocity_drive_mode: Literal["freeze", "active"] = "freeze",
@@ -3056,6 +3060,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                 by body pair and geometry, independently of collision contact matching. A
                 one-anchor region has no torsional friction of its own. Call :meth:`reset`
                 after teleporting a body to discard its history.
+            friction_history_compact: Carry the friction-anchor history as a packed table of the
+                live friction locations (the carried fields only, in key order) instead of
+                mirroring the whole contact frame. While no record is dropped the carried history,
+                and so the solve, is unchanged; the history costs less memory and the per-step store
+                touches only the live records. Not supported with ``enable_sleeping``.
+            friction_locations_max: Size of that table in records (total over all worlds). ``None``
+                keeps one record per contact slot, so no live friction location is ever dropped; a
+                smaller budget shrinks the table, and records past it are dropped and counted (see
+                :meth:`friction_history_status`). Records are packed in key order and a pair's key
+                orders by its body indices, which are laid out world by world, so an overflowing
+                table drops the highest keys first: the last worlds lose their history before the
+                first, and the budget is global rather than per world. Requires
+                ``friction_history_compact``.
             contact_regularization: Dimensionless regularization ``g`` of penetrating
                 contact rows (``friction_mode="fixed_normal"`` only).
                 Each iteration moves a row's impulse toward the rigid solution
@@ -3719,6 +3736,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._bilateral_preelimination_include_mimics = bool(bilateral_preelimination_include_mimics)
         self._friction_anchor_beta = _finite_non_negative("friction_anchor_beta", friction_anchor_beta)
         self._friction_anchors_enabled = self._friction_anchor_beta > 0.0
+        self._friction_history_compact = bool(friction_history_compact)
+        self._friction_locations_max = None if friction_locations_max is None else int(friction_locations_max)
+        if self._friction_locations_max is not None and not self._friction_history_compact:
+            raise ValueError("friction_locations_max needs friction_history_compact=True")
+        if self._friction_history_compact and enable_sleeping and self._friction_anchors_enabled:
+            raise NotImplementedError(
+                "friction_history_compact does not support enable_sleeping with friction anchors yet"
+            )
         self._contact_regularization = _finite_non_negative("contact_regularization", contact_regularization)
         if self._contact_regularization > _MAX_CONTACT_REGULARIZATION:
             raise ValueError(
@@ -9464,6 +9489,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             max_contacts,
             self._friction_anchors_enabled,
             wp.zeros(max_contacts if self._friction_anchors_enabled else 1, dtype=wp.vec2, device=device),
+            compact=self._friction_history_compact,
+            history_max=self._friction_locations_max,
         )
         if self._contact_warmstart:
             # Previous step's first row of each (sorted) contact per row family, and its normal.
@@ -12314,6 +12341,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._contact_friction_position_iterations < 0:
             return 0
         return iterations - min(self._contact_friction_position_iterations, iterations)
+
+    def friction_history_status(self) -> dict[str, int]:
+        """Return the compact friction-history table size, its record high-water mark and the record-stores
+        dropped past it since construction; empty unless ``friction_history_compact`` is on with anchors.
+
+        Reads the counters back from the device, so it synchronizes; do not call it inside a captured step."""
+        patches = getattr(self, "_friction_patches", None)
+        if patches is None or not patches.view.enabled or not patches.compact:
+            return {}
+        return patches.history_status()
 
     def constraint_row_watermarks(self) -> dict[str, int]:
         """Return the row high-water marks accumulated since construction (``row_watermark`` only).
