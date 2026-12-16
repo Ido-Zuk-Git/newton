@@ -92,28 +92,33 @@ class TestSolverSteelVmm(unittest.TestCase):
             failed_once = {"hit": False}
 
             class _StubLib:
+                def __init__(self, op_log, target_op, hit_state):
+                    self._log = op_log
+                    self._fail_op = target_op
+                    self._failed_once = hit_state
+
                 def cuMemUnmap(self, ptr, size):
                     bid = int(ptr.value) // 0x1000000
-                    log.append((bid, "unmap"))
-                    if fail_op == "unmap" and bid == 1 and not failed_once["hit"]:
-                        failed_once["hit"] = True
+                    self._log.append((bid, "unmap"))
+                    if self._fail_op == "unmap" and bid == 1 and not self._failed_once["hit"]:
+                        self._failed_once["hit"] = True
                         return 700
                     return 0
 
                 def cuMemRelease(self, handle):
                     bid = int(handle.value)
-                    log.append((bid, "release"))
-                    if fail_op == "release" and bid == 1 and not failed_once["hit"]:
-                        failed_once["hit"] = True
+                    self._log.append((bid, "release"))
+                    if self._fail_op == "release" and bid == 1 and not self._failed_once["hit"]:
+                        self._failed_once["hit"] = True
                         return 701
                     return 0
 
                 def cuMemAddressFree(self, ptr, size):
                     bid = int(ptr.value) // 0x1000000
-                    log.append((bid, "free"))
+                    self._log.append((bid, "free"))
                     return 0
 
-            stub = _StubLib()
+            stub = _StubLib(log, fail_op, failed_once)
             bufs = []
             for idx in range(1, 5):
                 b = object.__new__(_vmm.CudaVmmBuffer)
@@ -715,14 +720,14 @@ class TestSolverSteelVmm(unittest.TestCase):
         model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
-        common = dict(
-            free_body_constraint_max=512,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            enable_sleeping=True,
-            sleep_quiet_time=0.02,
-            velocity_iterations=0,
-            warn_constraint_overflow=False,
-        )
+        common = {
+            "free_body_constraint_max": 512,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "enable_sleeping": True,
+            "sleep_quiet_time": 0.02,
+            "velocity_iterations": 0,
+            "warn_constraint_overflow": False,
+        }
         dense = SolverSteel(model, **common)
         vmm = SolverSteel(
             model,
@@ -761,14 +766,14 @@ class TestSolverSteelVmm(unittest.TestCase):
             model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
         )
         contacts = pipe.contacts()
-        common = dict(
-            articulation_constraint_max=256,
-            free_body_constraint_max=512,
-            friction_anchor_beta=0.2,
-            pinch_blocks=False,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            warn_constraint_overflow=False,
-        )
+        common = {
+            "articulation_constraint_max": 256,
+            "free_body_constraint_max": 512,
+            "friction_anchor_beta": 0.2,
+            "pinch_blocks": False,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
         dense = SolverSteel(model, **common)
         vmm = SolverSteel(
             model,
@@ -849,16 +854,14 @@ class TestSolverSteelVmm(unittest.TestCase):
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
-        from newton._src.solvers.steel._testing import kernel_overrides
-
-        common = dict(
-            articulation_constraint_max=256,
-            free_body_constraint_max=64,
-            enable_joint_limits=True,
-            pinch_blocks=False,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            warn_constraint_overflow=False,
-        )
+        common = {
+            "articulation_constraint_max": 256,
+            "free_body_constraint_max": 64,
+            "enable_joint_limits": True,
+            "pinch_blocks": False,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
         with kernel_overrides({"hinv_jt_kernel": "tiled"}):
             dense = SolverSteel(model, **common)
             vmm = SolverSteel(
@@ -946,14 +949,14 @@ class TestSolverSteelVmm(unittest.TestCase):
             model = builder.finalize(device="cuda:0")
             pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
             contacts = pipe.contacts()
-            common = dict(
-                articulation_constraint_max=512,
-                free_body_constraint_max=64,
-                contact_torsion_device=device_torsion,
-                pinch_blocks=False,
-                deterministic=wp.DeterministicMode.RUN_TO_RUN,
-                warn_constraint_overflow=False,
-            )
+            common = {
+                "articulation_constraint_max": 512,
+                "free_body_constraint_max": 64,
+                "contact_torsion_device": device_torsion,
+                "pinch_blocks": False,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+                "warn_constraint_overflow": False,
+            }
             dense = SolverSteel(model, **common)
             vmm = SolverSteel(
                 model, **common, virtual_memory_buffers=True, virtual_memory_growth="sync", virtual_memory_initial_rows=32
@@ -1092,12 +1095,12 @@ class TestSolverSteelVmm(unittest.TestCase):
             model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
         )
         contacts = pipe.contacts()
-        common = dict(
-            free_body_constraint_max=128,
-            friction_anchor_beta=0.2,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            warn_constraint_overflow=False,
-        )
+        common = {
+            "free_body_constraint_max": 128,
+            "friction_anchor_beta": 0.2,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
         dense = SolverSteel(model, **common)
         vmm = SolverSteel(
             model,
@@ -1157,13 +1160,13 @@ class TestSolverSteelVmm(unittest.TestCase):
             model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
         )
         contacts = pipe.contacts()
-        common = dict(
-            free_body_constraint_max=128,
-            friction_anchor_beta=0.2,
-            contact_warmstart=True,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            warn_constraint_overflow=False,
-        )
+        common = {
+            "free_body_constraint_max": 128,
+            "friction_anchor_beta": 0.2,
+            "contact_warmstart": True,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
         dense = SolverSteel(model, **common)
         vmm = SolverSteel(
             model,

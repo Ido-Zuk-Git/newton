@@ -1851,8 +1851,8 @@ class _FrictionPatchState:
         prev_fields = _CARRIED_HISTORY_FIELDS | _PREVIOUS_SCRATCH_FIELDS
 
         for frame, keep in ((self.current, None), (self.previous, prev_fields)):
-            def _want(name: str) -> bool:
-                return keep is None or name in keep
+            def _want(name: str, _keep=keep) -> bool:
+                return _keep is None or name in _keep
 
             if _want("keys"):
                 _add(frame, "keys", wp.int64, 8, mult=2, is_key=True)

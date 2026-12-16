@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import functools
 from collections.abc import Sequence
+from typing import ClassVar
 
 import warp as wp
 
@@ -19,11 +20,11 @@ _CU_MEM_ALLOC_GRANULARITY_MINIMUM = 0
 
 
 class _CUmemLocation(ctypes.Structure):
-    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+    _fields_: ClassVar[list[tuple[str, object]]] = [("type", ctypes.c_int), ("id", ctypes.c_int)]
 
 
 class _CUmemAllocFlags(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[list[tuple[str, object]]] = [
         ("compressionType", ctypes.c_ubyte),
         ("gpuDirectRDMACapable", ctypes.c_ubyte),
         ("usage", ctypes.c_ushort),
@@ -32,7 +33,7 @@ class _CUmemAllocFlags(ctypes.Structure):
 
 
 class _CUmemAllocationProp(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[list[tuple[str, object]]] = [
         ("type", ctypes.c_int),
         ("requestedHandleTypes", ctypes.c_int),
         ("location", _CUmemLocation),
@@ -42,7 +43,7 @@ class _CUmemAllocationProp(ctypes.Structure):
 
 
 class _CUmemAccessDesc(ctypes.Structure):
-    _fields_ = [("location", _CUmemLocation), ("flags", ctypes.c_int)]
+    _fields_: ClassVar[list[tuple[str, object]]] = [("location", _CUmemLocation), ("flags", ctypes.c_int)]
 
 
 @functools.lru_cache(maxsize=1)
