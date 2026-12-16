@@ -5808,22 +5808,86 @@ def allocate_mimic_slots(
     )
 
 
+# Mimic or joint-equality rows of one articulation whose coupling is counted.
+MIMIC_STAR_MIN_ROWS = 3
+# A row counts itself plus each other row of its articulation weighted by their cosine in the inverse mass metric, so a
+# group of fully coupled rows counts its rows, however the tree is authored. A row pairs its world's momentum sweeps
+# from this count on; below it the row is diagonally dominant, as a parallel gripper's linkage rows are.
+MIMIC_COUPLED_ROWS = wp.constant(2)
+# Count from which a row pairs them when its two strongest couplings cannot come from rows sharing one leader, as
+# along a chain of joint equalities (see SolverSteel._mimic_row_witnesses).
+MIMIC_DENSE_COUPLED_ROWS = wp.constant(6)
+# Fixed-point scale of the coupling weights; integer sums keep the world flags deterministic.
+MIMIC_COUPLING_SCALE = wp.constant(65536)
+
+
+@wp.func
+def _mimic_row_threshold(mimic_slot: wp.array[int], row_witness: wp.array2d[int], row: int) -> int:
+    """Return the coupling, without the row's own weight, from which an active row pairs its world's sweeps.
+
+    The dense count needs both witness rows active, so a partly enabled chain of equalities may pair its world.
+    """
+    witness0 = row_witness[row, 0]
+    if witness0 >= 0 and mimic_slot[witness0] >= 0 and mimic_slot[row_witness[row, 1]] >= 0:
+        return (MIMIC_DENSE_COUPLED_ROWS - 1) * MIMIC_COUPLING_SCALE
+    return (MIMIC_COUPLED_ROWS - 1) * MIMIC_COUPLING_SCALE
+
+
 @wp.kernel(enable_backward=False)
-def detect_active_mimic_stars(
+def compare_mimic_coupling_inputs(
+    source: wp.array[wp.int32],
+    source_word: wp.array[int],
+    member: wp.array[int],
+    previous: wp.array[wp.int32],
+    # outputs
+    changed: wp.array[int],
+):
+    """Mark the coupled articulations whose input words differ bitwise from those of their last count."""
+    i = wp.tid()
+    if source[source_word[i]] != previous[i]:
+        wp.atomic_max(changed, member[i], 1)
+
+
+@wp.kernel(enable_backward=False)
+def store_mimic_coupling_inputs(
+    source: wp.array[wp.int32],
+    source_word: wp.array[int],
+    member: wp.array[int],
+    recounted: wp.array[int],
+    # outputs
+    previous: wp.array[wp.int32],
+):
+    """Keep the input words of the recounted articulations for the next comparison."""
+    i = wp.tid()
+    if recounted[member[i]] != 0:
+        previous[i] = source[source_word[i]]
+
+
+@wp.kernel(enable_backward=False)
+def detect_coupled_mimic_rows(
     mimic_slot: wp.array[int],
-    mimic_dof0: wp.array[int],
-    mimic_dof1: wp.array[int],
+    pair_row0: wp.array[int],
+    pair_row1: wp.array[int],
+    pair_weight: wp.array[int],
+    row_witness: wp.array2d[int],
     mimic_world: wp.array[int],
     # outputs
-    dof_degree: wp.array[int],
+    row_coupling: wp.array[int],
     world_symmetric_momentum: wp.array[int],
 ):
-    """Mark every world whose active mimic or joint-equality rows give some DOF degree >= 3."""
-    k = wp.tid()
-    if mimic_slot[k] < 0:
+    """Mark every world where an active row's coupling over the active rows reaches its threshold."""
+    p = wp.tid()
+    row0 = pair_row0[p]
+    row1 = pair_row1[p]
+    if mimic_slot[row0] < 0 or mimic_slot[row1] < 0:
         return
-    if wp.atomic_add(dof_degree, mimic_dof0[k], 1) >= 2 or wp.atomic_add(dof_degree, mimic_dof1[k], 1) >= 2:
-        world_symmetric_momentum[mimic_world[k]] = 1
+    weight = pair_weight[p]
+    total0 = wp.atomic_add(row_coupling, row0, weight) + weight
+    total1 = wp.atomic_add(row_coupling, row1, weight) + weight
+    if total0 >= _mimic_row_threshold(mimic_slot, row_witness, row0) or total1 >= _mimic_row_threshold(
+        mimic_slot, row_witness, row1
+    ):
+        world_symmetric_momentum[mimic_world[row0]] = 1
 
 
 @wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)

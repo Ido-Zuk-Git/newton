@@ -7733,6 +7733,8 @@ def test_sparse_direct_sweep_joint_rows_match_the_serial_sweep(test, device):
                 )
                 np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
                 test.assertEqual(solver._symmetric_momentum, case == "star" and mode == "sweep_nesterov")
+                # The star's rows are diagonally dominant, so its world keeps per-sweep momentum after the steps.
+                test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0])
                 np.testing.assert_allclose(d_traj, traj, rtol=0.0, atol=5.0e-4)
                 test.assertLess(d_pen.max(), pen.max() + 1.0e-5)
                 if case.endswith("mimic") or case == "star":
@@ -8779,9 +8781,10 @@ def _limited_four_bar(device, worlds, heights):
 
 
 def _star_four_bar(device, worlds, heights, alternate=True):
-    """The landing four-bar with four flaps hinged on its base; flaps 1-3 mimic flap 0 (a mimic star, symmetric
-    Nesterov sweeps). ``alternate``: odd worlds mimic only flaps 1-2 (no star), so a packed warp holds both kinds (the
-    sparse direct solve needs the same mimic rows in every world)."""
+    """The landing four-bar with four flaps hinged on its base; flaps 1-3 mimic flap 0, which has a tenth of their
+    mass and inertia (a strongly coupled mimic star, symmetric Nesterov sweeps). ``alternate``: odd worlds mimic only
+    flaps 1-2 (no star), so a packed warp holds both kinds (the sparse direct solve needs the same mimic rows in every
+    world)."""
     builder = newton.ModelBuilder()
     for w in range(worlds):
         builder.begin_world()
@@ -8816,7 +8819,8 @@ def _star_four_bar(device, worlds, heights, alternate=True):
         )
         flaps = []
         for k in range(4):
-            flap = builder.add_link(mass=0.05, inertia=wp.mat33(np.eye(3) * 1.0e-4))
+            scale = 0.1 if k == 0 else 1.0
+            flap = builder.add_link(mass=0.05 * scale, inertia=wp.mat33(np.eye(3) * 1.0e-4 * scale))
             flaps.append(
                 builder.add_joint_revolute(
                     base,
