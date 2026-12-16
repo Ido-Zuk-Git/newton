@@ -9746,10 +9746,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     b2a = self._body_to_articulation.numpy()
                     is_fb = self._is_free_rigid.numpy() if self._is_free_rigid is not None else None
                     for b_idx in range(b2a.shape[0]):
-                        if is_fb is not None and is_fb[b_idx] != 0:
-                            continue
                         a_idx = int(b2a[b_idx])
                         if 0 <= a_idx < a2w.shape[0]:
+                            if is_fb is not None and a_idx < is_fb.shape[0] and is_fb[a_idx] != 0:
+                                continue
                             w_idx = int(a2w[a_idx])
                             if 0 <= w_idx < worlds:
                                 links_per_world[w_idx] += 1

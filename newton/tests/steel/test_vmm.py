@@ -666,8 +666,9 @@ class TestSolverSteelVmm(unittest.TestCase):
                 solver.step(s_ref0, s_ref1, ctrl, contacts, 1.0 / 240.0)
             wp.synchronize_stream(stream)
 
-            with wp.ScopedCapture(stream=stream) as cap:
-                solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+            with wp.ScopedStream(stream):
+                with wp.ScopedCapture(stream=stream) as cap:
+                    solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
             wp.capture_launch(cap.graph, stream=stream)
             wp.synchronize_stream(stream)
             np.testing.assert_array_equal(s1.body_q.numpy(), s_ref1.body_q.numpy())
