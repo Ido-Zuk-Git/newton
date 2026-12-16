@@ -32,7 +32,13 @@ from newton._src.solvers.steel.kernels import (
 from newton._src.solvers.steel.solver_steel import _get_joint_limit_warp_kernel, _use_resident_mfgs_metadata
 from newton.solvers import SolverBase, SolverSteel
 from newton.solvers.experimental.coupled import SolverCoupled
-from newton.tests.steel._fixtures import IGNORED_JOINT_LIMITS_WARNING, _build_four_bar, steel_mode_options
+from newton.tests.steel._fixtures import (
+    IGNORED_JOINT_LIMITS_WARNING,
+    _build_four_bar,
+    _trajectory,
+    _tree,
+    steel_mode_options,
+)
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -1178,13 +1184,20 @@ def test_dedicated_rows_hold_limit_through_impact(test, device):
 
 
 def test_fraction_zero_allocates_every_joint_row(test, device):
-    """Allocate both rows of every limited DOF regardless of its velocity when the fraction is zero."""
+    """Allocate both rows only for finitely limited DOFs when the activation fraction is zero."""
     for qd in (0.0, 0.5, -2.0):
         with test.subTest(qd=qd):
             slots, signs, count = _allocated_joint_velocity_slots(device, qd, fraction=0.0)
             test.assertEqual(slots, [0, 1])
             test.assertEqual(signs, [1.0, -1.0])
             test.assertEqual(count, 2)
+
+    for limit in (np.inf, np.nan):
+        with test.subTest(limit=limit):
+            slots, signs, count = _allocated_joint_velocity_slots(device, 0.5, fraction=0.0, qdot_max=limit)
+            test.assertEqual(slots, [-1, -1])
+            test.assertEqual(signs, [0.0, 0.0])
+            test.assertEqual(count, 0)
 
 
 def test_fraction_gates_static_joint_dof_to_zero_rows(test, device):
@@ -1342,6 +1355,14 @@ def test_rigid_velocity_limit_edits_follow_body_notifications(test, device):
     with test.assertRaisesRegex(ValueError, "velocity limits"):
         solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
 
+    # An infinite activation fraction turns the limits off, so a later finite limit is accepted and not enforced.
+    unbounded = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(unbounded, velocity_limit_activation_fraction=float("inf"))
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    _, qd = _step_free_boxes(unbounded, solver, 10)
+    np.testing.assert_allclose(qd[0, 0], 5.0, rtol=1.0e-5)
+
 
 def test_unnotified_finite_rigid_velocity_limit_flags_status_check(test, device):
     """Writing a first finite velocity limit without notification latches check_constraint_capacity() until reset."""
@@ -1398,6 +1419,84 @@ def test_unnotified_finite_rigid_velocity_limit_flags_status_check(test, device)
         wp.capture_launch(cap.graph)
         solver.check_constraint_capacity()
 
+    # Any reset clears the solver-wide flag, whatever its mask; a limit that is still there latches it again.
+    masked = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(masked)
+    state_0, state_1 = masked.state(), masked.state()
+    masked.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    solver.step(state_0, state_1, masked.control(), None, 1.0 / 60.0)
+    no_world = wp.zeros(masked.world_count + 1, dtype=wp.bool, device=device)
+    solver.reset(state_0, world_mask=no_world)
+    solver.check_constraint_capacity()
+    solver.step(state_0, state_1, masked.control(), None, 1.0 / 60.0)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
+
+    # An infinite activation fraction turns the limits off, so an unnotified finite limit is not flagged.
+    off = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(off, velocity_limit_activation_fraction=float("inf"))
+    off.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    state_0, state_1 = off.state(), off.state()
+    solver.step(state_0, state_1, off.control(), None, 1.0 / 60.0)
+    solver.check_constraint_capacity()
+
+
+def _kinematic_box_worlds(device, companion, *, second_world):
+    """A kinematic free box with unbounded limits, optionally with a ``"dynamic"`` or ``"link"`` companion."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(template)
+    unbounded = {
+        "steel:rigid_body_max_linear_velocity": np.inf,
+        "steel:rigid_body_max_angular_velocity": np.inf,
+    }
+    box = template.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), is_kinematic=True, custom_attributes=unbounded
+    )
+    template.add_shape_box(box, hx=0.1, hy=0.2, hz=0.3)
+    if companion == "dynamic":
+        other = template.add_body(
+            xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()), custom_attributes=unbounded
+        )
+        template.add_shape_box(other, hx=0.1, hy=0.1, hz=0.1)
+    elif companion == "link":
+        link = template.add_link(xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()))
+        template.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        template.add_articulation([template.add_joint_revolute(-1, link, axis=(0.0, 0.0, 1.0))])
+    if not second_world:
+        return template.finalize(device=device), box
+    first = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(first)
+    body = first.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), custom_attributes=unbounded)
+    first.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(builder)
+    builder.add_world(first)
+    builder.add_world(template)
+    return builder.finalize(device=device), first.body_count + box
+
+
+def test_kinematic_body_velocity_limit_edits_are_accepted(test, device):
+    """Accept a finite limit written on a kinematic free body, which has no velocity-limit rows."""
+    for companion, second_world in ((None, False), (None, True), ("dynamic", False), ("link", False)):
+        with test.subTest(companion=companion, second_world=second_world):
+            model, box = _kinematic_box_worlds(device, companion, second_world=second_world)
+            solver = SolverSteel(model)
+            test.assertFalse(solver._has_rigid_body_velocity_limits)
+            limits = model.steel.rigid_body_max_linear_velocity.numpy()
+            limits[box] = 0.5
+            model.steel.rigid_body_max_linear_velocity.assign(limits)
+            solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+            state_0, state_1 = model.state(), model.state()
+            solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
+            solver.check_constraint_capacity()
+
+
+def test_negative_infinite_activation_fraction_raises(test, device):
+    """Reject a negative infinite velocity_limit_activation_fraction; only positive inf turns the limits off."""
+    model = _free_boxes(device, [(0.5, 1.0)])
+    with test.assertRaisesRegex(ValueError, "velocity_limit_activation_fraction"):
+        SolverSteel(model, velocity_limit_activation_fraction=-np.inf)
+
 
 class TestSteelVelocityLimitActivationFraction(unittest.TestCase):
     pass
@@ -1441,6 +1540,8 @@ for _func in (
     test_one_finite_rigid_velocity_limit_adds_rows,
     test_rigid_velocity_limit_edits_follow_body_notifications,
     test_unnotified_finite_rigid_velocity_limit_flags_status_check,
+    test_kinematic_body_velocity_limit_edits_are_accepted,
+    test_negative_infinite_activation_fraction_raises,
 ):
     add_function_test(TestSteelVelocityLimitActivationFraction, _func.__name__, _func, devices=get_test_devices())
 
@@ -2310,13 +2411,11 @@ def test_drive_force_is_clamped_to_the_effort_limit(test, device):
 
 
 def test_passive_joint_damping_is_applied(test, device):
-    """Apply Model.joint_damping as a passive joint force."""
-    np.testing.assert_allclose(
-        _solver_trajectory(_build_slider_augmented_drives(device, damping=3.0), 120),
-        _reference_trajectory(120, damping=3.0),
-        rtol=1.0e-4,
-        atol=1.0e-5,
-    )
+    """Apply Model.joint_damping as a passive joint force; an explicit ``drive_stiffness_theta=1`` is bit-identical."""
+    model = _build_slider_augmented_drives(device, damping=3.0)
+    default = _solver_trajectory(model, 120)
+    np.testing.assert_allclose(default, _reference_trajectory(120, damping=3.0), rtol=1.0e-4, atol=1.0e-5)
+    np.testing.assert_array_equal(default, _solver_trajectory(model, 120, drive_stiffness_theta=1.0))
 
 
 def test_drive_stiffness_theta_matches_theta_reference(test, device):
@@ -2333,6 +2432,22 @@ def test_drive_stiffness_theta_matches_theta_reference(test, device):
             )
 
 
+def test_drive_stiffness_theta_in_the_parallel_tree(test, device):
+    """Weight the drive stiffness by theta in the parallel tree's drive pass bit for bit with the serial pass."""
+    model = _tree(device, 7, branched=True)
+    target_kd = model.joint_target_kd.numpy()
+    for theta in (0.0, 0.5, 1.0):
+        # Without drive damping a theta of 0 leaves a drive row with a zero diagonal, which stays in the row list.
+        for undamped in (False, True):
+            with test.subTest(theta=theta, undamped=undamped):
+                model.joint_target_kd.assign(np.zeros_like(target_kd) if undamped else target_kd)
+                solver, q, qd = _trajectory(model, drive_stiffness_theta=theta, parallel_tree=True)
+                test.assertIsNotNone(solver._tree_plan)
+                _, q_serial, qd_serial = _trajectory(model, drive_stiffness_theta=theta)
+                np.testing.assert_array_equal(q, q_serial)
+                np.testing.assert_array_equal(qd, qd_serial)
+
+
 def test_undamped_drive_matches_closed_form_discrete_response(test, device):
     """Follow the closed-form response of an undamped PD drive for every theta.
 
@@ -2340,7 +2455,7 @@ def test_undamped_drive_matches_closed_form_discrete_response(test, device):
     ``(x, v)`` by a matrix of determinant ``1 / c`` and trace ``(2 + (theta - 1) (w dt)^2) / c``, so
     ``x_n = r^n (x_0 cos(n phi) + b sin(n phi))`` with ``r = c^(-1/2)`` and ``cos(phi) = trace / (2 r)``:
     the amplitude decays by ``c^(-1/2)`` per step (backward Euler at ``theta = 1``) and stays constant
-    (symplectic Euler) at ``theta = 0``.
+    (symplectic Euler) at ``theta = 0``. The eigenvalues are complex here: ``w dt < 2 / (1 - theta)``.
     """
     steps = 360  # 3 s, 6.6 periods
     x0 = -TARGET_POS  # the slider starts at rest at q = 0
@@ -2358,14 +2473,6 @@ def test_undamped_drive_matches_closed_form_discrete_response(test, device):
             q = _solver_trajectory(model, steps, drive_stiffness_theta=theta)[:, 0]
             np.testing.assert_allclose(q, expected, rtol=0.0, atol=2.0e-5)
     test.assertLess((1.0 + w2dt2) ** (-steps / 2), 0.1, "backward Euler must visibly decay over the window")
-
-
-def test_default_drive_stiffness_theta_is_backward_euler(test, device):
-    """Keep backward Euler by default: the default and an explicit ``theta = 1`` step bit-identically."""
-    model = _build_slider_augmented_drives(device, damping=3.0)
-    default = _solver_trajectory(model, 120)
-    np.testing.assert_array_equal(default, _solver_trajectory(model, 120, drive_stiffness_theta=1.0))
-    np.testing.assert_allclose(default, _reference_trajectory(120, damping=3.0), rtol=1.0e-4, atol=1.0e-5)
 
 
 def test_passive_damping_with_changing_timestep(test, device, solve_mode="serial"):
@@ -2524,11 +2631,18 @@ for _name, _func in (
         "test_undamped_drive_matches_closed_form_discrete_response",
         test_undamped_drive_matches_closed_form_discrete_response,
     ),
-    ("test_default_drive_stiffness_theta_is_backward_euler", test_default_drive_stiffness_theta_is_backward_euler),
     ("test_near_singular_passive_damping", test_near_singular_passive_damping),
     ("test_passive_damping_with_changing_timestep", test_passive_damping_with_changing_timestep),
 ):
     add_function_test(TestSteelAugmentedDrives, _name, _func, devices=all_devices)
+
+
+add_function_test(
+    TestSteelAugmentedDrives,
+    "test_drive_stiffness_theta_in_the_parallel_tree",
+    test_drive_stiffness_theta_in_the_parallel_tree,
+    devices=devices,
+)
 
 
 add_function_test(
