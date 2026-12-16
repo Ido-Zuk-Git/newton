@@ -17,7 +17,10 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     """Pin the kernel and launch choices of every solver constructed in this context.
 
     A solver reads the overrides once at construction and keeps them. Tasks and threads that
-    inherit this context see the overrides; others do not. Keys: ``cholesky_kernel``, ``trisolve_kernel``,
+    inherit this context see the overrides; others do not. The articulated-body and loop-closure keys
+    (``mass_solve``, ``parallel_tree_ab_factor_max_articulations`` and the ``closure_*`` keys below) are also
+    :class:`~newton.solvers.SolverSteel` constructor options of the same name; where an override gives one, it
+    replaces the constructor argument. Keys: ``cholesky_kernel``, ``trisolve_kernel``,
     ``hinv_jt_kernel``, ``tile_threads``, ``serial_kernel_block_dim``,
     ``sparse_mass_matrix``, ``diagonal_mass``, ``propagation_tree_kernel``, ``mass_solve``
     (``"articulated_body"`` replaces the dense Cholesky factor, solve and ``H^-1 J^T`` of the dense articulation
