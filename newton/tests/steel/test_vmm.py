@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -1370,6 +1371,92 @@ class TestSolverSteelVmm(unittest.TestCase):
             wp.synchronize()
             np.testing.assert_array_equal(s_v0.body_q.numpy().view(np.uint32), s_d0.body_q.numpy().view(np.uint32))
             np.testing.assert_array_equal(s_v0.body_qd.numpy().view(np.uint32), s_d0.body_qd.numpy().view(np.uint32))
+        finally:
+            vmm.close()
+
+    def test_vmm_pinned_int32_compound_init_failure_retains_retry_owner(self) -> None:
+        """Compound cuEventCreate + cuMemFreeHost failure retains a reachable retry owner and frees exactly once."""
+        free_calls: list[int] = []
+        fail_free = {"count": 1}
+
+        class _StubLib:
+            def cuMemHostAlloc(self, ptr_ref, nbytes, flags):
+                ptr_ref._obj.value = 0x12340000
+                return 0
+
+            def cuEventCreate(self, ev_ref, flags):
+                return 2  # CUDA_ERROR_OUT_OF_MEMORY
+
+            def cuMemFreeHost(self, ptr):
+                free_calls.append(int(ptr.value))
+                if fail_free["count"] > 0:
+                    fail_free["count"] -= 1
+                    return 700
+                return 0
+
+        _vmm._PENDING_PINNED_FREES.clear()
+        with mock.patch.object(_vmm, "_load_libcuda", return_value=_StubLib()):
+            with self.assertRaises(RuntimeError):
+                _vmm.CudaPinnedInt32(1, self.device)
+        # First free failed during __init__; owner must remain pending.
+        self.assertEqual(len(_vmm._PENDING_PINNED_FREES), 1)
+        self.assertEqual(free_calls, [0x12340000])
+        # Retry drains pending owner and frees exactly once; second drain is a no-op.
+        self.assertEqual(_vmm.drain_pending_pinned_frees(), 0)
+        self.assertEqual(free_calls, [0x12340000, 0x12340000])
+        self.assertEqual(_vmm.drain_pending_pinned_frees(), 0)
+        self.assertEqual(len(free_calls), 2)
+
+    def test_vmm_grow_failure_preserves_sticky_demand_for_retry(self) -> None:
+        """Failed grow_virtual_memory preserves sticky demand (including partial cross-pool success) so retry succeeds."""
+        tmpl = newton.ModelBuilder()
+        for k in range(10):
+            b = tmpl.add_body(xform=wp.transform((0.35 * k, 0.0, 0.05), wp.quat_identity()))
+            tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+        tmpl.add_ground_plane()
+        builder = newton.ModelBuilder()
+        builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
+        model = builder.finalize(device="cuda:0")
+        newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        vmm = SolverSteel(
+            model,
+            free_body_constraint_max=128,
+            friction_anchor_beta=0.2,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="next_step",
+            virtual_memory_initial_rows=32,
+            virtual_memory_row_block=32,
+        )
+        try:
+            # Seed sticky demand on both MF and patch pools above initial capacities.
+            vmm._vmm_mf_sticky_demand.fill_(96)
+            vmm._vmm_patch_sticky_demand.fill_(100000)
+            gen0 = vmm.vmm_mapping_generation
+            orig_ensure = vmm.ensure_virtual_memory_rows
+            patch_fail = {"once": True}
+
+            def _flaky_ensure(*, mf_rows=None, dense_rows=None, patch_capacity=None, full=False):
+                if patch_capacity is not None and patch_fail["once"]:
+                    patch_fail["once"] = False
+                    raise RuntimeError("simulated patch OOM")
+                return orig_ensure(mf_rows=mf_rows, dense_rows=dense_rows, patch_capacity=patch_capacity, full=full)
+
+            with mock.patch.object(vmm, "ensure_virtual_memory_rows", side_effect=_flaky_ensure):
+                with self.assertRaises(RuntimeError):
+                    vmm.grow_virtual_memory(margin_factor=1.0)
+            # MF succeeded (generation bumped, MF sticky cleared), patch failed (patch sticky preserved!).
+            self.assertGreater(vmm.vmm_mapping_generation, gen0)
+            self.assertGreaterEqual(vmm.virtual_memory_stats()["mapped_mf_rows"], 96)
+            self.assertEqual(int(vmm._vmm_mf_sticky_demand.numpy()[0]), 0)
+            self.assertEqual(int(vmm._vmm_patch_sticky_demand.numpy()[0]), 100000)
+
+            # Retry now succeeds for the patch pool without needing another truncated step.
+            gen1 = vmm.vmm_mapping_generation
+            self.assertTrue(vmm.grow_virtual_memory(margin_factor=1.0))
+            self.assertGreater(vmm.vmm_mapping_generation, gen1)
+            self.assertGreaterEqual(vmm.virtual_memory_stats()["patch_active_capacity"], 100000)
+            self.assertEqual(int(vmm._vmm_patch_sticky_demand.numpy()[0]), 0)
         finally:
             vmm.close()
 

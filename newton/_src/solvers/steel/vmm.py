@@ -448,6 +448,21 @@ class CudaVmmBufferGroup:
             raise first_err
 
 
+_PENDING_PINNED_FREES: list[tuple[object, wp.Device, ctypes.c_void_p]] = []
+
+
+def drain_pending_pinned_frees() -> int:
+    """Retry freeing any pinned host allocations whose cleanup failed during construction; returns remaining count."""
+    remaining: list[tuple[object, wp.Device, ctypes.c_void_p]] = []
+    for lib, device, ptr in _PENDING_PINNED_FREES:
+        with wp.ScopedDevice(device):
+            rc = lib.cuMemFreeHost(ptr)
+        if rc != 0:
+            remaining.append((lib, device, ptr))
+    _PENDING_PINNED_FREES[:] = remaining
+    return len(_PENDING_PINNED_FREES)
+
+
 class CudaPinnedInt32:
     """Pinned host int32 buffer for low-latency D2H demand readback without NumPy/Warp allocation."""
 
@@ -469,8 +484,13 @@ class CudaPinnedInt32:
             # CU_EVENT_DISABLE_TIMING = 0x2 for minimal overhead.
             rc = self._lib.cuEventCreate(ctypes.byref(self._event), ctypes.c_uint(0x2))
             if rc != 0:
-                self._lib.cuMemFreeHost(self._ptr)
-                self._ptr = ctypes.c_void_p(0)
+                rc_free = self._lib.cuMemFreeHost(self._ptr)
+                if rc_free == 0:
+                    self._ptr = ctypes.c_void_p(0)
+                else:
+                    # Retain a reachable retry owner if both event creation and host free fail.
+                    _PENDING_PINNED_FREES.append((self._lib, self.device, self._ptr))
+                    self._ptr = ctypes.c_void_p(0)
                 _cu_check(rc, "cuEventCreate")
         self._arr = (ctypes.c_int32 * self.count).from_address(int(self._ptr.value))
 

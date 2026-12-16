@@ -10049,7 +10049,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             if demand > self._vmm_mapped_mf_rows:
                 mf_target = min(self._free_body_constraint_max, int(math.ceil(demand * margin_factor)))
-                self._vmm_mf_sticky_demand.zero_()
         fp = self._friction_patches
         if (
             fp is not None
@@ -10064,11 +10063,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             if p_demand > fp._active_capacity:
                 patch_target = min(fp.capacity, int(math.ceil(p_demand * margin_factor)))
-                self._vmm_patch_sticky_demand.zero_()
         if mf_target is None and patch_target is None:
             return False
-        self.ensure_virtual_memory_rows(mf_rows=mf_target, patch_capacity=patch_target)
-        return True
+        grew = False
+        if mf_target is not None:
+            self.ensure_virtual_memory_rows(mf_rows=mf_target)
+            # Clear sticky demand only after growth succeeds so failed allocation can be retried.
+            self._vmm_mf_sticky_demand.zero_()
+            grew = True
+        if patch_target is not None:
+            self.ensure_virtual_memory_rows(patch_capacity=patch_target)
+            self._vmm_patch_sticky_demand.zero_()
+            grew = True
+        return grew
 
     def acknowledge_virtual_memory_overflow(self) -> bool:
         """Return and clear the sticky VMM truncation flags (independent of growth)."""
