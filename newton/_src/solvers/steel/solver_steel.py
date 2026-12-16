@@ -3562,6 +3562,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 closure rows, and the closure forces in
                 :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` use each row's direction. Other values
                 raise :class:`ValueError`. Construction-only.
+            virtual_memory_buffers: Opt-in on-demand CUDA virtual memory backing (2 MiB physical chunks) for large
+                matrix-free 6-vector row arrays, dense world Jacobian/response arrays, and friction-patch arrays.
+                Off by default; falls back cleanly to dense allocation when unsupported or below minimum size.
+            virtual_memory_growth: Growth policy when ``virtual_memory_buffers=True``: ``"sync"`` (default) grows
+                synchronously before materializing rows with zero rejected steps (requires
+                ``ensure_virtual_memory_rows(full=True)`` before CUDA stream capture); ``"next_step"`` clamps
+                without host synchronization during :meth:`step` (capture-compatible under standard CUDA graphs)
+                and grows on explicit :meth:`grow_virtual_memory` calls between steps.
+            virtual_memory_initial_rows: Optional initial mapped row count per world for VMM-backed row buffers.
+            virtual_memory_row_block: Row-count alignment granularity for VMM-backed row buffer growth.
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a

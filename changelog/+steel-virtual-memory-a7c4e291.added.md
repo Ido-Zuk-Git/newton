@@ -1,0 +1,1 @@
+Add opt-in CUDA virtual memory backing (``SolverSteel(virtual_memory_buffers=True)``) for matrix-free row buffers, dense world Jacobian/response buffers, and friction-patch buffers, with both synchronous (``"sync"``) and capture-compatible (``"next_step"``) growth policies.
