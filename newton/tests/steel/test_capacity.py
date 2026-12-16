@@ -1821,9 +1821,16 @@ def test_dense_row_offsets_do_not_wrap_at_large_world_counts(test, device):
             declarations += [d for d in found if d not in declarations]
 
         row = rows - 3
-        rows_by_name = {"i": row, "sib": row + 1, "parent_idx": row, "i_t1": row + 1, "i_t2": row + 2}
+        rows_by_name = {
+            "i": row,
+            "sib": row + 1,
+            "parent_idx": row,
+            "i_t1": row + 1,
+            "i_t2": row + 2,
+            "next_dense_row": row + 1,
+        }
         lines = [
-            "const int i = row, sib = row + 1, parent_idx = row, i_t1 = row + 1, i_t2 = row + 2;",
+            "const int i = row, sib = row + 1, parent_idx = row, i_t1 = row + 1, i_t2 = row + 2, next_dense_row = row + 1;",
             f"{base[0]} jy_world_base = {base[1]};",
             'static_assert(sizeof(jy_world_base) == sizeof(long long), "jy_world_base formed in 32 bits");',
             "out.data[0] = jy_world_base;",

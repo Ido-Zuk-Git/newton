@@ -22678,15 +22678,19 @@ def _get_pgs_solve_mf_gs_kernel(
     else:
         has_limits = "true" if fuse_vel_limits else ""
     if (inner_momentum or split_clamp) and has_limits:
+        unroll_dofs = "#pragma unroll\n            " if ELEMS_PER_LANE <= 4 else ""
         clamp_snapshot = f"""
         bool clamped = false;
         float before_limits[{ELEMS_PER_LANE}];
         if ({has_limits}) {{
-            for (int d = lane; d < {D}; d += 32) before_limits[d / 32] = s_v[d];
+            {unroll_dofs}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                const int d = lane + j * {L};
+                if (d < {D}) before_limits[j] = s_v[d];
+            }}
             __syncwarp();
         }}"""
         clamp_marker = "clamped = true;"
-        local_update = "previous_velocity[d / 32] += change; projected_limit = true;"
+        local_update = "previous_velocity[j] += change; projected_limit = true;"
         split_update = """const int dof = world_dof_indices.data[dof_map_base + d];
                 if (dof >= 0 && split_previous_velocity.data) split_previous_velocity.data[dof] += change;"""
         update = local_update if inner_momentum else split_update
@@ -22694,8 +22698,10 @@ def _get_pgs_solve_mf_gs_kernel(
             update = f"if ({inner_guard}) {{ {local_update} }} else {{ {split_update} }}"
         clamp_adjustment = f"""
         if (clamped) {{
-            for (int d = lane; d < {D}; d += 32) {{
-                const float change = s_v[d] - before_limits[d / 32];
+            {unroll_dofs}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                const int d = lane + j * {L};
+                if (d >= {D}) continue;
+                const float change = s_v[d] - before_limits[j];
                 {update}
             }}
         }}"""
@@ -23067,7 +23073,7 @@ def _get_pgs_solve_mf_gs_kernel(
                     new_impulse = pair.x * scale;
                     float sib_delta = pair.y * scale - s_lam_dense[sib];
                     __syncwarp();
-                    s_lam_dense[sib] = pair.y * scale;
+                    if (lane == 0) s_lam_dense[sib] = pair.y * scale;
                     if (sib_delta != 0.0f) {{
                         iteration_changed = 1;
                         for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[sib_row_base + d] * sib_delta;
@@ -23087,8 +23093,50 @@ def _get_pgs_solve_mf_gs_kernel(
             .replace("The first tangent row solves both tangents", "The first rolling row solves both rolling rows")
         )
         assert dense_rolling_update.count("parent_idx + 4") == 1 and "parent_idx + 3" in dense_rolling_update
+    # Unified free-body lane registers hold one endpoint per lane (0..5 for A, 6..11 for B), so they require at
+    # least 12 lanes per world; narrower packed warps (L = 8) keep separate A/B registers for _split_free_body_lanes.
+    unified_mf_lanes = L >= _MFGS_FREE_BODY_ROW_LANES
     if friction_mode == "fixed_normal":
-        mf_friction_update = """                int sib = mf_par + 2;
+        if unified_mf_lanes:
+            mf_friction_update = """                int sib = mf_par + 2;
+                int sib_mf6 = mf6_base + sib * 6;
+                float2 pair = make_float2(0.0f, 0.0f);
+                float sib_MiJt = 0.0f;
+                bool sib_mijt_loaded = false;
+                // Zero load gives a zero disk; avoid the unused tangent reductions.
+                if (radius > 0.0f) {
+                    float sibling_residual = 0.0f;
+                    float cross = 0.0f;
+                    if (mf_dof >= 0) {
+                        const float sib_J = (lane < 6 ? mf_J_a.data : mf_J_b.data)[sib_mf6 + mf_comp];
+                        sib_MiJt = (lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data)[sib_mf6 + mf_comp];
+                        sib_mijt_loaded = true;
+                        sibling_residual = sib_J * s_v[mf_dof + mf_comp];
+                        cross = cur_J * sib_MiJt;
+                    }
+                    const int4 sib_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + sib * 4]);
+                    sibling_residual = warp_sum(sibling_residual) + __int_as_float(sib_meta.z);
+                    cross = warp_sum(cross);
+                    float inv_sib = __int_as_float(sib_meta.y);
+                    pair = friction_pair_candidate(mf_diag > 0.0f ? 1.0f / mf_diag : 0.0f, cross,
+                        inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, residual, sibling_residual, old_impulse,
+                        s_lam_mf[sib], radius, omega);
+                }
+                float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
+                float scale = mag > radius ? radius / mag : 1.0f;
+                new_impulse = pair.x * scale;
+                float sib_delta = pair.y * scale - s_lam_mf[sib];
+                __syncwarp();
+                if (lane == 0) s_lam_mf[sib] = pair.y * scale;
+                if (sib_delta != 0.0f) {
+                    iteration_changed = 1;
+                    if (mf_dof >= 0) {
+                        if (!sib_mijt_loaded) sib_MiJt = (lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data)[sib_mf6 + mf_comp];
+                        s_v[mf_dof + mf_comp] += sib_MiJt * sib_delta;
+                    }
+                }"""
+        else:
+            mf_friction_update = """                int sib = mf_par + 2;
                 int sib_mf6 = mf6_base + sib * 6;
                 float2 pair = make_float2(0.0f, 0.0f);
                 // Zero load gives a zero disk; avoid the unused tangent reductions.
@@ -23103,9 +23151,10 @@ def _get_pgs_solve_mf_gs_kernel(
                         sibling_residual = mf_J_b.data[sib_mf6 + lane - 6] * s_v[dof_b + lane - 6];
                         cross = cur_Jb * mf_MiJt_b.data[sib_mf6 + lane - 6];
                     }
-                    sibling_residual = warp_sum(sibling_residual) + __int_as_float(mf_meta.data[off_meta + sib * 4 + 2]);
+                    const int4 sib_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + sib * 4]);
+                    sibling_residual = warp_sum(sibling_residual) + __int_as_float(sib_meta.z);
                     cross = warp_sum(cross);
-                    float inv_sib = __int_as_float(mf_meta.data[off_meta + sib * 4 + 1]);
+                    float inv_sib = __int_as_float(sib_meta.y);
                     pair = friction_pair_candidate(mf_diag > 0.0f ? 1.0f / mf_diag : 0.0f, cross,
                         inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, residual, sibling_residual, old_impulse,
                         s_lam_mf[sib], radius, omega);
@@ -23115,7 +23164,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 new_impulse = pair.x * scale;
                 float sib_delta = pair.y * scale - s_lam_mf[sib];
                 __syncwarp();
-                s_lam_mf[sib] = pair.y * scale;
+                if (lane == 0) s_lam_mf[sib] = pair.y * scale;
                 if (sib_delta != 0.0f) {
                     iteration_changed = 1;
                     if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += mf_MiJt_a.data[sib_mf6 + lane] * sib_delta;
@@ -23205,10 +23254,6 @@ def _get_pgs_solve_mf_gs_kernel(
     bool affine_pending = false;
     bool rebuild_each_sweep = false;
     bool eager_rebuild = true;
-    float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
-    float* mom_prev_m = mom_prev_d + {M_D};
-    float* mom_e_d = mom_prev_m + {M_MF};
-    float* mom_e_m = mom_e_d + {M_D};
 """
         declarations, update = warp_momentum(
             True,
@@ -23253,6 +23298,24 @@ def _get_pgs_solve_mf_gs_kernel(
             virtual_lanes=G,
         )
         momentum_init += declarations
+        if ELEMS_PER_LANE <= 4:
+            # Fixed-trip unrolled velocity loops keep previous_velocity in registers instead of local stack.
+            vel_loop = f"for (int i = lane, j = 0; i < {D}; i += {L}, ++j)"
+            update = _replace_once(
+                update,
+                f"{vel_loop} moved |= s_v[i] != previous_velocity[j];",
+                f"#pragma unroll\n            for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{\n"
+                f"                const int i = lane + j * {L};\n"
+                f"                if (i < {D}) moved |= s_v[i] != previous_velocity[j];\n"
+                f"            }}",
+            )
+            update = _replace_once(
+                update,
+                f"{vel_loop} {{",
+                f"#pragma unroll\n            for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{\n"
+                f"                const int i = lane + j * {L};\n"
+                f"                if (i >= {D}) continue;",
+            )
         # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
         # coefficients are already in registers. One row spanning more than a warp makes the dense pass worth deferring.
         if D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH:
@@ -23273,8 +23336,11 @@ def _get_pgs_solve_mf_gs_kernel(
         # The retained dense matrix and entry impulses determine the whole velocity
         # while no stateless clamp has acted. Round once, including on fast-spinning bodies.
         # When deferring, shift the velocity history by the rebuild correction so only sweep motion is extrapolated.
+        unroll_mom = "#pragma unroll\n                " if ELEMS_PER_LANE <= 4 else ""
         dense_rebuild = f"""
-                for (int d = lane; d < {D}; d += 32) {{
+                {unroll_mom}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                    const int d = lane + j * {L};
+                    if (d >= {D}) continue;
                     const int dof = world_dof_indices.data[dof_map_base + d];
                     if (dof < 0) continue;
                     double v = v_out.data[dof];
@@ -23283,7 +23349,7 @@ def _get_pgs_solve_mf_gs_kernel(
                         v += Y_world.data[jy_world_base + i * {D} + d] * e;
                     }}
                     const float rebuilt = (float)v;
-                    {{track}}if (!eager_rebuild) previous_velocity[d / 32] = rebuilt - (s_v[d] - previous_velocity[d / 32]);
+                    {{track}}if (!eager_rebuild) previous_velocity[j] = rebuilt - (s_v[d] - previous_velocity[j]);
                     s_v[d] = rebuilt;
                 }}
                 __syncwarp();
@@ -23305,8 +23371,10 @@ def _get_pgs_solve_mf_gs_kernel(
         reapply_mixed = f"""
                 // Advance the mixed velocity from its stored row increments when rounding
                 // erased an increment or exceeded the last projected correction.
-                for (int d = lane; d < {D}; d += 32) {{
-                    float v = previous_velocity[d / 32];
+                {unroll_mom}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                    const int d = lane + j * {L};
+                    if (d >= {D}) continue;
+                    float v = previous_velocity[j];
                     for (int i = 0; i < m_dense; ++i) {{
                         const float e = mom_e_d[i];
                         if (e != 0.0f) v += Y_world.data[jy_world_base + i * {D} + d] * e;
@@ -23341,11 +23409,17 @@ def _get_pgs_solve_mf_gs_kernel(
             const int mom_iter = sym_world ? (iter >> 1) : iter;
             const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
             if (pair_step) {{
+                float* const mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
+                float* const mom_prev_m = mom_prev_d + {M_D};
+                float* const mom_e_d = mom_prev_m + {M_MF};
+                float* const mom_e_m = mom_e_d + {M_D};
                 if (!eager_rebuild && mom_iter > 0 && dense_affine && !rebuild_each_sweep) {{
                     float scale = 0.0f, change = 0.0f;
-                    for (int d = lane; d < {D}; d += 32) {{
+                    {unroll_mom}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                        const int d = lane + j * {L};
+                        if (d >= {D}) continue;
                         scale = fmaxf(scale, fabsf(s_v[d]));
-                        change = fmaxf(change, fabsf(s_v[d] - previous_velocity[d / 32]));
+                        change = fmaxf(change, fabsf(s_v[d] - previous_velocity[j]));
                     }}
                     for (int o = 16; o; o >>= 1) {{
                         scale = fmaxf(scale, __shfl_xor_sync(MASK, scale, o));
@@ -23373,14 +23447,20 @@ def _get_pgs_solve_mf_gs_kernel(
         else:
             momentum_sweep = f"""
         if ({inner_guard}) {{
+            float* const mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
+            float* const mom_prev_m = mom_prev_d + {M_D};
+            float* const mom_e_d = mom_prev_m + {M_MF};
+            float* const mom_e_m = mom_e_d + {M_D};
             // A sweep that moved no velocity by more than float32 epsilon times the world's largest one is taken to be
             // at the rounding floor; from there every sweep starts from the rebuilt velocity, so the velocity carries at
             // most one sweep's rounding away from the impulses.
             if (!eager_rebuild && iter > 0 && m_mf == 0 && !rebuild_each_sweep && !__any_sync(MASK, projected_limit)) {{
                 float scale = 0.0f, change = 0.0f;
-                for (int d = lane; d < {D}; d += 32) {{
+                {unroll_mom}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                    const int d = lane + j * {L};
+                    if (d >= {D}) continue;
                     scale = fmaxf(scale, fabsf(s_v[d]));
-                    change = fmaxf(change, fabsf(s_v[d] - previous_velocity[d / 32]));
+                    change = fmaxf(change, fabsf(s_v[d] - previous_velocity[j]));
                 }}
                 for (int o = 16; o; o >>= 1) {{
                     scale = fmaxf(scale, __shfl_xor_sync(MASK, scale, o));
@@ -23407,10 +23487,6 @@ def _get_pgs_solve_mf_gs_kernel(
             }}
         }}"""
     symmetric_prologue = symmetric_iter_init = symmetric_first_jy = ""
-    dense_loop_open = "for (int i = 0; i < dense_main_end; i++) {"
-    dense_next_open = (
-        f"if (i + 1 < dense_main_end) {{\n                long long next_jy_base = jy_world_base + (i + 1) * {D};"
-    )
     if symmetric_momentum:
         row_type_r = f"(s_meta_dense[r] & {type_mask})" if shared_metadata else "world_row_type.data[off_dense + r]"
         symmetric_prologue = f"""
@@ -23432,15 +23508,247 @@ def _get_pgs_solve_mf_gs_kernel(
         const bool reverse_internal = sym_world && (global_iter & 1) != 0;
         const int first_dense_row = (reverse_internal && internal_end > 0) ? internal_end - 1 : 0;"""
         symmetric_first_jy = f"\n            const long long first_jy_base = jy_world_base + first_dense_row * {D};"
-        dense_loop_open = (
-            "for (int step_i = 0; step_i < dense_main_end; step_i++) {\n"
-            "            const int i = (reverse_internal && step_i < internal_end) ? (internal_end - 1 - step_i) : step_i;"
+
+    # Fast path for fixed_normal dense friction pairs: reuse pre_dJ/pre_dY for sibling T2 and skip the dead
+    # T2 iteration. Legacy dense_friction_update still handles coupled modes, iter-0 eager_rebuild scans,
+    # and a trailing T1 row truncated at dense_main_end.
+    dense_sib_prefetch = lanes(
+        "                    if ({d} < " + str(D) + ") { pre_dJ_{k} = J_world.data[sib_row_base + {d}]; "
+        "pre_dY_{k} = Y_world.data[sib_row_base + {d}]; }"
+    )
+    dense_sib_prefetch_y = lanes(
+        "                    if ({d} < " + str(D) + ") pre_dY_{k} = Y_world.data[sib_row_base + {d}];"
+    )
+    dense_fused_pair_dots_full = lanes(
+        "                    if ({d} < " + str(D) + ") { const float sv = s_v[{d}]; my_sum{acc} += cur_dJ_{k} * sv; "
+        "sibling_residual{acc} += pre_dJ_{k} * sv; cross{acc} += cur_dJ_{k} * pre_dY_{k}; }"
+    )
+    dense_fused_pair_dots_cached = lanes(
+        "                    if ({d} < " + str(D) + ") { const float sv = s_v[{d}]; my_sum{acc} += cur_dJ_{k} * sv; "
+        "sibling_residual{acc} += pre_dJ_{k} * sv; }"
+    )
+    dense_sib_v_update = lanes("                        if ({d} < " + str(D) + ") s_v[{d}] += pre_dY_{k} * sib_delta;")
+    dense_prefetch_next_block = (
+        f"                if (next_dense_row < dense_main_end) {{\n"
+        f"                    long long next_jy_base = jy_world_base + next_dense_row * {D};\n"
+        f"                    // __PREFETCH_NEXT_META__\n"
+        f"{dense_prefetch_next}\n"
+        f"                }}"
+    )
+    # Defer the pair fast-path on iter 0 only when the eager_rebuild support scan must inspect every dense row.
+    dense_first_sweep_scan_guard = (
+        f" && !(iter == 0 && m_dense > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild)"
+        if (inner_momentum and D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH)
+        else ""
+    )
+    if pair_cache:
+        dense_fused_pair_solve = f"""                    const int pair_slot = s_pair_slot[i];
+                    float my_sum = 0.0f;
+                    float sibling_residual = 0.0f;
+                    float2 pair;
+                    if (pair_slot >= 0) {{
+{dense_fused_pair_dots_cached}
+                        float residual = warp_sum(my_sum) + s_rhs_dense[i];
+                        sibling_residual = warp_sum(sibling_residual) + s_rhs_dense[sib];
+                        pair = friction_pair_solve(s_pair_op[0][pair_slot], s_pair_op[1][pair_slot],
+                            s_pair_op[2][pair_slot], s_pair_op[3][pair_slot], s_pair_op[4][pair_slot],
+                            residual, sibling_residual, old_impulse, old_sib, radius, omega);
+                    }} else {{
+                        float cross = 0.0f;
+{dense_fused_pair_dots_full}
+                        float residual = warp_sum(my_sum) + s_rhs_dense[i];
+                        sibling_residual = warp_sum(sibling_residual) + s_rhs_dense[sib];
+                        cross = warp_sum(cross);
+                        pair = friction_pair_candidate(s_diag_dense[i], cross, s_diag_dense[sib],
+                            residual, sibling_residual, old_impulse, old_sib, radius, omega);
+                    }}"""
+    else:
+        dense_fused_pair_solve = f"""                    float my_sum = 0.0f;
+                    float sibling_residual = 0.0f;
+                    float cross = 0.0f;
+{dense_fused_pair_dots_full}
+                    float residual = warp_sum(my_sum) + s_rhs_dense[i];
+                    sibling_residual = warp_sum(sibling_residual) + s_rhs_dense[sib];
+                    cross = warp_sum(cross);
+                    float2 pair = friction_pair_candidate(s_diag_dense[i], cross, s_diag_dense[sib],
+                        residual, sibling_residual, old_impulse, old_sib, radius, omega);"""
+
+    dense_friction_pair_fastpath = ""
+    if friction_mode == "fixed_normal":
+        phase_skip_pair = (
+            f"""                if (contact_rows == 0) {{
+{dense_prefetch_next_block}
+                    continue;
+                }}
+"""
+            if row_phases
+            else ""
         )
-        dense_next_open = (
-            "if (step_i + 1 < dense_main_end) {\n"
-            "                const int next_dense_row = (reverse_internal && step_i + 1 < internal_end) ? (internal_end - 2 - step_i) : (step_i + 1);\n"
-            f"                long long next_jy_base = jy_world_base + next_dense_row * {D};"
+        dense_friction_pair_fastpath = f"""            if (is_first_friction) {{
+{phase_skip_pair}                if (global_iter < friction_start_iteration) {{
+                    if (lane == 0) {{
+                        s_lam_dense[i] = 0.0f;
+                        s_lam_dense[i + 1] = 0.0f;
+                    }}
+{dense_prefetch_next_block}
+                    __syncwarp();
+                    continue;
+                }}
+                const int sib = i + 1;
+                float lambda_n = s_lam_dense[parent_idx];
+                for (int patch_row = ((s_meta_dense[parent_idx] >> {type_bits}) - 1);
+                     patch_row >= 0 && patch_row != parent_idx;
+                     patch_row = ((s_meta_dense[patch_row] >> {type_bits}) - 1))
+                    lambda_n += s_lam_dense[patch_row];
+                float radius = fmaxf(s_mu_dense[i] * lambda_n, 0.0f);
+                float old_impulse = s_lam_dense[i];
+                float old_sib = s_lam_dense[sib];
+                if (radius == 0.0f && old_impulse == 0.0f && old_sib == 0.0f) {{
+{dense_prefetch_next_block}
+                    // Every lane has read this pair's old impulses before any lane overwrites them.
+                    __syncwarp();
+                    if (lane == 0) {{
+                        s_lam_dense[i] = 0.0f;
+                        s_lam_dense[sib] = 0.0f;
+                    }}
+                    __syncwarp();
+                    continue;
+                }}
+                long long sib_row_base = jy_world_base + sib * {D};
+                float new_impulse = 0.0f;
+                float sib_new = 0.0f;
+                float sib_delta = -old_sib;
+                if (radius > 0.0f) {{
+{dense_sib_prefetch}
+{dense_fused_pair_solve}
+                    float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
+                    float scale = mag > radius ? radius / mag : 1.0f;
+                    new_impulse = pair.x * scale;
+                    sib_new = pair.y * scale;
+                    sib_delta = pair.y * scale - old_sib;
+                }} else {{
+                    if (old_sib != 0.0f) {{
+{dense_sib_prefetch_y}
+                    }}
+                }}
+                float delta_impulse = new_impulse - old_impulse;
+                __syncwarp();
+                if (lane == 0) {{
+                    s_lam_dense[i] = new_impulse;
+                    s_lam_dense[sib] = sib_new;
+                }}
+                if (sib_delta != 0.0f) {{
+                    iteration_changed = 1;
+{dense_sib_v_update}
+                }}
+{dense_prefetch_next_block}
+                if (delta_impulse != 0.0f) {{
+                    iteration_changed = 1;
+{dense_v_update}
+                }}
+                __syncwarp();
+                continue;
+            }}"""
+
+    dense_i_expr = (
+        "(reverse_internal && step_i < internal_end) ? (internal_end - 1 - step_i) : step_i"
+        if symmetric_momentum
+        else "step_i"
+    )
+    if friction_mode == "fixed_normal":
+        dense_next_expr = (
+            "(reverse_internal && step_next < internal_end) ? (internal_end - 1 - step_next) : step_next"
+            if symmetric_momentum
+            else "step_next"
         )
+        dense_loop_header = f"""        for (int step_i = 0, step_next = 0; step_i < dense_main_end; step_i = step_next) {{
+            const int i = {dense_i_expr};
+{dense_consume}
+            int row_type = s_meta_dense[i] & {type_mask};
+            step_next = step_i + 1;
+            int parent_idx = -1;
+            bool is_first_friction = false;
+            if (row_type == {friction_type}) {{
+                parent_idx = (s_meta_dense[i] >> {type_bits}) - 1;
+                if (i == parent_idx + 1 && i + 1 < dense_main_end{dense_first_sweep_scan_guard}) {{
+                    is_first_friction = true;
+                    step_next = step_i + 2;
+                }}
+            }}
+            const int next_dense_row = {dense_next_expr};
+            if (!is_first_friction && next_dense_row < dense_main_end) {{
+                long long next_jy_base = jy_world_base + next_dense_row * {D};
+                // __PREFETCH_NEXT_META__
+{dense_prefetch_next}
+            }}
+{dense_friction_pair_fastpath}"""
+    else:
+        dense_next_plain_expr = (
+            "(reverse_internal && step_i + 1 < internal_end) ? (internal_end - 2 - step_i) : (step_i + 1)"
+            if symmetric_momentum
+            else "step_i + 1"
+        )
+        dense_loop_header = f"""        for (int step_i = 0; step_i < dense_main_end; step_i++) {{
+            const int i = {dense_i_expr};
+{dense_consume}
+            if (step_i + 1 < dense_main_end) {{
+                const int next_dense_row = {dense_next_plain_expr};
+                long long next_jy_base = jy_world_base + next_dense_row * {D};
+                // __PREFETCH_NEXT_META__
+{dense_prefetch_next}
+            }}
+
+            int row_type = s_meta_dense[i] & {type_mask};"""
+    if unified_mf_lanes:
+        mf_pipe_decl = """        const int mf_comp = lane < 6 ? lane : lane - 6;
+        int4 pre_meta;
+        float pre_J = 0.0f, pre_MiJt = 0.0f;"""
+        mf_prefetch_init = """            const int pre_dof = lane < 6 ? (pre_meta.x >> 16) : (lane < 12 ? ((pre_meta.x << 16) >> 16) : -1);
+            if (pre_dof >= 0) {
+                pre_J = (lane < 6 ? mf_J_a.data : mf_J_b.data)[mf6_base + mf_comp];
+                pre_MiJt = (lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data)[mf6_base + mf_comp];
+            }"""
+        mf_consume = """            float cur_J = pre_J;
+            float cur_MiJt = pre_MiJt;
+            const float cur_Ja = cur_J;
+            const float cur_Jb = cur_J;"""
+        mf_prefetch_next = """                const int pre_dof = lane < 6 ? (pre_meta.x >> 16) : (lane < 12 ? ((pre_meta.x << 16) >> 16) : -1);
+                if (pre_dof >= 0) {
+                    pre_J = (lane < 6 ? mf_J_a.data : mf_J_b.data)[next_mf6 + mf_comp];
+                    pre_MiJt = (lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data)[next_mf6 + mf_comp];
+                }"""
+        mf_dof_decl = "\n            const int mf_dof = lane < 6 ? dof_a : (lane < 12 ? dof_b : -1);"
+        mf_dot = "            if (mf_dof >= 0) my_sum = cur_J * s_v[mf_dof + mf_comp];"
+        mf_v_update = "                if (mf_dof >= 0) s_v[mf_dof + mf_comp] += cur_MiJt * delta_impulse;"
+    else:
+        mf_pipe_decl = """        int4 pre_meta;
+        float pre_Ja = 0.0f, pre_Jb = 0.0f;
+        float pre_MiJta = 0.0f, pre_MiJtb = 0.0f;"""
+        mf_prefetch_init = """            if (lane < 6) {
+                pre_Ja = mf_J_a.data[mf6_base + lane];
+                pre_MiJta = mf_MiJt_a.data[mf6_base + lane];
+            }
+            if (lane >= 6 && lane < 12) {
+                pre_Jb = mf_J_b.data[mf6_base + lane - 6];
+                pre_MiJtb = mf_MiJt_b.data[mf6_base + lane - 6];
+            }"""
+        mf_consume = """            float cur_Ja = pre_Ja;
+            float cur_Jb = pre_Jb;
+            float cur_MiJta = pre_MiJta;
+            float cur_MiJtb = pre_MiJtb;"""
+        mf_prefetch_next = """                if (lane < 6) {
+                    pre_Ja = mf_J_a.data[next_mf6 + lane];
+                    pre_MiJta = mf_MiJt_a.data[next_mf6 + lane];
+                }
+                if (lane >= 6 && lane < 12) {
+                    pre_Jb = mf_J_b.data[next_mf6 + lane - 6];
+                    pre_MiJtb = mf_MiJt_b.data[next_mf6 + lane - 6];
+                }"""
+        mf_dof_decl = ""
+        mf_dot = """            if (lane < 6 && dof_a >= 0) my_sum = cur_Ja * s_v[dof_a + lane];
+            if (lane >= 6 && lane < 12 && dof_b >= 0) my_sum = cur_Jb * s_v[dof_b + lane - 6];"""
+        mf_v_update = """                if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += cur_MiJta * delta_impulse;
+                if (lane >= 6 && lane < 12 && dof_b >= 0) s_v[dof_b + lane - 6] += cur_MiJtb * delta_impulse;"""
     if stateless_velocity_limits:
         mf_velocity_limit_update = """            float delta_impulse = residual < 0.0f ? -residual * mf_diag : 0.0f;
             if (lane == 0) s_lam_mf[i] = delta_impulse;"""
@@ -23510,29 +23818,24 @@ def _get_pgs_solve_mf_gs_kernel(
 {pair_cache_build}{symmetric_prologue}
 {velocity_limit_range}
 {torsion_link_build}
-{dense_pipe_decl}
 {momentum_init}
     for (int iter = 0; iter < iterations; iter++) {{
         const int global_iter = iteration_offset + iter;
         int iteration_changed = 0;
 {momentum_sweep}{symmetric_iter_init}
         // Dense rows, prefetching the response of the next row.
+        {{
+{dense_pipe_decl}
         if (dense_main_end > 0) {{{symmetric_first_jy}
 {dense_prefetch_init}
         }}
-        {dense_loop_open}
-{dense_consume}
-            {dense_next_open}
-{dense_prefetch_next}
-            }}
-
-            int row_type = s_meta_dense[i] & {type_mask};
+{dense_loop_header}
             {torsion_skip}
             if (row_type == {int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)}) continue;
             if (freeze_drive_rows != 0 && row_type == {int(PGS_CONSTRAINT_TYPE_JOINT_TARGET)}) continue;
 {dense_phase_filter}
             if ((row_type == {int(PGS_CONSTRAINT_TYPE_FRICTION)} || row_type == {int(PGS_CONSTRAINT_TYPE_CONTACT_ROLLING)}) && global_iter < friction_start_iteration) {{
-                s_lam_dense[i] = 0.0f;
+                if (lane == 0) s_lam_dense[i] = 0.0f;
                 __syncwarp();
                 continue;
             }}
@@ -23562,61 +23865,46 @@ def _get_pgs_solve_mf_gs_kernel(
             float delta_impulse = new_impulse - old_impulse;
             // Every lane has read this row's old impulse before any lane overwrites it.
             __syncwarp();
-            s_lam_dense[i] = new_impulse;
+            if (lane == 0) s_lam_dense[i] = new_impulse;
             if (delta_impulse != 0.0f) {{
                 iteration_changed = 1;
 {dense_v_update}
             }}
             __syncwarp();
         }}
+        }}
 
         // Free-body contact and friction rows, prefetching the next row.
-        int4 pre_meta;
-        float pre_Ja = 0.0f, pre_Jb = 0.0f;
-        float pre_MiJta = 0.0f, pre_MiJtb = 0.0f;
+        {{
+{mf_pipe_decl}
         if (mf_main_end > 0) {{
             pre_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta]);
-            if (lane < 6) {{
-                pre_Ja = mf_J_a.data[mf6_base + lane];
-                pre_MiJta = mf_MiJt_a.data[mf6_base + lane];
-            }}
-            if (lane >= 6 && lane < 12) {{
-                pre_Jb = mf_J_b.data[mf6_base + lane - 6];
-                pre_MiJtb = mf_MiJt_b.data[mf6_base + lane - 6];
-            }}
+{mf_prefetch_init}
         }}
 {mf_angular_load_decl}
         for (int i = 0, next_i = 0; i < mf_main_end; i = next_i) {{
             int4 meta = pre_meta;
-            float cur_Ja = pre_Ja;
-            float cur_Jb = pre_Jb;
-            float cur_MiJta = pre_MiJta;
-            float cur_MiJtb = pre_MiJtb;
+{mf_consume}
             // The first row of a friction pair also solves the second, so the sweep steps over it.
             next_i = i + 1;
             if ((meta.w & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && i == (meta.w >> {MF_META_ROW_TYPE_BITS}) + 1) next_i = i + 2;
             if (next_i < mf_main_end) {{
                 int next_mf6 = mf6_base + next_i * 6;
                 pre_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + next_i * 4]);
-                if (lane < 6) {{
-                    pre_Ja = mf_J_a.data[next_mf6 + lane];
-                    pre_MiJta = mf_MiJt_a.data[next_mf6 + lane];
-                }}
-                if (lane >= 6 && lane < 12) {{
-                    pre_Jb = mf_J_b.data[next_mf6 + lane - 6];
-                    pre_MiJtb = mf_MiJt_b.data[next_mf6 + lane - 6];
-                }}
+{mf_prefetch_next}
             }}
 
             int dof_a = meta.x >> 16;
-            int dof_b = (meta.x << 16) >> 16;
+            int dof_b = (meta.x << 16) >> 16;{mf_dof_decl}
             float mf_diag = __int_as_float(meta.y);
             int packed_tp = meta.w;
             int mf_rt = packed_tp & {MF_META_ROW_TYPE_MASK};
             int mf_par = packed_tp >> {MF_META_ROW_TYPE_BITS};
             if (mf_rt == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && global_iter < friction_start_iteration) {{
-                s_lam_mf[i] = 0.0f;
-                if (next_i == i + 2) s_lam_mf[i + 1] = 0.0f;
+                if (lane == 0) {{
+                    s_lam_mf[i] = 0.0f;
+                    if (next_i == i + 2) s_lam_mf[i + 1] = 0.0f;
+                }}
                 __syncwarp();
                 continue;
             }}
@@ -23625,8 +23913,7 @@ def _get_pgs_solve_mf_gs_kernel(
 {mf_friction_radius}{mf_angular_radius}
 
             float my_sum = 0.0f;
-            if (lane < 6 && dof_a >= 0) my_sum = cur_Ja * s_v[dof_a + lane];
-            if (lane >= 6 && lane < 12 && dof_b >= 0) my_sum = cur_Jb * s_v[dof_b + lane - 6];
+{mf_dot}
             float jv = warp_sum(my_sum);
 
             float residual = jv + __int_as_float(meta.z);
@@ -23644,13 +23931,13 @@ def _get_pgs_solve_mf_gs_kernel(
             }}{mf_angular_update}
             float delta_impulse = new_impulse - old_impulse;
             __syncwarp();
-            s_lam_mf[i] = new_impulse;
+            if (lane == 0) s_lam_mf[i] = new_impulse;
             if (delta_impulse != 0.0f) {{
                 iteration_changed = 1;
-                if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += cur_MiJta * delta_impulse;
-                if (lane >= 6 && lane < 12 && dof_b >= 0) s_v[dof_b + lane - 6] += cur_MiJtb * delta_impulse;
+{mf_v_update}
             }}
             __syncwarp();
+        }}
         }}
 
 {torsion_sweep}
@@ -23761,6 +24048,10 @@ def _get_pgs_solve_mf_gs_kernel(
         if "s_meta_dense" in snippet:
             raise RuntimeError("streaming the dense row metadata left a reference to the shared array")
         snippet = _prefetch_streamed_dense_metadata(snippet, symmetric_momentum=symmetric_momentum)
+    else:
+        snippet = re.sub(r"[ \t]*// __PREFETCH_NEXT_META__\n", "", snippet)
+    if inner_momentum and ELEMS_PER_LANE <= 4 and any(f"previous_velocity[d / {s}]" in snippet for s in (32, L)):
+        raise RuntimeError("strided previous_velocity index defeats register-resident velocity history")
     if row_cache:
         # Every later row type or parent read comes from the compact shared copy.
         snippet = re.sub(r"world_row_type\.data\[off_dense \+ ([^\]]+)\]", r"s_row_type[\1]", snippet)
@@ -24061,7 +24352,6 @@ def _skip_leading_factored_rows(snippet: str, D: int, *, symmetric_momentum: boo
     connect = int(PGS_CONSTRAINT_TYPE_CONNECT)
     friction = int(PGS_CONSTRAINT_TYPE_FRICTION)
     marker = "// Dense rows, prefetching the response of the next row."
-    loop = "        for (int i = 0; i < dense_main_end; i++) {"
     head = "    for (int iter = 0; iter < iterations; iter++) {"
     end_marker = "// Free-body contact and friction rows, prefetching the next row."
     for fragment in (marker, head, end_marker):
@@ -24077,9 +24367,23 @@ def _skip_leading_factored_rows(snippet: str, D: int, *, symmetric_momentum: boo
     region = region.replace(type_line, type_line + f"\n            if (row_type == {connect}) continue;", 1)
     if symmetric_momentum:
         return snippet[:start] + region + snippet[end:]
-    if region.count(loop) != 1:
-        raise RuntimeError(f"unexpected MF-GS dense loop shape for skip_factored_rows: {loop.strip()!r}")
-    region = region.replace(loop, "        for (int i = dense_begin; i < dense_main_end; i++) {", 1)
+    for loop_old, loop_new in (
+        (
+            "        for (int step_i = 0, step_next = 0; step_i < dense_main_end; step_i = step_next) {",
+            "        for (int step_i = dense_begin, step_next = dense_begin; step_i < dense_main_end; step_i = step_next) {",
+        ),
+        (
+            "        for (int step_i = 0; step_i < dense_main_end; step_i++) {",
+            "        for (int step_i = dense_begin; step_i < dense_main_end; step_i++) {",
+        ),
+    ):
+        if loop_old in region:
+            if region.count(loop_old) != 1:
+                raise RuntimeError(f"unexpected MF-GS dense loop shape for skip_factored_rows: {loop_old.strip()!r}")
+            region = region.replace(loop_old, loop_new, 1)
+            break
+    else:
+        raise RuntimeError("unexpected MF-GS dense loop shape for skip_factored_rows")
     region = region.replace("        if (dense_main_end > 0) {", "        if (dense_main_end > dense_begin) {", 1)
     first = f"(long long)dense_begin * {D} + lane"
     region = region.replace("J_world.data[jy_world_base + lane", f"J_world.data[jy_world_base + {first}")
@@ -24389,7 +24693,7 @@ def _split_free_body_lanes(body: str, L: int) -> str:
 
 
 def _prefetch_streamed_dense_metadata(snippet: str, *, symmetric_momentum: bool = False) -> str:
-    """Load row i+1's streamed metadata with its prefetched J and Y rows in the MF-GS dense sweep.
+    """Load the next visited row's streamed metadata with its prefetched J and Y rows in the MF-GS dense sweep.
 
     The dense rows form a serial chain, so each row otherwise waits on these global loads.
     """
@@ -24413,23 +24717,28 @@ def _prefetch_streamed_dense_metadata(snippet: str, *, symmetric_momentum: bool 
         return source[:line_end] + text + source[line_end:]
 
     first_row = "first_dense_row" if symmetric_momentum else "0"
-    loop_header = (
-        "        for (int step_i = 0; step_i < dense_main_end; step_i++) {"
-        if symmetric_momentum
-        else "        for (int i = 0; i < dense_main_end; i++) {"
-    )
-    next_row = "next_dense_row" if symmetric_momentum else "i + 1"
     start = snippet.index("// Dense rows, prefetching the response of the next row.")
     end = snippet.index("// Free-body contact and friction rows, prefetching the next row.")
     sweep = snippet[start:end]
     sweep = after_line(sweep, "        if (dense_main_end > 0) {", loads(first_row, " " * 12))
+    loop_hdr = (
+        "        for (int step_i = 0, step_next = 0; step_i < dense_main_end; step_i = step_next) {"
+        if "for (int step_i = 0, step_next = 0; step_i < dense_main_end; step_i = step_next) {" in sweep
+        else "        for (int step_i = 0; step_i < dense_main_end; step_i++) {"
+    )
     sweep = after_line(
         sweep,
-        loop_header,
+        loop_hdr,
         "            const int cur_row_type = pre_row_type, cur_row_parent = pre_row_parent;\n"
         "            const float cur_diag = pre_diag, cur_rhs = pre_rhs, cur_row_w = pre_row_w;\n",
     )
-    sweep = after_line(sweep, "long long next_jy_base = ", loads(next_row, " " * 16))
+    expected_markers = sweep.count("long long next_jy_base = ")
+    found_markers = sweep.count("// __PREFETCH_NEXT_META__\n")
+    if found_markers == 0 or found_markers != expected_markers:
+        raise RuntimeError(
+            f"expected {expected_markers} // __PREFETCH_NEXT_META__ markers in dense sweep, found {found_markers}"
+        )
+    sweep = re.sub(r"([ \t]*)// __PREFETCH_NEXT_META__\n", lambda m: loads("next_dense_row", m.group(1)), sweep)
     for source, register in (
         ("world_row_type.data[off_dense + i]", "cur_row_type"),
         ("world_row_parent.data[off_dense + i]", "cur_row_parent"),
