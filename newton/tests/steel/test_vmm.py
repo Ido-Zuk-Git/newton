@@ -1138,6 +1138,145 @@ class TestSolverSteelVmm(unittest.TestCase):
         finally:
             vmm.close()
 
+    def test_vmm_captured_policy_b_overflow_cascade_recapture_and_parity(self) -> None:
+        """Captured Policy B VMM clamps patches + MF safely under memcheck, latches overflow, regrows, recaptures, and matches dense."""
+        # 2048 worlds x 10 boxes/world (~81,920 contacts > 65,536 initial patch cap; >32 MF rows/world).
+        tmpl = newton.ModelBuilder()
+        for k in range(10):
+            b = tmpl.add_body(xform=wp.transform((0.35 * k, 0.0, 0.05), wp.quat_identity()))
+            tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+        tmpl.add_ground_plane()
+        builder = newton.ModelBuilder()
+        builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
+        model = builder.finalize(device="cuda:0")
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        contacts = pipe.contacts()
+        common = dict(
+            free_body_constraint_max=128,
+            friction_anchor_beta=0.2,
+            contact_warmstart=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
+        dense = SolverSteel(model, **common)
+        vmm = SolverSteel(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="next_step",
+            virtual_memory_initial_rows=32,
+            virtual_memory_row_block=32,
+        )
+        try:
+            st0 = vmm.virtual_memory_stats()
+            self.assertTrue(st0["patch_vmm_enabled"])
+            self.assertEqual(st0["patch_active_capacity"], 65536)
+            self.assertEqual(st0["mapped_mf_rows"], 32)
+            gen0 = vmm.vmm_mapping_generation
+
+            s_d0, s_d1 = model.state(), model.state()
+            s_v0, s_v1 = model.state(), model.state()
+            ctrl = model.control()
+            newton.eval_fk(model, s_d0.joint_q, s_d0.joint_qd, s_d0)
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            pipe.collide(s_d0, contacts)
+            raw_before = int(contacts.rigid_contact_count.numpy()[0])
+            self.assertGreater(raw_before, 65536)
+
+            # Capture partially mapped Policy B graph (must succeed without pre-mapping to full).
+            with wp.ScopedCapture(device="cuda:0") as cap1:
+                vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap1.graph)
+            wp.synchronize()
+
+            # Raw caller contact count must remain unmutated.
+            self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), raw_before)
+            # Overflow flags + distinct VMM_PATCH cause must latch across worlds.
+            self.assertTrue(bool(np.all(vmm.constraint_overflow.numpy()[: model.world_count])))
+            st1 = vmm.virtual_memory_stats()
+            self.assertTrue(st1["sticky_overflow_patch"])
+            self.assertGreater(st1["sticky_demand_patch"], 65536)
+            # Warm-start previous slots in dropped tail [65536, raw_before) must all be -1.
+            self.assertTrue(bool(np.all(vmm._ws_prev_dense_slot.numpy()[65536:raw_before] == -1)))
+            self.assertTrue(bool(np.all(vmm._ws_prev_mf_slot.numpy()[65536:raw_before] == -1)))
+            self.assertTrue(bool(np.all(vmm._ws_prev_propagation_slot.numpy()[65536:raw_before] == -1)))
+
+            # Regrow on host (may iterate if patch growth exposes MF demand), verify generation increments.
+            grew = vmm.grow_virtual_memory(margin_factor=1.25)
+            self.assertTrue(grew)
+            self.assertGreater(vmm.vmm_mapping_generation, gen0)
+            self.assertGreater(vmm.virtual_memory_stats()["patch_active_capacity"], 65536)
+            # Explicit overflow acknowledgment remains True independently of growth.
+            self.assertTrue(vmm.acknowledge_virtual_memory_overflow())
+            self.assertFalse(vmm.acknowledge_virtual_memory_overflow())
+
+            # Clean reset of both arms and recapture at grown capacity -> exact uint32 parity.
+            newton.eval_fk(model, s_d0.joint_q, s_d0.joint_qd, s_d0)
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            dense.reset(s_d0)
+            vmm.reset(s_v0)
+            pipe.collide(s_d0, contacts)
+            # Ensure MF also fits after full contact prefix is visible.
+            vmm.ensure_virtual_memory_rows(mf_rows=128)
+            with wp.ScopedCapture(device="cuda:0") as cap2:
+                vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            dense.step(s_d0, s_d1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap2.graph)
+            wp.synchronize()
+            self.assertFalse(bool(np.any(vmm.constraint_overflow.numpy())))
+            np.testing.assert_array_equal(s_v1.body_q.numpy().view(np.uint32), s_d1.body_q.numpy().view(np.uint32))
+            np.testing.assert_array_equal(s_v1.body_qd.numpy().view(np.uint32), s_d1.body_qd.numpy().view(np.uint32))
+        finally:
+            vmm.close()
+
+    def test_vmm_captured_policy_b_sleeping_contact_f_tail_zeroed(self) -> None:
+        """Captured Policy B with sleeping zeroes both published CONTACT_F and persistent force history in dropped tail."""
+        tmpl = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(tmpl)
+        for k in range(10):
+            b = tmpl.add_body(xform=wp.transform((0.35 * k, 0.0, 0.05), wp.quat_identity()))
+            tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+        tmpl.add_ground_plane()
+        builder = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(builder)
+        builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
+        model = builder.finalize(device="cuda:0")
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        contacts = pipe.contacts()
+        vmm = SolverSteel(
+            model,
+            free_body_constraint_max=128,
+            friction_anchor_beta=0.2,
+            enable_sleeping=True,
+            sleep_skip_constraints=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="next_step",
+            virtual_memory_initial_rows=32,
+            virtual_memory_row_block=32,
+        )
+        try:
+            s0, s1, ctrl = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+            pipe.collide(s0, contacts)
+            raw_n = int(contacts.rigid_contact_count.numpy()[0])
+            self.assertGreater(raw_n, 65536)
+            obs = vmm.observables(contact_f=True)
+            # Poison tail of contact_f and persistent sleeping force history before replay.
+            obs.contact_f.fill_(wp.spatial_vector(99.0, 99.0, 99.0, 0.0, 0.0, 0.0))
+            vmm._sleeping.contact_force_history.fill_(wp.vec3(77.0, 77.0, 77.0))
+            with wp.ScopedCapture(device="cuda:0") as cap:
+                vmm.step(s0, s1, ctrl, contacts, 1.0 / 240.0, observables=obs)
+            wp.capture_launch(cap.graph)
+            wp.synchronize()
+            cf = obs.contact_f.numpy()[65536:raw_n]
+            hist = vmm._sleeping.contact_force_history.numpy()[65536:raw_n]
+            np.testing.assert_array_equal(cf, np.zeros_like(cf))
+            np.testing.assert_array_equal(hist, np.zeros_like(hist))
+        finally:
+            vmm.close()
+
 
 if __name__ == "__main__":
     unittest.main()
