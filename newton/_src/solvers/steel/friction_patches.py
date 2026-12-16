@@ -1716,7 +1716,19 @@ def _fill_int64_sentinel(arr: wp.array[wp.int64], start: int, end: int):
 class _FrictionPatchState:
     """Own preallocated patch frames; never read device counters on the host unless VMM growth is active."""
 
-    def __init__(self, model, capacity, enabled, phi, compact=False, history_max=None, *, virtual_memory: bool = False):
+    def __init__(
+        self,
+        model,
+        capacity,
+        enabled,
+        phi,
+        compact=False,
+        history_max=None,
+        *,
+        virtual_memory: bool = False,
+        initial_capacity: int | None = None,
+        world_count: int = 1,
+    ):
         self.view = FrictionPatches()
         self.view.enabled = int(enabled)
         self.capacity = capacity
@@ -1742,6 +1754,9 @@ class _FrictionPatchState:
         self._vmm_key_bufs: list[tuple[_vmm.CudaVmmBuffer, int]] = []
         self._vmm_pinned_count: _vmm.CudaPinnedInt32 | None = None
         self._vmm_block = 65536
+        self._vmm_initial_capacity = initial_capacity
+        self._vmm_world_count = max(int(world_count), 1)
+        self._vmm_peak_demand = 0
         self._history_snapshot = None
 
         if self._vmm_enabled:
@@ -1889,7 +1904,12 @@ class _FrictionPatchState:
         self._vmm_group = _vmm.CudaVmmBufferGroup(device, entries)
         self._vmm_pinned_count = _vmm.CudaPinnedInt32(1, device)
         self._active_capacity = 0
-        init_cap = min(capacity, self._vmm_block)
+        block = self._vmm_block
+        if self._vmm_initial_capacity is not None:
+            raw_init = max(block, int(self._vmm_initial_capacity))
+        else:
+            raw_init = max(block, min(capacity // 2, 128 * self._vmm_world_count))
+        init_cap = min(capacity, ((raw_init + block - 1) // block) * block)
         self.ensure_capacity(init_cap)
         self._clean_from = wp.full(1, self._active_capacity, dtype=int, device=device)
 
@@ -2095,6 +2115,8 @@ class _FrictionPatchState:
                     "before CUDA stream capture."
                 )
             n_contacts = self._vmm_pinned_count.read_from_device(contacts.rigid_contact_count)[0]
+            if n_contacts > self._vmm_peak_demand:
+                self._vmm_peak_demand = int(n_contacts)
             if n_contacts > self._active_capacity:
                 self.ensure_capacity(n_contacts)
         cc = contact_count if contact_count is not None else contacts.rigid_contact_count

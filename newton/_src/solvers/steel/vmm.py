@@ -85,15 +85,24 @@ def _cu_check(status: int, op: str) -> None:
 
 
 def is_stream_capturing(stream: wp.Stream) -> bool:
-    """Return True if ``stream`` (or its device) is under Warp or external CUDA stream capture."""
-    if stream.is_capturing or stream.device.is_capturing:
-        return True
+    """Return True if ``stream`` is under Warp or external CUDA stream capture; reject indeterminate/invalidated capture."""
+    if not stream.device.is_cuda:
+        return False
     lib = _load_libcuda()
     if lib is None:
-        return False
+        raise RuntimeError("CUDA driver library unavailable to query stream capture status.")
     status = ctypes.c_int(0)
     rc = lib.cuStreamIsCapturing(ctypes.c_void_p(stream.cuda_stream), ctypes.byref(status))
-    return rc == 0 and status.value != 0
+    if rc != 0:
+        raise RuntimeError(f"cuStreamIsCapturing failed with error code {rc}.")
+    # CU_STREAM_CAPTURE_STATUS_NONE=0, ACTIVE=1, INVALIDATED=2
+    if status.value == 2:
+        raise RuntimeError("CUDA stream is in an invalidated capture state.")
+    if status.value == 1 or stream.is_capturing:
+        return True
+    if stream.device.is_capturing:
+        raise RuntimeError("Concurrent CUDA stream capture on another stream on this device is unsupported with VMM.")
+    return False
 
 
 def is_vmm_supported(device: wp.Device) -> bool:

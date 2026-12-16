@@ -867,7 +867,9 @@ _OVERFLOW_CAUSE_CONTACTS = wp.constant(3)
 _OVERFLOW_CAUSE_CROSS_WORLD = wp.constant(4)
 _OVERFLOW_CAUSE_REDUCTION = wp.constant(5)
 _OVERFLOW_CAUSE_VMM_PATCH = wp.constant(6)
-_OVERFLOW_CAUSE_COUNT = 7
+_OVERFLOW_CAUSE_VMM_MF = wp.constant(7)
+_OVERFLOW_CAUSE_VMM_DENSE = wp.constant(8)
+_OVERFLOW_CAUSE_COUNT = 9
 
 
 @wp.kernel(enable_backward=False)
@@ -901,7 +903,9 @@ def _finalize_constraint_status(
     contact_count: wp.array[int],
     reduction_overflow: wp.array[int],
     dense_capacity: int,
+    dense_mapped_capacity: int,
     mf_capacity: int,
+    mf_mapped_capacity: int,
     propagation_capacity: int,
     contact_capacity: int,
     patch_active_capacity: int,
@@ -937,11 +941,17 @@ def _finalize_constraint_status(
         if has_responding_global != 0:
             world = 0
     if world >= 0:
-        if dense_count[world] > dense_capacity or dropped[0, world] > 0:
+        if dense_count[world] > dense_capacity or (dropped[0, world] > 0 and dense_mapped_capacity >= dense_capacity):
             overflow_causes[slot, _OVERFLOW_CAUSE_DENSE] = 1
             lost = True
-        if mf_count[world] > mf_capacity or dropped[1, world] > 0:
+        if dense_mapped_capacity < dense_capacity and (dense_count[world] > dense_mapped_capacity or dropped[0, world] > 0):
+            overflow_causes[slot, _OVERFLOW_CAUSE_VMM_DENSE] = 1
+            lost = True
+        if mf_count[world] > mf_capacity or (dropped[1, world] > 0 and mf_mapped_capacity >= mf_capacity):
             overflow_causes[slot, _OVERFLOW_CAUSE_FREE_BODY] = 1
+            lost = True
+        if mf_mapped_capacity < mf_capacity and (mf_count[world] > mf_mapped_capacity or dropped[1, world] > 0):
+            overflow_causes[slot, _OVERFLOW_CAUSE_VMM_MF] = 1
             lost = True
         if propagation_count[world] > propagation_capacity or dropped[2, world] > 0:
             overflow_causes[slot, _OVERFLOW_CAUSE_PROPAGATION] = 1
@@ -2778,7 +2788,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         velocity_terms_theta: float = 0.0,
         closure_row_basis: Literal["eig", "world"] = "eig",
         virtual_memory_buffers: bool = False,
-        virtual_memory_growth: Literal["sync", "next_step"] = "sync",
+        virtual_memory_growth: Literal["auto", "sync", "next_step"] = "auto",
         virtual_memory_initial_rows: int | None = None,
         virtual_memory_row_block: int = 32,
     ):
@@ -3582,11 +3592,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             virtual_memory_buffers: Opt-in on-demand CUDA virtual memory backing (2 MiB physical chunks) for large
                 matrix-free 6-vector row arrays, dense world Jacobian/response arrays, and friction-patch arrays.
                 Off by default; falls back cleanly to dense allocation when unsupported or below minimum size.
-            virtual_memory_growth: Growth policy when ``virtual_memory_buffers=True``: ``"sync"`` (default) grows
-                synchronously before materializing rows with zero rejected steps (requires
-                ``ensure_virtual_memory_rows(full=True)`` before CUDA stream capture); ``"next_step"`` clamps
-                without host synchronization during :meth:`step` (capture-compatible under standard CUDA graphs)
-                and grows on explicit :meth:`grow_virtual_memory` calls between steps.
+            virtual_memory_growth: Growth policy when ``virtual_memory_buffers=True``: ``"auto"`` (default) grows
+                synchronously on eager steps with zero rejected rows and uses clamped whole-group rejection when
+                captured inside a CUDA graph (call :meth:`prepare_for_capture` after warmup for headroom);
+                ``"sync"`` always grows synchronously and requires ``ensure_virtual_memory_rows(full=True)`` before
+                CUDA stream capture; ``"next_step"`` never synchronizes during :meth:`step` and grows only on
+                explicit :meth:`grow_virtual_memory` calls.
             virtual_memory_initial_rows: Optional initial mapped row count per world for VMM-backed row buffers.
             virtual_memory_row_block: Row-count alignment granularity for VMM-backed row buffer growth.
 
@@ -3740,8 +3751,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Above 0.5 the lagged step adds energy on fast loops and diverges sooner (see the docstring).
             raise ValueError(f"velocity_terms_theta must be in [0, 0.5], got {velocity_terms_theta}")
         self._velocity_terms_theta = velocity_terms_theta
-        if virtual_memory_growth not in ("sync", "next_step"):
-            raise ValueError(f"virtual_memory_growth must be 'sync' or 'next_step', got {virtual_memory_growth!r}")
+        if virtual_memory_growth not in ("auto", "sync", "next_step"):
+            raise ValueError(f"virtual_memory_growth must be 'auto', 'sync' or 'next_step', got {virtual_memory_growth!r}")
         if virtual_memory_row_block < 1:
             raise ValueError(f"virtual_memory_row_block must be >= 1, got {virtual_memory_row_block}")
         if virtual_memory_initial_rows is not None and virtual_memory_initial_rows < 1:
@@ -3752,12 +3763,17 @@ class SolverSteel(SolverBase, CouplingInterface):
             int(virtual_memory_initial_rows) if virtual_memory_initial_rows is not None else None
         )
         self._virtual_memory_row_block = int(virtual_memory_row_block)
+        self._vmm_step_clamped = False
         self._vmm_mf_enabled = False
         self._vmm_mf_group: _vmm.CudaVmmBufferGroup | None = None
         self._vmm_mapped_mf_rows = self._free_body_constraint_max
+        self._vmm_mf_peak_demand = 0
         self._vmm_dense_enabled = False
         self._vmm_dense_group: _vmm.CudaVmmBufferGroup | None = None
         self._vmm_mapped_dense_rows = 0
+        self._vmm_dense_peak_demand = 0
+        self._vmm_dense_sticky_demand: wp.array | None = None
+        self._vmm_dense_sticky_overflow: wp.array | None = None
         self._vmm_mf_demand: wp.array | None = None
         self._vmm_demand_pair: wp.array | None = None
         self._vmm_pinned_pair: _vmm.CudaPinnedInt32 | None = None
@@ -5937,6 +5953,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._vmm_mf_sticky_overflow.zero_()
             if self._vmm_mf_sticky_demand is not None:
                 self._vmm_mf_sticky_demand.zero_()
+            if getattr(self, "_vmm_dense_sticky_overflow", None) is not None:
+                self._vmm_dense_sticky_overflow.zero_()
+            if getattr(self, "_vmm_dense_sticky_demand", None) is not None:
+                self._vmm_dense_sticky_demand.zero_()
             if getattr(self, "_vmm_patch_sticky_overflow", None) is not None:
                 self._vmm_patch_sticky_overflow.zero_()
             if getattr(self, "_vmm_patch_sticky_demand", None) is not None:
@@ -7142,7 +7162,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         is taken right after them, so swept mimic rows, joint-limit rows and contact rows all fall in the compact range.
         """
         model = self.model
-        max_constraints = self._articulation_constraint_max
+        max_constraints = (
+            self._vmm_mapped_dense_rows
+            if (self._vmm_dense_enabled and self._vmm_step_clamped)
+            else self._articulation_constraint_max
+        )
         buf = self._closure_direct_sparse
 
         def reserve_mimic():
@@ -7221,7 +7245,11 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _build_regular_mimic_rows(self, state_in: State) -> None:
         """Reserve the mimic rows and fill their dense J (the regular builder)."""
         model = self.model
-        max_constraints = self._articulation_constraint_max
+        max_constraints = (
+            self._vmm_mapped_dense_rows
+            if (self._vmm_dense_enabled and self._vmm_step_clamped)
+            else self._articulation_constraint_max
+        )
 
         def launch_mimic(mode):
             wp.launch(
@@ -7291,7 +7319,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._stage4_build_bilateral_rows_direct(state_in, state_aug)
             return
         model = self.model
-        max_constraints = self._articulation_constraint_max
+        max_constraints = (
+            self._vmm_mapped_dense_rows
+            if (self._vmm_dense_enabled and self._vmm_step_clamped)
+            else self._articulation_constraint_max
+        )
         if self._mimic_count:
             self._build_regular_mimic_rows(state_in)
         if self._connect_count and self._articulated_contact_response == "immediate":
@@ -9576,7 +9608,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Friction patches own their history, independently of collision contact matching.
         # Row builders read a zero anchor displacement when patches are off (and no per-contact displacements).
         patch_vmm_next_step_ok = (
-            self._virtual_memory_growth != "next_step"
+            self._virtual_memory_growth == "sync"
             or (
                 not self._contact_compliance
                 and not self._adhesion_enabled
@@ -9602,10 +9634,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             compact=self._friction_history_compact,
             history_max=self._friction_locations_max,
             virtual_memory=patch_vmm,
+            initial_capacity=65536 if self._virtual_memory_initial_rows is not None else None,
+            world_count=self._world_count,
         )
         self._vmm_mapping_generation = 0
         self._vmm_patch_clamped_step = False
-        if patch_vmm and self._virtual_memory_growth == "next_step":
+        if patch_vmm and self._virtual_memory_growth in ("auto", "next_step"):
             self._vmm_effective_contact_count = wp.zeros((1,), dtype=wp.int32, device=device)
             self._vmm_patch_sticky_demand = wp.zeros((1,), dtype=wp.int32, device=device)
             self._vmm_patch_sticky_overflow = wp.zeros((1,), dtype=wp.int32, device=device)
@@ -9684,7 +9718,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             dense_vec_bytes = worlds * d_rows * d_dofs * 4
             dense_vmm_eligible = (
                 self._virtual_memory_buffers
-                and self._virtual_memory_growth == "sync"
+                and self._virtual_memory_growth in ("auto", "sync", "next_step")
                 and _vmm.is_vmm_supported(device)
                 and dense_vec_bytes >= (4 * 1024 * 1024)
                 and self._solve_mode == "serial"
@@ -9706,9 +9740,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._vmm_dense_enabled = True
                 init_d = self._virtual_memory_initial_rows
                 if init_d is None:
-                    init_d = min(d_rows, 32 if worlds >= 256 else 128)
+                    # Estimate from p90 articulated links per world so one heavy world does not pre-map all worlds.
+                    links_per_world = np.zeros(worlds, dtype=np.int32)
+                    a2w = self._art_to_world.numpy()
+                    b2a = self._body_to_articulation.numpy()
+                    is_fb = self._is_free_rigid.numpy() if self._is_free_rigid is not None else None
+                    for b_idx in range(b2a.shape[0]):
+                        if is_fb is not None and is_fb[b_idx] != 0:
+                            continue
+                        a_idx = int(b2a[b_idx])
+                        if 0 <= a_idx < a2w.shape[0]:
+                            w_idx = int(a2w[a_idx])
+                            if 0 <= w_idx < worlds:
+                                links_per_world[w_idx] += 1
+                    p90_links = int(np.percentile(links_per_world, 90)) if worlds > 0 else 0
+                    init_d = max(32, 16 * p90_links)
                 init_d = max(1, min(d_rows, init_d))
-                # Align to the 32-row H-inverse tiled-store chunk so partial mappings never split a tile.
+                # Align to the 32-row H-inverse tiled-store chunk so partial mappings never split a tile; clamp after.
                 init_d = min(d_rows, ((init_d + 31) // 32) * 32)
                 d_bufs = [_vmm.CudaVmmBuffer(dense_vec_bytes, device, init_byte=0) for _ in range(2)]
                 self._vmm_dense_group = _vmm.CudaVmmBufferGroup(device, [(b, d_dofs * 4) for b in d_bufs])
@@ -9719,6 +9767,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._Y_world = d_bufs[1].view((worlds, d_rows, d_dofs), wp.float32, strides=d_strides)
                 self._vmm_demand_pair = wp.zeros((2,), dtype=wp.int32, device=device)
                 self._vmm_pinned_pair = _vmm.CudaPinnedInt32(2, device)
+                self._vmm_dense_sticky_demand = wp.zeros((1,), dtype=wp.int32, device=device)
+                self._vmm_dense_sticky_overflow = wp.zeros((1,), dtype=wp.int32, device=device)
             else:
                 self._vmm_mapped_dense_rows = d_rows
                 self._J_world = wp.zeros((*shape, d_dofs), dtype=wp.float32, device=device)
@@ -9820,7 +9870,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._local_residual_mf_max_rows = 0
             init_rows = self._virtual_memory_initial_rows
             if init_rows is None:
-                init_rows = min(rows, 32 if worlds >= 256 else 128)
+                fb_per_world = np.zeros(worlds, dtype=np.int32)
+                if self._free_rigid_body_count > 0:
+                    fb_idx = self._free_rigid_body_indices.numpy()
+                    b2a = self._body_to_articulation.numpy()
+                    a2w = self._art_to_world.numpy()
+                    for b in fb_idx:
+                        w = int(a2w[int(b2a[int(b)])])
+                        if 0 <= w < worlds:
+                            fb_per_world[w] += 1
+                p90_fb = int(np.percentile(fb_per_world, 90)) if worlds > 0 else 0
+                raw_init = max(64, 16 * p90_fb)
+                block = self._virtual_memory_row_block
+                init_rows = min(rows, ((raw_init + block - 1) // block) * block)
             init_rows = max(1, min(rows, init_rows))
             bufs = [_vmm.CudaVmmBuffer(vec_virtual_bytes, device, init_byte=0) for _ in range(4)]
             self._vmm_mf_group = _vmm.CudaVmmBufferGroup(device, [(b, 6 * 4) for b in bufs])
@@ -9940,6 +10002,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         sticky_overflow = (
             bool(self._vmm_mf_sticky_overflow.numpy()[0]) if self._vmm_mf_sticky_overflow is not None else False
         )
+        d_demand_arr = getattr(self, "_vmm_dense_sticky_demand", None)
+        d_overflow_arr = getattr(self, "_vmm_dense_sticky_overflow", None)
+        sticky_demand_dense = int(d_demand_arr.numpy()[0]) if d_demand_arr is not None else 0
+        sticky_overflow_dense = bool(d_overflow_arr.numpy()[0]) if d_overflow_arr is not None else False
         p_demand_arr = getattr(self, "_vmm_patch_sticky_demand", None)
         p_overflow_arr = getattr(self, "_vmm_patch_sticky_overflow", None)
         sticky_demand_patch = int(p_demand_arr.numpy()[0]) if p_demand_arr is not None else 0
@@ -9951,6 +10017,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             "vmm_mapping_generation": self.vmm_mapping_generation,
             "sticky_demand_patch": sticky_demand_patch,
             "sticky_overflow_patch": sticky_overflow_patch,
+            "sticky_demand_dense": sticky_demand_dense,
+            "sticky_overflow_dense": sticky_overflow_dense,
+            "peak_demand_mf": int(max(self._vmm_mf_peak_demand, sticky_demand)),
+            "peak_demand_dense": int(max(self._vmm_dense_peak_demand, sticky_demand_dense)),
+            "peak_demand_patch": int(
+                max(getattr(self._friction_patches, "_vmm_peak_demand", 0), sticky_demand_patch)
+                if self._friction_patches is not None
+                else sticky_demand_patch
+            ),
             "growth_policy": self._virtual_memory_growth,
             "virtual_bytes": mf_virt + d_virt + patch_virt,
             "resident_bytes": mf_res + d_res + patch_res,
@@ -10031,51 +10106,129 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._vmm_mapping_generation = getattr(self, "_vmm_mapping_generation", 0) + 1
         return delta
 
-    def grow_virtual_memory(self, *, margin_factor: float = 1.0) -> bool:
-        """Grow VMM mappings (MF and/or friction patches) if sticky device demand exceeds mapped capacity."""
+    def grow_virtual_memory(self, *, margin_factor: float = 1.0, apply_margin_to_peak: bool = False) -> bool:
+        """Grow VMM mappings (MF, dense, and/or friction patches) from sticky or peak device demand."""
         if self._vmm_closed or self._vmm_is_stream_capturing():
             return False
         mf_target: int | None = None
+        dense_target: int | None = None
         patch_target: int | None = None
-        if (
-            self._vmm_mf_enabled
-            and self._vmm_mapped_mf_rows < self._free_body_constraint_max
-            and self._vmm_mf_sticky_demand is not None
-        ):
-            demand = (
-                self._vmm_pinned_demand.read_from_device(self._vmm_mf_sticky_demand)[0]
-                if getattr(self, "_vmm_pinned_demand", None) is not None
-                else int(self._vmm_mf_sticky_demand.numpy()[0])
+        mf_had_sticky = False
+        dense_had_sticky = False
+        patch_had_sticky = False
+
+        if self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max:
+            sticky = 0
+            if self._vmm_mf_sticky_demand is not None:
+                sticky = (
+                    self._vmm_pinned_demand.read_from_device(self._vmm_mf_sticky_demand)[0]
+                    if getattr(self, "_vmm_pinned_demand", None) is not None
+                    else int(self._vmm_mf_sticky_demand.numpy()[0])
+                )
+            if sticky > self._vmm_mf_peak_demand:
+                self._vmm_mf_peak_demand = int(sticky)
+            basis = self._vmm_mf_peak_demand if apply_margin_to_peak else sticky
+            if apply_margin_to_peak:
+                desired = min(self._free_body_constraint_max, int(math.ceil(basis * margin_factor)))
+                if desired > self._vmm_mapped_mf_rows:
+                    mf_target = desired
+                    mf_had_sticky = sticky > 0
+            elif sticky > self._vmm_mapped_mf_rows:
+                mf_target = min(self._free_body_constraint_max, int(math.ceil(sticky * margin_factor)))
+                mf_had_sticky = True
+
+        if self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max:
+            d_sticky = (
+                int(self._vmm_dense_sticky_demand.numpy()[0]) if self._vmm_dense_sticky_demand is not None else 0
             )
-            if demand > self._vmm_mapped_mf_rows:
-                mf_target = min(self._free_body_constraint_max, int(math.ceil(demand * margin_factor)))
+            if d_sticky > self._vmm_dense_peak_demand:
+                self._vmm_dense_peak_demand = int(d_sticky)
+            d_basis = self._vmm_dense_peak_demand if apply_margin_to_peak else d_sticky
+            if apply_margin_to_peak:
+                d_desired = min(self._articulation_constraint_max, int(math.ceil(d_basis * margin_factor)))
+                if d_desired > self._vmm_mapped_dense_rows:
+                    dense_target = d_desired
+                    dense_had_sticky = d_sticky > 0
+            elif d_sticky > self._vmm_mapped_dense_rows:
+                dense_target = min(self._articulation_constraint_max, int(math.ceil(d_sticky * margin_factor)))
+                dense_had_sticky = True
+
         fp = self._friction_patches
-        if (
-            fp is not None
-            and fp._vmm_enabled
-            and fp._active_capacity < fp.capacity
-            and getattr(self, "_vmm_patch_sticky_demand", None) is not None
-        ):
-            p_demand = (
-                self._vmm_pinned_patch_demand.read_from_device(self._vmm_patch_sticky_demand)[0]
-                if getattr(self, "_vmm_pinned_patch_demand", None) is not None
-                else int(self._vmm_patch_sticky_demand.numpy()[0])
-            )
-            if p_demand > fp._active_capacity:
-                patch_target = min(fp.capacity, int(math.ceil(p_demand * margin_factor)))
-        if mf_target is None and patch_target is None:
+        if fp is not None and fp._vmm_enabled and fp._active_capacity < fp.capacity:
+            p_sticky = 0
+            if getattr(self, "_vmm_patch_sticky_demand", None) is not None:
+                p_sticky = (
+                    self._vmm_pinned_patch_demand.read_from_device(self._vmm_patch_sticky_demand)[0]
+                    if getattr(self, "_vmm_pinned_patch_demand", None) is not None
+                    else int(self._vmm_patch_sticky_demand.numpy()[0])
+                )
+            if p_sticky > fp._vmm_peak_demand:
+                fp._vmm_peak_demand = int(p_sticky)
+            p_basis = fp._vmm_peak_demand if apply_margin_to_peak else p_sticky
+            if apply_margin_to_peak:
+                p_desired = min(fp.capacity, int(math.ceil(p_basis * margin_factor)))
+                if p_desired > fp._active_capacity:
+                    patch_target = p_desired
+                    patch_had_sticky = p_sticky > 0
+            elif p_sticky > fp._active_capacity:
+                patch_target = min(fp.capacity, int(math.ceil(p_sticky * margin_factor)))
+                patch_had_sticky = True
+
+        if mf_target is None and dense_target is None and patch_target is None:
             return False
         grew = False
         if mf_target is not None:
             self.ensure_virtual_memory_rows(mf_rows=mf_target)
-            # Clear sticky demand only after growth succeeds so failed allocation can be retried.
-            self._vmm_mf_sticky_demand.zero_()
+            if mf_had_sticky and self._vmm_mf_sticky_demand is not None:
+                self._vmm_mf_sticky_demand.zero_()
+            grew = True
+        if dense_target is not None:
+            self.ensure_virtual_memory_rows(dense_rows=dense_target)
+            if dense_had_sticky and self._vmm_dense_sticky_demand is not None:
+                self._vmm_dense_sticky_demand.zero_()
             grew = True
         if patch_target is not None:
             self.ensure_virtual_memory_rows(patch_capacity=patch_target)
-            self._vmm_patch_sticky_demand.zero_()
+            if patch_had_sticky and self._vmm_patch_sticky_demand is not None:
+                self._vmm_patch_sticky_demand.zero_()
             grew = True
         return grew
+
+    def prepare_for_capture(self, *, margin_factor: float = 1.5) -> dict[str, dict[str, int | float | None]]:
+        """Map headroom above observed peak demand across all VMM pools and prewarm scratch before CUDA graph capture."""
+        if self._vmm_closed:
+            raise RuntimeError("Cannot prepare a closed SolverSteel for capture.")
+        if self._vmm_is_stream_capturing():
+            raise RuntimeError("prepare_for_capture() must be called outside CUDA stream capture.")
+        if margin_factor < 1.0:
+            raise ValueError(f"margin_factor must be >= 1.0, got {margin_factor}")
+        self.grow_virtual_memory(margin_factor=margin_factor, apply_margin_to_peak=True)
+
+        def _entry(mapped: int, peak: int, hard: int) -> dict[str, int | float | None]:
+            return {
+                "mapped": int(mapped),
+                "peak": int(peak),
+                "hard_cap": int(hard),
+                "realized_headroom": (float(mapped - peak) / float(peak)) if peak > 0 else None,
+            }
+
+        fp = self._friction_patches
+        return {
+            "mf": _entry(self._vmm_mapped_mf_rows, self._vmm_mf_peak_demand, self._free_body_constraint_max),
+            "dense": _entry(self._vmm_mapped_dense_rows, self._vmm_dense_peak_demand, self._articulation_constraint_max),
+            "patch": _entry(
+                fp._active_capacity if fp is not None else 0,
+                fp._vmm_peak_demand if fp is not None else 0,
+                fp.capacity if fp is not None else 0,
+            ),
+        }
+
+    def reset_virtual_memory_peaks(self) -> None:
+        """Reset monotonic observed VMM peak demand counters."""
+        self._vmm_mf_peak_demand = 0
+        self._vmm_dense_peak_demand = 0
+        if self._friction_patches is not None:
+            self._friction_patches._vmm_peak_demand = 0
 
     def acknowledge_virtual_memory_overflow(self) -> bool:
         """Return and clear the sticky VMM truncation flags (independent of growth)."""
@@ -10084,6 +10237,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             if bool(self._vmm_mf_sticky_overflow.numpy()[0]):
                 had = True
             self._vmm_mf_sticky_overflow.zero_()
+        if getattr(self, "_vmm_dense_sticky_overflow", None) is not None:
+            if bool(self._vmm_dense_sticky_overflow.numpy()[0]):
+                had = True
+            self._vmm_dense_sticky_overflow.zero_()
         if getattr(self, "_vmm_patch_sticky_overflow", None) is not None:
             if bool(self._vmm_patch_sticky_overflow.numpy()[0]):
                 had = True
@@ -10091,22 +10248,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         return had
 
     def _vmm_sync_grow_if_needed(self, mf_slot_counter: wp.array) -> None:
-        """Policy A (sync): reduce exact MF and dense row demand in one batched readback and grow synchronously."""
-        if self._virtual_memory_growth != "sync":
+        """Eager sync growth: reduce exact MF and dense row demand in one batched readback and grow synchronously."""
+        if self._vmm_step_clamped or self._virtual_memory_growth == "next_step":
             return
         need_mf = self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max
         need_dense = self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max
-        if not need_mf and not need_dense:
+        track_mf = self._vmm_mf_enabled and self._virtual_memory_growth == "auto"
+        track_dense = self._vmm_dense_enabled and self._virtual_memory_growth == "auto"
+        if not need_mf and not need_dense and not track_mf and not track_dense:
             return
-        if need_dense and self._vmm_demand_pair is not None and self._vmm_pinned_pair is not None:
+        if (need_dense or track_dense) and self._vmm_demand_pair is not None and self._vmm_pinned_pair is not None:
             self._vmm_demand_pair.zero_()
             wp.launch(
                 vmm_reduce_pair_demand,
                 dim=self._world_count,
                 inputs=[
-                    mf_slot_counter if need_mf else self._slot_counter,
-                    self._vmm_mf_vlim_extra if need_mf else self._slot_counter,
-                    self._free_body_constraint_max if need_mf else 0,
+                    mf_slot_counter if (need_mf or track_mf) else self._slot_counter,
+                    self._vmm_mf_vlim_extra if (need_mf or track_mf) else self._slot_counter,
+                    self._free_body_constraint_max if (need_mf or track_mf) else 0,
                     self._slot_counter,
                     self._articulation_constraint_max,
                 ],
@@ -10114,13 +10273,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=self.model.device,
             )
             mf_demand, dense_demand = self._vmm_pinned_pair.read_from_device(self._vmm_demand_pair)
-            if (need_mf and mf_demand > self._vmm_mapped_mf_rows) or (dense_demand > self._vmm_mapped_dense_rows):
+            if (need_mf or track_mf) and mf_demand > self._vmm_mf_peak_demand:
+                self._vmm_mf_peak_demand = int(mf_demand)
+            if dense_demand > self._vmm_dense_peak_demand:
+                self._vmm_dense_peak_demand = int(dense_demand)
+            if (need_mf and mf_demand > self._vmm_mapped_mf_rows) or (need_dense and dense_demand > self._vmm_mapped_dense_rows):
                 self.ensure_virtual_memory_rows(
                     mf_rows=mf_demand if need_mf else None,
-                    dense_rows=dense_demand,
+                    dense_rows=dense_demand if need_dense else None,
                 )
             return
-        if need_mf and self._vmm_mf_demand is not None:
+        if (need_mf or track_mf) and self._vmm_mf_demand is not None:
             self._vmm_mf_demand.zero_()
             wp.launch(
                 vmm_reduce_mf_demand,
@@ -10134,7 +10297,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if getattr(self, "_vmm_pinned_demand", None) is not None
                 else int(self._vmm_mf_demand.numpy()[0])
             )
-            if demand > self._vmm_mapped_mf_rows:
+            if demand > self._vmm_mf_peak_demand:
+                self._vmm_mf_peak_demand = int(demand)
+            if need_mf and demand > self._vmm_mapped_mf_rows:
                 self.ensure_virtual_memory_rows(mf_rows=demand)
 
     def close(self) -> None:
@@ -11600,27 +11765,28 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Run the stages of :meth:`step` after its input checks."""
         if self._vmm_closed:
             raise RuntimeError("Cannot step a closed SolverSteel.")
-        fp_vmm_partial = (
-            self._friction_patches is not None
-            and self._friction_patches._vmm_enabled
-            and self._friction_patches._active_capacity < self._friction_patches.capacity
+        fp_vmm_enabled = self._friction_patches is not None and self._friction_patches._vmm_enabled
+        fp_vmm_partial = fp_vmm_enabled and self._friction_patches._active_capacity < self._friction_patches.capacity
+        capturing = (
+            self._vmm_is_stream_capturing() if (self._vmm_mf_enabled or self._vmm_dense_enabled or fp_vmm_enabled) else False
         )
-        if self._vmm_mf_enabled or self._vmm_dense_enabled or fp_vmm_partial:
-            if self._vmm_is_stream_capturing() and self._virtual_memory_growth != "next_step":
-                if (
-                    (self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max)
-                    or (self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max)
-                    or fp_vmm_partial
-                ):
-                    raise RuntimeError(
-                        "SolverSteel VMM buffers must be pre-mapped via ensure_virtual_memory_rows(full=True) "
-                        "before CUDA stream capture."
-                    )
+        if capturing and self._virtual_memory_growth == "sync":
+            if (
+                (self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max)
+                or (self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max)
+                or fp_vmm_partial
+            ):
+                raise RuntimeError(
+                    "SolverSteel VMM buffers must be pre-mapped via ensure_virtual_memory_rows(full=True) "
+                    "before CUDA stream capture."
+                )
+        self._vmm_step_clamped = bool(
+            self._virtual_memory_growth == "next_step" or (self._virtual_memory_growth == "auto" and capturing)
+        )
         self._vmm_patch_clamped_step = bool(
             contacts is not None
-            and self._virtual_memory_growth == "next_step"
-            and self._friction_patches is not None
-            and self._friction_patches._vmm_enabled
+            and self._vmm_step_clamped
+            and fp_vmm_enabled
             and getattr(self, "_vmm_effective_contact_count", None) is not None
         )
         if self._vmm_patch_clamped_step:
@@ -13118,6 +13284,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     (_OVERFLOW_CAUSE_REDUCTION, "enlarge the collision pipeline's contact-reduction buffers"),
                     (_OVERFLOW_CAUSE_CROSS_WORLD, "add bodies that touch several worlds to every world"),
                     (_OVERFLOW_CAUSE_VMM_PATCH, "grow virtual memory via grow_virtual_memory() or ensure_virtual_memory_rows(full=True)"),
+                    (_OVERFLOW_CAUSE_VMM_MF, "grow MF virtual memory via grow_virtual_memory() or prepare_for_capture()"),
+                    (_OVERFLOW_CAUSE_VMM_DENSE, "grow dense virtual memory via grow_virtual_memory() or prepare_for_capture()"),
                 )
                 if causes[cause]
             ] or ["raise the row capacities"]
@@ -14041,7 +14209,11 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _stage4_hinv_jt_articulated_body(self, size: int) -> None:
         """Compute the row responses of an articulated-body group."""
         model = self.model
-        max_constraints = self._articulation_constraint_max
+        max_constraints = (
+            self._vmm_mapped_dense_rows
+            if (self._vmm_dense_enabled and self._vmm_step_clamped)
+            else self._articulation_constraint_max
+        )
         rows_launch = self._ab_rows_launch_by_size[size]
         wp.launch(
             hinv_jt_articulated_body,
@@ -15269,7 +15441,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.joint_target_ke,
                         model.joint_target_kd,
                         self._art_to_world,
-                        self._articulation_constraint_max,
+                        self._vmm_mapped_dense_rows
+                        if (self._vmm_dense_enabled and self._vmm_step_clamped)
+                        else self._articulation_constraint_max,
                     ],
                     outputs=[self._drive_slot, self._slot_counter, mode, self._row_cursor],
                     device=model.device,
@@ -15293,7 +15467,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             _contact_compliance.start_step(self, contacts, dt)
             _contact_compliance.begin_rows(self)
         model = self.model
-        max_constraints = self._articulation_constraint_max
+        max_constraints = (
+            self._vmm_mapped_dense_rows
+            if (self._vmm_dense_enabled and self._vmm_step_clamped)
+            else self._articulation_constraint_max
+        )
         mf_active = self._mf_rows_possible
         mf_contact_active = self._mf_contact_rows_possible
         if self._has_contact_target_velocity and mf_contact_active:
@@ -15706,7 +15884,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         mf_cap = (
             self._vmm_mapped_mf_rows
-            if (self._vmm_mf_enabled and self._virtual_memory_growth == "next_step")
+            if (self._vmm_mf_enabled and self._vmm_step_clamped)
             else self._free_body_constraint_max
         )
         if contacts is not None and contacts.rigid_contact_max > 0:
@@ -15760,7 +15938,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     recovery_phi=recovery_phi,
                     dt=dt,
                     contact_count=self._vmm_step_contact_count(contacts),
-                    allow_partial_capture=(self._virtual_memory_growth == "next_step"),
+                    allow_partial_capture=self._vmm_step_clamped,
                 )
 
             wp.launch(
@@ -16166,7 +16344,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-        if mf_active and self._vmm_mf_enabled and self._virtual_memory_growth == "next_step":
+        if mf_active and self._vmm_mf_enabled and self._vmm_step_clamped:
             wp.launch(
                 vmm_record_mf_overflow,
                 dim=self._world_count,
@@ -16177,6 +16355,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._free_body_constraint_max,
                 ],
                 outputs=[self._vmm_mf_sticky_demand, self._vmm_mf_sticky_overflow],
+                device=model.device,
+            )
+
+        if self._vmm_dense_enabled and self._vmm_step_clamped and self._vmm_dense_sticky_demand is not None:
+            wp.launch(
+                vmm_record_mf_overflow,
+                dim=self._world_count,
+                inputs=[
+                    self._slot_counter,
+                    self._row_dropped_dense,
+                    max_constraints,
+                    self._articulation_constraint_max,
+                ],
+                outputs=[self._vmm_dense_sticky_demand, self._vmm_dense_sticky_overflow],
                 device=model.device,
             )
 
@@ -16215,7 +16407,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contacts.rigid_contact_count if contacts is not None else self._dummy_contact_count,
                 contacts._reduction_overflow if contacts is not None else self._dummy_contact_count,
                 self._articulation_constraint_max,
+                max_constraints,
                 self._free_body_constraint_max,
+                mf_cap,
                 self._propagation_max_constraints,
                 contacts.rigid_contact_max if contacts is not None else 0,
                 int(self._friction_patches._active_capacity)

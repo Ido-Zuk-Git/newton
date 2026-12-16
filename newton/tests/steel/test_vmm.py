@@ -19,7 +19,11 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     PGS_LOCAL_SOLVE_OWNER_PAIR_RESIDUAL,
 )
-from newton._src.solvers.steel.solver_steel import _OVERFLOW_CAUSE_VMM_PATCH
+from newton._src.solvers.steel.solver_steel import (
+    _OVERFLOW_CAUSE_DENSE,
+    _OVERFLOW_CAUSE_VMM_DENSE,
+    _OVERFLOW_CAUSE_VMM_PATCH,
+)
 from newton.solvers import SolverSteel
 from newton.tests.steel._fixtures import _build_mixed_response_model, kernel_overrides
 
@@ -1457,6 +1461,191 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertGreater(vmm.vmm_mapping_generation, gen1)
             self.assertGreaterEqual(vmm.virtual_memory_stats()["patch_active_capacity"], 100000)
             self.assertEqual(int(vmm._vmm_patch_sticky_demand.numpy()[0]), 0)
+        finally:
+            vmm.close()
+
+    def test_vmm_is_stream_capturing_rejects_driver_error_and_invalidated(self) -> None:
+        """is_stream_capturing raises RuntimeError on driver query failure or invalidated capture state."""
+        stream = wp.get_stream(self.device)
+
+        class _ErrLib:
+            def cuStreamIsCapturing(self, st_ptr, status_ref):
+                return 700
+
+        with mock.patch.object(_vmm, "_load_libcuda", return_value=_ErrLib()):
+            with self.assertRaises(RuntimeError):
+                _vmm.is_stream_capturing(stream)
+
+        class _InvLib:
+            def cuStreamIsCapturing(self, st_ptr, status_ref):
+                status_ref._obj.value = 2  # CU_STREAM_CAPTURE_STATUS_INVALIDATED
+                return 0
+
+        with mock.patch.object(_vmm, "_load_libcuda", return_value=_InvLib()):
+            with self.assertRaises(RuntimeError):
+                _vmm.is_stream_capturing(stream)
+
+    def test_vmm_auto_eager_warmup_prepare_for_capture_zero_truncation_and_parity(self) -> None:
+        """Default auto growth runs eager warmup with zero truncation, prepares 1.5x headroom, and matches dense under capture."""
+        tmpl = newton.ModelBuilder()
+        # 2-link arm + 4 free boxes per world -> exercises MF + Dense + Friction-Patch VMM together.
+        base = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.3), wp.quat_identity()))
+        tmpl.add_shape_box(base, hx=0.05, hy=0.05, hz=0.05)
+        j0 = tmpl.add_joint_fixed(-1, base)
+        l1 = tmpl.add_link(xform=wp.transform((0.15, 0.0, 0.3), wp.quat_identity()))
+        tmpl.add_shape_box(l1, hx=0.04, hy=0.04, hz=0.04)
+        j1 = tmpl.add_joint_revolute(base, l1, axis=(0.0, 1.0, 0.0))
+        tmpl.add_articulation([j0, j1])
+        for k in range(4):
+            b = tmpl.add_body(xform=wp.transform((0.35 + 0.15 * k, 0.0, 0.05), wp.quat_identity()))
+            tmpl.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+        tmpl.add_ground_plane()
+        builder = newton.ModelBuilder()
+        builder.replicate(tmpl, world_count=1024, spacing=(2.0, 1.0, 0.0))
+        model = builder.finalize(device="cuda:0")
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        contacts = pipe.contacts()
+        common = {
+            "articulation_constraint_max": 256,
+            "free_body_constraint_max": 512,
+            "friction_anchor_beta": 0.2,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
+        dense = SolverSteel(model, **common)
+        vmm = SolverSteel(model, **common, virtual_memory_buffers=True)
+        try:
+            self.assertEqual(vmm.virtual_memory_stats()["growth_policy"], "auto")
+            s_d0, s_d1 = model.state(), model.state()
+            s_v0, s_v1 = model.state(), model.state()
+            ctrl = model.control()
+            newton.eval_fk(model, s_d0.joint_q, s_d0.joint_qd, s_d0)
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+
+            # Eager warmup: zero truncation, zero overflow, tracks peak demand.
+            for _ in range(3):
+                pipe.collide(s_d0, contacts)
+                dense.step(s_d0, s_d1, ctrl, contacts, 1.0 / 240.0)
+                vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+                s_d0, s_d1 = s_d1, s_d0
+                s_v0, s_v1 = s_v1, s_v0
+            wp.synchronize()
+            self.assertFalse(bool(np.any(vmm.constraint_overflow.numpy())))
+            st = vmm.virtual_memory_stats()
+            self.assertFalse(st["sticky_overflow_mf"])
+            self.assertFalse(st["sticky_overflow_dense"])
+            self.assertFalse(st["sticky_overflow_patch"])
+            self.assertGreater(st["peak_demand_mf"], 0)
+            self.assertGreater(st["peak_demand_patch"], 0)
+
+            # Prepare 1.5x headroom before capture.
+            prep = vmm.prepare_for_capture(margin_factor=1.5)
+            for key in ("mf", "patch"):
+                if prep[key]["peak"] > 0:
+                    expected_min = min(prep[key]["hard_cap"], int(np.ceil(prep[key]["peak"] * 1.5)))
+                    self.assertGreaterEqual(prep[key]["mapped"], expected_min)
+
+            # Captured step matches dense bitwise with zero overflows.
+            pipe.collide(s_d0, contacts)
+            with wp.ScopedCapture(device="cuda:0") as cap:
+                vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            dense.step(s_d0, s_d1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap.graph)
+            wp.synchronize()
+            self.assertFalse(bool(np.any(vmm.constraint_overflow.numpy())))
+            np.testing.assert_array_equal(s_v1.body_q.numpy().view(np.uint32), s_d1.body_q.numpy().view(np.uint32))
+            np.testing.assert_array_equal(s_v1.body_qd.numpy().view(np.uint32), s_d1.body_qd.numpy().view(np.uint32))
+        finally:
+            vmm.close()
+
+    def test_vmm_captured_dense_overflow_isolated_cause_and_checkpoint_replay_parity(self) -> None:
+        """Captured dense VMM spike sets isolated _OVERFLOW_CAUSE_VMM_DENSE, grows before reset, and replays bitwise."""
+        # 2-link articulated chain resting on ground with joint limits -> >32 dense rows per world, zero free bodies.
+        tmpl = newton.ModelBuilder()
+        links = []
+        joints = []
+        for i in range(6):
+            parent = -1 if i == 0 else links[-1]
+            lk = tmpl.add_link(xform=wp.transform((0.12 * i, 0.0, 0.05), wp.quat_identity()))
+            tmpl.add_shape_box(lk, hx=0.05, hy=0.05, hz=0.05)
+            j = (
+                tmpl.add_joint_free(lk)
+                if i == 0
+                else tmpl.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0), limit_lower=-0.1, limit_upper=0.1)
+            )
+            links.append(lk)
+            joints.append(j)
+        tmpl.add_articulation(joints)
+        # Add a second small articulation per world so _jy_world_aliased is False and dense _J_world VMM activates.
+        lk2 = tmpl.add_link(xform=wp.transform((0.0, 0.4, 0.05), wp.quat_identity()))
+        tmpl.add_shape_box(lk2, hx=0.05, hy=0.05, hz=0.05)
+        j2 = tmpl.add_joint_free(lk2)
+        tmpl.add_articulation([j2])
+        tmpl.add_ground_plane()
+        builder = newton.ModelBuilder()
+        builder.replicate(tmpl, world_count=1024, spacing=(2.0, 2.0, 0.0))
+        model = builder.finalize(device="cuda:0")
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=262144)
+        contacts = pipe.contacts()
+        common = {
+            "articulation_constraint_max": 256,
+            "free_body_constraint_max": 64,
+            "enable_joint_limits": True,
+            "friction_anchor_beta": 0.0,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
+        dense = SolverSteel(model, **common)
+        vmm = SolverSteel(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_initial_rows=32,
+        )
+        try:
+            self.assertTrue(vmm.virtual_memory_stats()["dense_vmm_enabled"])
+            self.assertEqual(vmm.virtual_memory_stats()["mapped_dense_rows"], 32)
+            s_d0, s_d1 = model.state(), model.state()
+            s_v0, s_v1 = model.state(), model.state()
+            ctrl = model.control()
+            newton.eval_fk(model, s_d0.joint_q, s_d0.joint_qd, s_d0)
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            pipe.collide(s_v0, contacts)
+
+            # Cold captured step without warmup triggers dense VMM spike while hard cap (256) is sufficient.
+            gen0 = vmm.vmm_mapping_generation
+            with wp.ScopedCapture(device="cuda:0") as cap1:
+                vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap1.graph)
+            wp.synchronize()
+            self.assertTrue(bool(np.any(vmm.constraint_overflow.numpy()[: model.world_count])))
+            causes = vmm._overflow_causes.numpy()[: model.world_count]
+            self.assertTrue(bool(np.any(causes[:, int(_OVERFLOW_CAUSE_VMM_DENSE)] != 0)))
+            self.assertFalse(bool(np.any(causes[:, int(_OVERFLOW_CAUSE_DENSE)] != 0)))
+            st1 = vmm.virtual_memory_stats()
+            self.assertTrue(st1["sticky_overflow_dense"])
+            self.assertGreater(st1["sticky_demand_dense"], 32)
+
+            # Grow BEFORE full reset clears demand, acknowledge sticky overflow, then replay from clean checkpoint.
+            self.assertTrue(vmm.grow_virtual_memory(margin_factor=1.5))
+            self.assertGreater(vmm.vmm_mapping_generation, gen0)
+            self.assertGreater(vmm.virtual_memory_stats()["mapped_dense_rows"], 32)
+            self.assertTrue(vmm.acknowledge_virtual_memory_overflow())
+
+            newton.eval_fk(model, s_d0.joint_q, s_d0.joint_qd, s_d0)
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            dense.reset(s_d0)
+            vmm.reset(s_v0)
+            pipe.collide(s_d0, contacts)
+            with wp.ScopedCapture(device="cuda:0") as cap2:
+                vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            dense.step(s_d0, s_d1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap2.graph)
+            wp.synchronize()
+            self.assertFalse(bool(np.any(vmm.constraint_overflow.numpy())))
+            np.testing.assert_array_equal(s_v1.body_q.numpy().view(np.uint32), s_d1.body_q.numpy().view(np.uint32))
+            np.testing.assert_array_equal(s_v1.body_qd.numpy().view(np.uint32), s_d1.body_qd.numpy().view(np.uint32))
         finally:
             vmm.close()
 
