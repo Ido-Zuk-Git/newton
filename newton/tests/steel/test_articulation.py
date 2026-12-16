@@ -6622,6 +6622,12 @@ def test_sparse_direct_contact_sweep_matches_the_serial_sweep(test, device):
         solver, bodies, last = _four_bar_drop(device, _SPARSE_SWEEP, iterations=2, contact_warmstart=True)
         np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
         _assert_landing_matches(test, bodies, last, serial_ws, serial_ws_last, 2.0e-3, 2.0e-4)
+    if wp.get_device(device).is_cuda:
+        with test.subTest(enable_sleeping=True):
+            solver, bodies, last = _four_bar_drop(device, {**_SPARSE_SWEEP, "enable_sleeping": True}, iterations=2)
+            np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+            test.assertTrue(np.all(np.isfinite(bodies)))
+            _assert_landing_matches(test, bodies, last, serial, serial_last, 2.0e-3, 2.0e-4)
 
 
 def test_sparse_direct_contact_sweep_follows_the_serial_sweep_per_step(test, device):

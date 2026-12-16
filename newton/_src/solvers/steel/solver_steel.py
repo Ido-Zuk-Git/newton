@@ -81,14 +81,6 @@ from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu
 from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
 from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
 from .immediate_block import ImmediateBlock
-from .pinch import (
-    GCAP as PINCH_GCAP,
-    INNER_IMMEDIATE as PINCH_INNER_IMMEDIATE,
-    KMAX as PINCH_KMAX,
-    MF_ROW as PINCH_MF_ROW,
-    NB as PINCH_NB,
-    solve_snippet as pinch_solve_snippet,
-)
 from .immediate_coloring import ImmediateColoring, packed_responses, packed_restitution
 from .implicit_velocity import (
     LEVEL_THREADS,
@@ -328,6 +320,12 @@ from .kernels import (
     warp_momentum,
     zero_unattached_parent_wrenches,
 )
+from .pinch import GCAP as PINCH_GCAP
+from .pinch import INNER_IMMEDIATE as PINCH_INNER_IMMEDIATE
+from .pinch import KMAX as PINCH_KMAX
+from .pinch import MF_ROW as PINCH_MF_ROW
+from .pinch import NB as PINCH_NB
+from .pinch import solve_snippet as pinch_solve_snippet
 from .propagation_block import PropagationBlock
 from .rod import RodMaterial, build_propagation_rod_loop_rows
 from .sleeping import _publish_body_awake, _SleepState
@@ -10604,11 +10602,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 world_rows=(buf.M_D - buf.row_offset) if buf.row_offset else None,
                 worlds_per_warp=self._mfgs_worlds_per_warp,
             )
+        sleep_arg = [self._dynamics_dof_active] if getattr(self._ds_sweep_kernel, "uses_sleep_chunks", False) else []
         wp.launch_tiled(
             self._ds_sweep_kernel,
             dim=[-(-self._world_count // self._mfgs_worlds_per_warp)],
             inputs=[
                 self._mfgs_torsion_link_rows,
+                *sleep_arg,
                 *self._mf_gs_inputs(rhs),
                 int(sweeps),
                 self._relaxation,
@@ -24122,9 +24122,7 @@ def _get_pgs_solve_mf_gs_kernel(
     if use_sleep_chunks:
         name += "_sleep"
     if pinch_blocks:
-        return _mf_gs_pinch_kernel(
-            snippet, name + f"_pinch{'f' if pinch_free_members else ''}_{int(pinch_shg)}"
-        )
+        return _mf_gs_pinch_kernel(snippet, name + f"_pinch{'f' if pinch_free_members else ''}_{int(pinch_shg)}")
     if use_sleep_chunks:
         return _mf_gs_sleep_kernel(snippet, name, skip_local_internal_worlds=skip_local_internal_worlds)
     if skip_local_internal_worlds:

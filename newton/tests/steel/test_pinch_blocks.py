@@ -673,40 +673,70 @@ def _fused_immediate_block_parity_and_capture(test, device):
     wp.synchronize()
     test.assertGreater(int(solver._immediate_block.search.blk_ng.numpy()[0]), 0)
 
-    # 1. Exact bit-for-bit parity of fused vs unfused vs CUDA-graph-captured _launch_pgs_solve on identical rows.
+    # 1. Independent reference check of the built block Gram matrix G = J Y^T directly from J_world and Y_world.
+    sr = solver._immediate_block.search
+    J_np = solver._J_world.numpy()
+    Y_np = solver._Y_world.numpy()
+    G_np = sr.G.numpy()
+    blk_ng = sr.blk_ng.numpy()
+    blk_gs = sr.blk_gs.numpy()
+    blk_goff = sr.blk_goff.numpy()
+    blk_rowid = sr.blk_rowid.numpy()
+    blk_creg = sr.blk_creg.numpy()
+    for w in range(model.world_count):
+        for g in range(int(blk_ng[w])):
+            c0 = int(blk_gs[w, g])
+            n_rows = 3 * (int(blk_gs[w, g + 1]) - c0)
+            g_off = int(blk_goff[w, g])
+            row_ids = blk_rowid[w, 3 * c0 : 3 * c0 + n_rows]
+            # Dense rows have non-negative row IDs; compare their G subblock directly against J @ Y.T.
+            if np.all(row_ids >= 0):
+                ref_G = J_np[w, row_ids] @ Y_np[w, row_ids].T
+                np.fill_diagonal(ref_G, np.diag(ref_G) + blk_creg[w, 3 * c0 : 3 * c0 + n_rows])
+                actual_G = G_np[w, g_off : g_off + n_rows * n_rows].reshape(n_rows, n_rows)
+                np.testing.assert_allclose(actual_G, ref_G, atol=2.0e-5, rtol=2.0e-5)
+
+    # 2. Exact parity of fused vs unfused vs CUDA-graph-captured _launch_pgs_solve from identical pre-solve state,
+    # checked after both 1 sweep and 16 sweeps.
     pinch_kernel = solver._pgs_solve_mf_gs_pinch_kernel
-    v_init = wp.clone(solver._v_out)
-    imp_init = wp.clone(solver._impulses)
+    v_init = wp.clone(solver._v_hat)
+    imp_init = wp.zeros_like(solver._impulses)
 
-    solver._launch_pgs_solve(solver._rhs, 16, regularize=True, friction_start_iteration=0, iteration_offset=0)
-    wp.synchronize()
-    v_fused = solver._v_out.numpy().copy()
-    imp_fused = solver._impulses.numpy().copy()
+    for n_sweeps in (1, 16):
+        wp.copy(solver._v_out, v_init)
+        wp.copy(solver._impulses, imp_init)
+        solver._pgs_solve_mf_gs_pinch_kernel = pinch_kernel
+        solver._launch_pgs_solve(solver._rhs, n_sweeps, regularize=True, friction_start_iteration=0, iteration_offset=0)
+        wp.synchronize()
+        v_fused = solver._v_out.numpy().copy()
+        imp_fused = solver._impulses.numpy().copy()
 
-    wp.copy(solver._v_out, v_init)
-    wp.copy(solver._impulses, imp_init)
-    solver._pgs_solve_mf_gs_pinch_kernel = None
-    solver._launch_pgs_solve(solver._rhs, 16, regularize=True, friction_start_iteration=0, iteration_offset=0)
-    wp.synchronize()
-    v_unfused = solver._v_out.numpy().copy()
-    imp_unfused = solver._impulses.numpy().copy()
+        wp.copy(solver._v_out, v_init)
+        wp.copy(solver._impulses, imp_init)
+        solver._pgs_solve_mf_gs_pinch_kernel = None
+        solver._launch_pgs_solve(solver._rhs, n_sweeps, regularize=True, friction_start_iteration=0, iteration_offset=0)
+        wp.synchronize()
+        v_unfused = solver._v_out.numpy().copy()
+        imp_unfused = solver._impulses.numpy().copy()
 
-    wp.copy(solver._v_out, v_init)
-    wp.copy(solver._impulses, imp_init)
-    solver._pgs_solve_mf_gs_pinch_kernel = pinch_kernel
-    with wp.ScopedCapture(device=device) as cap:
-        solver._launch_pgs_solve(solver._rhs, 16, regularize=True, friction_start_iteration=0, iteration_offset=0)
-    wp.capture_launch(cap.graph)
-    wp.synchronize()
-    v_cap = solver._v_out.numpy().copy()
-    imp_cap = solver._impulses.numpy().copy()
+        wp.copy(solver._v_out, v_init)
+        wp.copy(solver._impulses, imp_init)
+        solver._pgs_solve_mf_gs_pinch_kernel = pinch_kernel
+        with wp.ScopedCapture(device=device) as cap:
+            solver._launch_pgs_solve(
+                solver._rhs, n_sweeps, regularize=True, friction_start_iteration=0, iteration_offset=0
+            )
+        wp.capture_launch(cap.graph)
+        wp.synchronize()
+        v_cap = solver._v_out.numpy().copy()
+        imp_cap = solver._impulses.numpy().copy()
 
-    np.testing.assert_allclose(v_fused, v_unfused, atol=1.0e-6, rtol=1.0e-6)
-    np.testing.assert_allclose(imp_fused, imp_unfused, atol=1.0e-6, rtol=1.0e-6)
-    np.testing.assert_allclose(v_cap, v_fused, atol=1.0e-6, rtol=1.0e-6)
-    np.testing.assert_allclose(imp_cap, imp_fused, atol=1.0e-6, rtol=1.0e-6)
+        np.testing.assert_allclose(v_fused, v_unfused, atol=1.0e-6, rtol=1.0e-6)
+        np.testing.assert_allclose(imp_fused, imp_unfused, atol=1.0e-6, rtol=1.0e-6)
+        np.testing.assert_allclose(v_cap, v_fused, atol=1.0e-6, rtol=1.0e-6)
+        np.testing.assert_allclose(imp_cap, imp_fused, atol=1.0e-6, rtol=1.0e-6)
 
-    # 2. Full solver.step CUDA Graph capture compatibility.
+    # 3. Full solver.step CUDA Graph capture compatibility.
     out_cap = model.state()
     with wp.ScopedCapture(device=device) as step_cap:
         solver.step(a, out_cap, ctrl, contacts, dt)
@@ -749,14 +779,27 @@ def _sleeping_dof_chunk_skip_parity(test, device):
     awake = solver._sleeping.art_awake.numpy()
     test.assertLess(int(awake.sum()), len(awake), "expected resting chains to sleep")
 
-    # Compare one PGS solve with sleeping DOF chunks skipped vs all chunks active.
-    v_init = wp.clone(solver._v_out)
-    imp_init = wp.clone(solver._impulses)
+    # Verify at least one full 32-DOF chunk is completely inactive while another still has active work.
+    dof_active_np = solver._dynamics_dof_active.numpy()
+    world_dofs = solver._world_dof_indices.numpy()[0]
+    n_chunks = (len(world_dofs) + 31) // 32
+    chunk_has_active = [
+        any(dof_active_np[d] != 0 for d in world_dofs[c * 32 : (c + 1) * 32] if d >= 0) for c in range(n_chunks)
+    ]
+    test.assertTrue(any(not active for active in chunk_has_active), "expected at least one full 32-DOF chunk inactive")
+    test.assertTrue(any(chunk_has_active), "expected at least one 32-DOF chunk active")
+
+    # Compare one PGS solve from identical pre-solve state with sleeping DOF chunks skipped vs all chunks active.
+    v_init = wp.clone(solver._v_hat)
+    imp_init = wp.zeros_like(solver._impulses)
     dof_active_saved = wp.clone(solver._dynamics_dof_active)
 
+    wp.copy(solver._v_out, v_init)
+    wp.copy(solver._impulses, imp_init)
     solver._launch_pgs_solve(solver._rhs, 16, regularize=True, friction_start_iteration=0, iteration_offset=0)
     wp.synchronize()
     v_skipped = solver._v_out.numpy().copy()
+    imp_skipped = solver._impulses.numpy().copy()
 
     wp.copy(solver._v_out, v_init)
     wp.copy(solver._impulses, imp_init)
@@ -764,9 +807,11 @@ def _sleeping_dof_chunk_skip_parity(test, device):
     solver._launch_pgs_solve(solver._rhs, 16, regularize=True, friction_start_iteration=0, iteration_offset=0)
     wp.synchronize()
     v_full = solver._v_out.numpy().copy()
+    imp_full = solver._impulses.numpy().copy()
     wp.copy(solver._dynamics_dof_active, dof_active_saved)
 
     np.testing.assert_allclose(v_skipped, v_full, atol=1.0e-6, rtol=1.0e-6)
+    np.testing.assert_allclose(imp_skipped, imp_full, atol=1.0e-6, rtol=1.0e-6)
 
 
 class TestSteelPinchBlocks(unittest.TestCase):
