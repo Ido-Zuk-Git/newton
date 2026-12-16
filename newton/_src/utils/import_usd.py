@@ -2762,6 +2762,8 @@ def parse_usd(
             joint_path: str,
             enabled: bool,
             custom_attrs: dict[str, Any],
+            joint_prim: Usd.Prim,
+            joint_desc: UsdPhysics.JointDesc,
         ) -> None:
             try:
                 # A world-side weld anchor or relpose is in stage coordinates, which incoming_world_xform places.
@@ -2777,6 +2779,11 @@ def parse_usd(
                     enabled,
                     custom_attrs,
                     world_xform=incoming_world_xform,
+                    collision_filter_parent=body1 != -1
+                    and body2 != -1
+                    and _joints._joint_filters_parent(
+                        joint_prim, joint_desc, eq_type == EqType.WELD and torquescale != 0.0, scene_filter_parent
+                    ),
                 )
             except ValueError:
                 warnings.warn(
@@ -2843,6 +2850,8 @@ def parse_usd(
                             joint_path,
                             enabled,
                             eq_custom_attrs,
+                            joint_prim,
+                            joint_desc,
                         )
                     else:
                         _add_equality_constraint(
@@ -2887,6 +2896,8 @@ def parse_usd(
                             joint_path,
                             enabled,
                             eq_custom_attrs,
+                            joint_prim,
+                            joint_desc,
                         )
                     else:
                         _add_equality_constraint(

@@ -111,7 +111,9 @@ negative where the margin-adjusted surfaces overlap:
 Contacts in the gap region are speculative. Their separation is nonnegative,
 so they do not produce force in the current state. Newton assigns them a contact
 stiffness from the two materials' hydroelastic stiffness and a fixed
-activation area of 0.01 m\ :sup:`2`.
+activation area of 0.01 m\ :sup:`2`. With ``speculative_stiffness=SpeculativeStiffness.PATCH``,
+every speculative contact of a pair that already has penetrating contacts uses its own face area
+instead.
 
 Enabling Hydroelastic Contacts
 ------------------------------

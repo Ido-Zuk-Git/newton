@@ -9,7 +9,13 @@ import numpy as np
 
 import newton
 from newton.solvers import SolverSteel
-from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_test_devices, requires
+from newton.tests.unittest_utils import (
+    MUJOCO_MODULES,
+    add_function_test,
+    get_cuda_test_devices,
+    get_test_devices,
+    requires,
+)
 
 _FLOATING = """<mujoco><worldbody><body name="base" pos="0 0 1"><freejoint/>
 <geom type="box" size="0.1 0.1 0.1" mass="1"/>
@@ -130,6 +136,32 @@ def test_reflected_armature_with_joint_equalities(test, device):
     expected = rates(50.0, 0.0)
     test.assertGreater(float(expected[0]), 0.0)
     np.testing.assert_allclose(rates(0.0, 12.5), expected, rtol=1.0e-5, atol=1.0e-8)
+
+
+def test_reflected_armature_in_mimic_momentum_schedule(test, device):
+    """Pair a momentum solver's sweeps from the same armature for joint and geared motor armature."""
+    children = "".join(
+        f'<body><joint name="f{i}" type="slide" axis="1 0 0"/><geom type="sphere" size=".01" mass="1"/></body>'
+        for i in range(3)
+    )
+    equalities = "".join(f'<joint joint1="f{i}" joint2="leader"/>' for i in range(3))
+
+    def flags(joint_armature, motor_armature):
+        xml = f"""<mujoco><worldbody><body>
+        <joint name="leader" type="slide" axis="1 0 0" armature="{joint_armature}"/>
+        <geom type="sphere" size=".01" mass=".002"/>{children}</body></worldbody>
+        <equality>{equalities}</equality>
+        <actuator><motor joint="leader" gear="2" armature="{motor_armature}"/></actuator></mujoco>"""
+        model = _model(xml, device)
+        solver = SolverSteel(model, iterations=8, nesterov_momentum=True)
+        # Joint-equality worlds are flagged during a step.
+        solver.step(model.state(), model.state(), model.control(), None, 0.01)
+        return solver._world_symmetric_momentum.numpy().tolist()
+
+    # Three 1 kg followers of a 2 g leader are strongly coupled; 50 kg of leader armature decouples them.
+    test.assertEqual(flags(0.0, 0.0), [1])
+    test.assertEqual(flags(50.0, 0.0), [0])
+    test.assertEqual(flags(0.0, 12.5), [0])
 
 
 def test_shared_target_damping_is_independent_of_solver_order(test, device):
@@ -274,6 +306,12 @@ for _name, _func in (
     ("test_massless_joint_is_rejected", test_massless_joint_is_rejected),
 ):
     add_function_test(TestSteelDampratio, _name, _func, devices=get_test_devices())
+add_function_test(
+    TestSteelDampratio,
+    "test_reflected_armature_in_mimic_momentum_schedule",
+    test_reflected_armature_in_mimic_momentum_schedule,
+    devices=get_cuda_test_devices(),
+)
 
 
 if __name__ == "__main__":
