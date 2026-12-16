@@ -287,7 +287,7 @@ def launch_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads
         build_mf_angular_friction_rows,
         dim=threads,
         inputs=[
-            contacts.rigid_contact_count,
+            solver._vmm_step_contact_count(contacts),
             threads,
             contacts.rigid_contact_normal,
             contacts.rigid_contact_shape0,
@@ -329,7 +329,7 @@ def launch_propagation_free_rigid_angular_friction_rows(solver, state_aug, conta
         build_propagation_free_rigid_angular_rows,
         dim=threads,
         inputs=[
-            contacts.rigid_contact_count,
+            solver._vmm_step_contact_count(contacts),
             threads,
             contacts.rigid_contact_normal,
             contacts.rigid_contact_shape0,
@@ -372,7 +372,7 @@ def accumulate_free_rigid_angular_wrenches(solver, contacts, rigid_contact_max: 
         accumulate_free_rigid_angular_wrenches_from_impulses,
         dim=rigid_contact_max,
         inputs=[
-            contacts.rigid_contact_count,
+            solver._vmm_step_contact_count(contacts),
             rigid_contact_max,
             solver._contact_world,
             solver._contact_slot,
@@ -405,7 +405,7 @@ def report_free_rigid_angular_contact_torques(solver, contacts, inv_dt: float, c
         add_free_rigid_angular_torques_to_contact_f,
         dim=contact_f.shape[0],
         inputs=[
-            contacts.rigid_contact_count,
+            solver._vmm_step_contact_count(contacts),
             contacts.rigid_contact_max,
             solver._contact_world,
             solver._contact_slot,

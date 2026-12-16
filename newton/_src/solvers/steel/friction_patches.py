@@ -1705,6 +1705,15 @@ class _FrictionPatchState:
                 )
         self._active_capacity = target
         self._flood_tiles = min(target // (_FLOOD_MIN_CONTACTS + 1) + 1, 1024)
+        # Prewarm CUB radix-sort scratch at the new active_capacity outside capture without touching `previous`.
+        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, target, 0, self._sort_end_bit)
+        wp.launch(
+            _fill_int64_sentinel,
+            dim=target * 2,
+            inputs=[self.current.keys, 0, target * 2],
+            device=self._device,
+        )
+        self._vmm_generation = getattr(self, "_vmm_generation", 0) + 1
         return self._active_capacity
 
     def vmm_stats(self) -> dict[str, int | bool]:
@@ -1825,6 +1834,8 @@ class _FrictionPatchState:
         angular_mu=None,
         recovery_phi=None,
         dt=0.0,
+        contact_count=None,
+        allow_partial_capture: bool = False,
     ):
         """Build this step's friction patches.
 
@@ -1833,7 +1844,7 @@ class _FrictionPatchState:
         per-shape friction modes that enable the rows. Such
         contacts then share a patch only if their pair coefficients match.
         """
-        if self._vmm_enabled and self._active_capacity < self.capacity:
+        if self._vmm_enabled and self._active_capacity < self.capacity and not allow_partial_capture:
             if _vmm.is_stream_capturing(wp.get_stream(model.device)):
                 raise RuntimeError(
                     "SolverSteel VMM buffers must be pre-mapped via ensure_virtual_memory_rows(full=True) "
@@ -1842,12 +1853,13 @@ class _FrictionPatchState:
             n_contacts = self._vmm_pinned_count.read_from_device(contacts.rigid_contact_count)[0]
             if n_contacts > self._active_capacity:
                 self.ensure_capacity(n_contacts)
+        cc = contact_count if contact_count is not None else contacts.rigid_contact_count
         cap = self._active_capacity
         wp.launch(
             _prepare,
             dim=cap,
             inputs=[
-                contacts.rigid_contact_count,
+                cc,
                 contacts.rigid_contact_shape0,
                 contacts.rigid_contact_shape1,
                 contacts.rigid_contact_point0,
@@ -1876,19 +1888,19 @@ class _FrictionPatchState:
             ],
             device=model.device,
         )
-        wp.launch(_mark_clean_from, dim=1, inputs=[contacts.rigid_contact_count, self._clean_from], device=model.device)
+        wp.launch(_mark_clean_from, dim=1, inputs=[cc, self._clean_from], device=model.device)
         wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, cap, 0, self._sort_end_bit)
         if frozen_bodies is not None:
             wp.launch(
                 _check_frozen_carry,
                 dim=cap,
-                inputs=[contacts.rigid_contact_count, frozen_bodies, self.current, self.previous],
+                inputs=[cc, frozen_bodies, self.current, self.previous],
                 device=model.device,
             )
             wp.launch(
                 _carry_frozen_pairs,
                 dim=cap,
-                inputs=[contacts.rigid_contact_count, state.body_q, frozen_bodies, self.current, self.previous],
+                inputs=[cc, state.body_q, frozen_bodies, self.current, self.previous],
                 device=model.device,
             )
         # The warp-per-pair flood matches the serial one exactly; the switch exists so
@@ -1901,7 +1913,7 @@ class _FrictionPatchState:
                 dim=cap,
                 inputs=[
                     cap,
-                    contacts.rigid_contact_count,
+                    cc,
                     self.current.keys,
                     _FLOOD_MIN_CONTACTS,
                     frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
@@ -1919,7 +1931,7 @@ class _FrictionPatchState:
                     cap,
                     self._flood_pair_list,
                     self._flood_pair_count,
-                    contacts.rigid_contact_count,
+                    cc,
                     model.shape_transform,
                     model.shape_collision_radius,
                     self.current,
@@ -1932,7 +1944,7 @@ class _FrictionPatchState:
             _build,
             dim=cap,
             inputs=[
-                contacts.rigid_contact_count,
+                cc,
                 state.body_q,
                 self.previous_q,
                 model.shape_transform,
@@ -1984,9 +1996,11 @@ class _FrictionPatchState:
             device=src_q.device,
         )
 
-    def store(self, state, contacts=None):
+    def store(self, state, contacts=None, *, contact_count=None):
         """Carry this step's patch history; without ``contacts`` every capacity row is copied."""
-        if contacts is not None:
+        if contact_count is not None:
+            count = contact_count
+        elif contacts is not None:
             count = contacts.rigid_contact_count
         else:
             if getattr(self, "_full_count", None) is None:
