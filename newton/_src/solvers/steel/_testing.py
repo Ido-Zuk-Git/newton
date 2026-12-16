@@ -43,9 +43,9 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``closure_direct_eps`` (row regularization, default ``1e-3``), ``closure_direct_bias``
     (``"baumgarte"`` or ``"implicit"`` with ``closure_direct_timeconst`` [s] and
     ``closure_direct_dampratio``), ``closure_direct_pivot_floor`` and ``closure_direct_pivot_shift``
-    (defaults ``1e-4`` and ``1e-3``: a world whose factor meets a pivot at or below the floor times its
-    diagonal entry of ``K``, which float32 cannot resolve, is factored again with the shift times
-    ``diag(K)`` added, also in the refinements' proximal term; ``_closure_direct_sparse.status[0]``
+    (defaults ``1e-4 * min(1, closure_direct_eps / 1e-3)`` and ``1e-3``: a world whose factor meets a pivot at or
+    below the floor times its diagonal entry of ``K``, which float32 cannot resolve, is factored again with the shift
+    times ``diag(K)`` added, also in the refinements' proximal term; ``_closure_direct_sparse.status[0]``
     counts those refactors), ``closure_ds_threads`` (threads per world block),
     ``closure_ds_bc`` (update columns per pass) and ``closure_ds_timing`` (per-world phase times).
     The shift trades accuracy along the nearly singular direction for a finite factor: on a flat scissor's
@@ -98,6 +98,37 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``SolverSteel(nesterov_momentum=True)`` adds Steel's Nesterov momentum to them, which on a gripper holding an
     object lets one substep reach what plain sweeps need many substeps for. Without ``"elim"``, joint limits and swept
     mimic rows raise :class:`NotImplementedError`, as does a free rigid body or more than one articulation per world.
+    ``closure_direct_contacts="sweep"`` instead keeps every other row (contacts and their friction and torsion, joint
+    limits, joint friction, mimic rows, PGS drive rows, joint velocity limits, DISTANCE joint limits and mesh recovery
+    contacts, with contact compliance and adhesion, on any articulation or free rigid body of the world) on Steel's
+    regular row builders and sweeps them with Steel's regular matrix-free Gauss-Seidel kernel after the closure solve,
+    for ``closure_direct_contact_sweeps`` sweeps; only the mechanism's block of each row's response is ``K^-1 J^T``,
+    refined ``closure_direct_contact_refinements`` times as for ``"elim"``, and the closure rows take their share of the
+    swept impulses afterwards. It accepts contact warm start, ``nesterov_momentum=True`` and ``velocity_iterations``
+    (the velocity-only pass solves the closures again from the position pass's velocity with the unbiased right-hand
+    side and the same factor, then sweeps the other rows with the position pass's responses). The drive rows'
+    descriptors are formed after the closure factor, and the direct solve's mass matrix keeps the implicit passive joint
+    damping. Joint velocity limits are swept as on the serial path, per ``velocity_limit_mode``: by default each row
+    accumulates an impulse it releases once other rows such as contacts slow the joint, with ``"stateless"`` each
+    visit applies only the current overshoot's correction and never releases it. With the closures factored a
+    correction moves only the mechanism's free motion, so on a looped mechanism alone even stateless limits hold where
+    the constrained solution has them (matched to 3e-7 rad/s on a four-bar and 8e-5 rad/s on a Robotiq 2F-85 before
+    contact, where the stateless serial sweep keeps corrections fired on the unconverged loop's transient rates and is
+    0.1-0.45 rad/s off). When other rows slow a limited joint after a stateless correction fired in the same solve,
+    neither path releases it: both brake the joint below its limit and their fixed points differ. ``status[7]`` of the
+    direct solve counts only the worlds whose limits still fail after the sweep. It
+    refuses, with :class:`NotImplementedError` at
+    construction, the options that replace that sweep or its response path or split it: ``row_schedule`` other than
+    ``"interleaved"``, bilateral pre-elimination (use ``closure_direct_mimic="factor"``), rod joints and
+    ``solve_mode="colored"``, and as guards ``articulated_contact_response="propagation"`` (the constructor already
+    rejects it with loop-closing joints), the sparse mass matrix and the sparse-diagonal contact solve (chosen only
+    without loop-closing joints) and the paired response (not chosen for the loop-closed mechanism). It needs one
+    loop-closed articulation per world, identical across worlds and in world order, and no other articulation of its DOF
+    count (a free rigid body counts as six). ``closure_sweep_row_offset=True`` stores no ``J`` / ``Y`` row of each
+    world's leading factored rows (same results bit for bit, less memory); it raises :class:`NotImplementedError` with
+    ``drive_mode="rows"`` (the drive rows come before the factored rows) and :class:`ValueError` when the factored rows
+    leave no slot of ``articulation_constraint_max``. In either layout a closure or factored mimic row disabled at
+    runtime keeps its slots as inert placeholders, so the other rows never move into the factored rows' slots.
     ``closure_compact_worlds_per_warp`` packs that many worlds into each warp of those sweeps (1, 2, 4, 8,
     16 or 32, each world on ``32 / G`` lanes; same results to float32 rounding, bitwise when ``32 / G`` lanes
     cover the longest DOF path). The default ``"auto"`` keeps one world per warp until the warps no longer fit
