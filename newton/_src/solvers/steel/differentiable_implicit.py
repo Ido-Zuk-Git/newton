@@ -24,7 +24,8 @@ by the forward (``row_w < 1``) solves ``w_i + D_i lambda_i = 0`` with ``D_i = di
 active equation adds ``D_i`` and differentiates it in ``diag_i``. Friction coefficients are constant. Worlds with other
 row kinds or a zero pivot get NaN gradients.
 
-A velocity-limit impulse only grows during the solve, so it can stop at ``lambda > 0`` with ``w > 0`` (stuck). Its
+Under ``velocity_limit_mode="stateless"`` a velocity-limit impulse only grows during the solve, so it can stop at
+``lambda > 0`` with ``w > 0`` (stuck). Its
 value then depends on the sweep history, which no fixed-point linearization sees, so such a world is unsupported too,
 unless ``freeze_stuck``: then the stuck impulse is a constant, as the production forward's history-dependent
 velocity-limit impulses are.

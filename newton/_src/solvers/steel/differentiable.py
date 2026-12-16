@@ -191,8 +191,15 @@ def validate_differentiable_options(model: Model, production_forward: bool, opti
 def validate_differentiable_model(solver: SolverSteel) -> None:
     """Raise for model features and resolved kernels the differentiable step does not reproduce."""
     plan = solver._model_plan
+    mirrored = (solver._differentiable_options or DifferentiableOptions()).forward == "mirrored"
+    velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
     checks = (
         (solver._velocity_limits_fused, "fuse_joint_velocity_limits=False"),
+        # The mirrored sweeps clamp velocity limits statelessly; the default step releases them.
+        (
+            mirrored and velocity_limits and not solver._stateless_velocity_limits,
+            'velocity_limit_mode="stateless" for velocity limits under forward="mirrored"',
+        ),
         (solver._connect_count, "no loop-closing joints"),
         (
             not np.array_equal(plan.articulation_joint_end, solver.model.articulation_start.numpy()[1:]),
@@ -234,7 +241,8 @@ class DifferentiableOptions:
     dense solve per world, so its cost does not grow with the iteration count; it assumes a converged solve, treats
     friction coefficients as constant, and requires no PhysX drive rows. Friction patches pool each region's normal
     load in the friction cone. Mimic rows are held as equalities, and joint and rigid-body velocity-limit rows while
-    their impulse is positive. A velocity-limit impulse only grows during the solve, so on coupled DOFs it can stay
+    their impulse is positive. Under ``velocity_limit_mode="stateless"`` a velocity-limit impulse only grows during
+    the solve, so on coupled DOFs it can stay
     positive with the row's velocity inside the limit; that value depends on the sweep history. A world with such a
     row, or with rows it cannot otherwise linearize, or whose system is singular, gets NaN input adjoints.
     ``"barrier"`` keeps the hard forward and differentiates a log-barrier problem on the same rows instead (see
@@ -300,7 +308,8 @@ class DifferentiableOptions:
     start, colored and propagation solves, ``parallel_tree`` and ``update_mass_matrix_interval > 1`` (whose stale
     mass matrix the adjoint treats as fresh). Without an active :class:`warp.Tape` only the default step runs.
     ``"mirrored"`` runs the step's own fixed-selection forward with plain sweeps, which the unrolled and truncated
-    adjoints differentiate. ``None`` selects ``"production"`` for the implicit and barrier adjoints and
+    adjoints differentiate; its velocity-limit rows are stateless clamps, so with velocity limits it requires
+    ``velocity_limit_mode="stateless"``. ``None`` selects ``"production"`` for the implicit and barrier adjoints and
     ``"mirrored"`` for the others."""
     forward_residual_tolerance: float = 1.0e-2
     """Largest row relative-velocity change ``|C (lambda' - lambda)|`` [m/s or rad/s] one further plain sweep may
@@ -3425,10 +3434,10 @@ class DifferentiableStep:
     def _gather_velocity_limit_impulses(
         self, b: _StepBuffers, c: _ContactBuffers, v_hat: wp.array, rhs: wp.array
     ) -> None:
-        """Joint and rigid-body velocity-limit rows: the default step's projection is stateless and keeps only its
-        last visit's impulse, so the accumulated impulses are solved from the velocity it applied, ``C_ll lambda_l = J_l
-        (qd_forward - v_hat - Y lambda_others)``. Rows its sweeps left inside the limit with a positive impulse are
-        history; the implicit adjoint holds them constant (``freeze_stuck``)."""
+        """Joint and rigid-body velocity-limit rows: the accumulated impulses are solved from the velocity the default
+        step applied, ``C_ll lambda_l = J_l (qd_forward - v_hat - Y lambda_others)``, since a stateless projection
+        keeps only its last visit's impulse. Rows its sweeps left inside the limit with a positive impulse are history;
+        the implicit adjoint holds them constant (``freeze_stuck``)."""
         solver = self.solver
         device = solver.model.device
         worlds, rows = solver._world_count, c.max_rows

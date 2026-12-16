@@ -2040,9 +2040,7 @@ class _FrictionPatchState:
         frame = _PatchFrame()
         for name in _PatchFrame.vars:
             count = (
-                min(getattr(self.previous, name).shape[0], self.history_max)
-                if name in _CARRIED_HISTORY_FIELDS
-                else 0
+                min(getattr(self.previous, name).shape[0], self.history_max) if name in _CARRIED_HISTORY_FIELDS else 0
             )
             setattr(frame, name, wp.empty(count, dtype=getattr(self.previous, name).dtype, device=device))
         return frame, wp.empty_like(self.previous_q)

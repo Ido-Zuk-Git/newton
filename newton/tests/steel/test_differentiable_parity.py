@@ -45,6 +45,8 @@ _PARITY_PROFILE = {
     **_PRODUCTION_PROFILE,
     "friction_anchor_beta": 0.0,
     "enable_joint_velocity_limits": False,
+    # The gripper's free bodies carry speed limits, which the mirrored forward clamps statelessly.
+    "velocity_limit_mode": "stateless",
     "free_rigid_rolling_friction": 0.0,
     "enable_sleeping": False,
     "nesterov_momentum": False,

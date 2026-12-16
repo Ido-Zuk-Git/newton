@@ -149,6 +149,7 @@ def test_velocity_limits_under_every_adjoint(test, device):
             "friction_anchor_beta": 0.0,
             "enable_joint_velocity_limits": True,
             "velocity_limit_activation_fraction": 0.7,
+            "velocity_limit_mode": "stateless",
             "enable_joint_limits": limits,
             "joint_limit_activation_gap": 0.2,
         }
@@ -188,7 +189,12 @@ def _build_speed_limited_box(device, *, requires_grad=True):
 
 def test_rigid_velocity_limits_under_implicit_adjoints(test, device):
     """Free-body speed-limit rows, the same row kind, under the implicit and barrier adjoints."""
-    options = {"iterations": 16, "friction_anchor_beta": 0.0, "articulation_constraint_max": 32}
+    options = {
+        "iterations": 16,
+        "friction_anchor_beta": 0.0,
+        "articulation_constraint_max": 32,
+        "velocity_limit_mode": "stateless",
+    }
     _check_forward_and_gradient(
         test,
         device,
@@ -211,6 +217,7 @@ def test_stuck_velocity_limit_rows_are_unsupported(test, device):
         "enable_joint_limits": False,
         "enable_joint_velocity_limits": True,
         "velocity_limit_activation_fraction": 0.7,
+        "velocity_limit_mode": "stateless",
     }
     for adjoint in ("implicit", "barrier"):
         model = _build_limited_chain(device, velocity_limit=1.5)

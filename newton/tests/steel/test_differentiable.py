@@ -212,6 +212,19 @@ def test_rejects_unsupported_configs(test, device):
     )
     with test.assertRaisesRegex(ValueError, "no rod joints"):
         SolverSteel(rods.finalize(device=device, requires_grad=True), differentiable=True)
+    with test.assertRaisesRegex(ValueError, 'velocity_limit_mode="stateless"'):
+        SolverSteel(
+            _build_limited_chain(device, velocity_limit=1.0),
+            differentiable=True,
+            enable_joint_limits=False,
+            enable_joint_velocity_limits=True,
+        )
+    newton.solvers.SolverSteel(
+        _build_limited_chain(device, velocity_limit=1.0),
+        differentiable=True,
+        enable_joint_limits=False,
+        enable_joint_velocity_limits=True,
+    )
     if wp.get_device(device).is_cuda:
         with test.assertRaisesRegex(ValueError, "fuse_joint_velocity_limits=False"):
             SolverSteel(
@@ -2091,7 +2104,12 @@ _LIMIT_CASES = (
     ({"enable_joint_limits": True, "joint_limit_activation_gap": 0.2}, 1.0e6),
     ({"enable_joint_limits": True}, 1.0e6),
     (
-        {"enable_joint_limits": False, "enable_joint_velocity_limits": True, "velocity_limit_activation_fraction": 0.7},
+        {
+            "enable_joint_limits": False,
+            "enable_joint_velocity_limits": True,
+            "velocity_limit_activation_fraction": 0.7,
+            "velocity_limit_mode": "stateless",
+        },
         1.5,
     ),
     (
@@ -2100,6 +2118,7 @@ _LIMIT_CASES = (
             "joint_limit_activation_gap": 0.2,
             "enable_joint_velocity_limits": True,
             "velocity_limit_activation_fraction": 0.7,
+            "velocity_limit_mode": "stateless",
             "deterministic": wp.DeterministicMode.RUN_TO_RUN,
         },
         1.5,
