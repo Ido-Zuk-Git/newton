@@ -9544,7 +9544,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             or (
                 not self._contact_compliance
                 and not self._adhesion_enabled
-                and self._immediate_colors is None
+                and not (self._articulated_contact_response == "immediate" and self._solve_mode == "colored")
                 and not (self._contact_torsion_enabled and not self._contact_torsion_device)
             )
         )
