@@ -3912,7 +3912,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 moves the response toward one that keeps the closures exactly shut. The default 1 brings the
                 per-step closure opening of a landing four-bar from about 5 um to the iterative sweep's
                 0.01 um. Its cost depends on the mechanism: on our benchmarks it ranged from about 1% of a frame on
-                a gripper to more than 20% on walking mechanisms with many contacts; more refinements cost more
+                a gripper, through 20 to 30% on walking mechanisms, to about two thirds on a dropped Hoberman
+                sphere with many contacts and closures; more refinements cost more
                 and are not more accurate. ``0`` uses ``y_0``: many of our tuned presets use it where the
                 closure gap stays within tolerance without the refinement, whether with a small
                 ``closure_direct_eps`` or at the default. A non-negative integer; setting it
