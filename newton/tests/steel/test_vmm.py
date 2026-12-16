@@ -757,7 +757,9 @@ class TestSolverSteelVmm(unittest.TestCase):
     def test_vmm_dense_world_and_friction_patches_growth_and_bitwise_parity(self) -> None:
         """Stage 2 dense _J_world/_Y_world VMM and _FrictionPatchState VMM grow cleanly and match dense bitwise."""
         model = _build_mixed_response_model("cuda:0", world_count=512, static_support=True, friction=0.7)
-        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        pipe = newton.CollisionPipeline(
+            model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
+        )
         contacts = pipe.contacts()
         common = dict(
             articulation_constraint_max=256,
@@ -1086,7 +1088,9 @@ class TestSolverSteelVmm(unittest.TestCase):
         builder = newton.ModelBuilder()
         builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
         model = builder.finalize(device="cuda:0")
-        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        pipe = newton.CollisionPipeline(
+            model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
+        )
         contacts = pipe.contacts()
         common = dict(
             free_body_constraint_max=128,
@@ -1149,7 +1153,9 @@ class TestSolverSteelVmm(unittest.TestCase):
         builder = newton.ModelBuilder()
         builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
         model = builder.finalize(device="cuda:0")
-        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        pipe = newton.CollisionPipeline(
+            model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
+        )
         contacts = pipe.contacts()
         common = dict(
             free_body_constraint_max=128,
@@ -1241,7 +1247,9 @@ class TestSolverSteelVmm(unittest.TestCase):
         SolverSteel.register_custom_attributes(builder)
         builder.replicate(tmpl, world_count=2048, spacing=(4.0, 0.5, 0.0))
         model = builder.finalize(device="cuda:0")
-        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
+        pipe = newton.CollisionPipeline(
+            model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
+        )
         contacts = pipe.contacts()
         vmm = SolverSteel(
             model,
@@ -1262,7 +1270,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             pipe.collide(s0, contacts)
             raw_n = int(contacts.rigid_contact_count.numpy()[0])
             self.assertGreater(raw_n, 65536)
-            obs = vmm.observables(contact_f=True)
+            obs = vmm.observables(vmm.ObservableKind.CONTACT_F)
             # Poison tail of contact_f and persistent sleeping force history before replay.
             obs.contact_f.fill_(wp.spatial_vector(99.0, 99.0, 99.0, 0.0, 0.0, 0.0))
             vmm._sleeping.contact_force_history.fill_(wp.vec3(77.0, 77.0, 77.0))
