@@ -87,6 +87,9 @@ class _Workspace:
     normal: wp.array[wp.vec3]
     point: wp.array[wp.vec3]
     gap: wp.array[float]
+    hydroelastic: wp.array[int]
+    weight: wp.array[float]
+    pure: wp.array[int]
     owner: wp.array[int]
     eligible: wp.array[int]
     anchor: wp.array[int]
@@ -120,6 +123,56 @@ def _member_contact(work: _Workspace, family: int, world: int, row: int):
     elif row >= 0 and row < work.row_contact.shape[1]:
         return work.row_contact[world, row]
     return -1
+
+
+@wp.func
+def _footprint_weight(work: _Workspace, c: int, unit: int):
+    """Return a member's footprint weight: its own, or with ``unit`` 1 when it is a touching hydroelastic member."""
+    if unit == 0:
+        return work.weight[c]
+    if work.hydroelastic[c] != 0 and work.gap[c] <= _TOUCH_TOLERANCE:
+        return 1.0
+    return 0.0
+
+
+@wp.func
+def _hydroelastic_spread(work: _Workspace, rep: int, lead: int):
+    """Return the weighted mean radius of a group's hydroelastic members, or 0 without one.
+
+    Members weigh their stiffness times their penetration; when none penetrates, each touching hydroelastic member
+    weighs 1. A group with weight also turns its lead's normal to the members' weighted mean normal, which the row
+    then uses. The walk follows the group's member chain in contact order, as the host oracle sums.
+    """
+    unit = int(1)
+    member = rep
+    while member >= 0:
+        if work.weight[member] > 0.0:
+            unit = 0
+        member = work.next_member[member]
+    total = float(0.0)
+    normal = wp.vec3(0.0)
+    center = wp.vec3(0.0)
+    member = rep
+    while member >= 0:
+        weight = _footprint_weight(work, member, unit)
+        total = total + weight
+        normal = normal + weight * work.normal[member]
+        center = center + weight * work.point[member]
+        member = work.next_member[member]
+    length = wp.sqrt(_host_dot3(normal, normal))
+    if total <= 0.0 or length <= 0.0:
+        return 0.0
+    normal = normal / length
+    center = center / total
+    spread = float(0.0)
+    member = rep
+    while member >= 0:
+        offset = work.point[member] - center
+        offset = offset - _host_dot3(normal, offset) * normal
+        spread = spread + _footprint_weight(work, member, unit) * wp.sqrt(_host_dot3(offset, offset))
+        member = work.next_member[member]
+    work.normal[lead] = normal
+    return spread / total
 
 
 @wp.kernel(enable_backward=False)
@@ -171,12 +224,11 @@ def _gather(
     work.lead[c] = -1
     work.coefficient[c] = 0.0
     work.spare[c] = -1
+    work.pure[c] = 0
     if c == 0 and (count[0] > input_capacity or count[0] < 0):
         wp.atomic_or(work.status, 0, 1)
     if c >= wp.min(count[0], input_capacity):
         return
-    if has_stiffness != 0 and stiffness[c] > 0.0:
-        wp.atomic_or(work.status, 0, 2)
     world = worlds[c]
     slot = slots[c]
     if slot < 0 or world < 0 or world >= world_count:
@@ -213,7 +265,11 @@ def _gather(
         return
     if wp.max(shape_radius[a], shape_radius[b]) <= 0.0:
         return
-    if supported[a] == 0 or supported[b] == 0:
+    hydroelastic = int(0)
+    if has_stiffness != 0 and stiffness[c] > 0.0:
+        hydroelastic = 1
+    # A hydroelastic footprint is measured, so its geometry needs no closed-form radius.
+    if hydroelastic == 0 and (supported[a] == 0 or supported[b] == 0):
         return
     anchor = int(base_rows == 3)
     row_end = row_count[world]
@@ -248,7 +304,8 @@ def _gather(
     pa -= margin_a[c] * normal
     pb += margin_b[c] * normal
     gap = _host_dot3(normal, pa - pb)
-    if gap > _TOUCH_TOLERANCE and patch_mode == 0:
+    # A hydroelastic group also holds its separated (speculative) contacts, which can carry load.
+    if gap > _TOUCH_TOLERANCE and patch_mode == 0 and hydroelastic == 0:
         work.eligible[c] = 0
         return
     work.eligible[c] = 1
@@ -259,6 +316,10 @@ def _gather(
     work.normal[c] = normal
     work.point[c] = 0.5 * (pa + pb)
     work.gap[c] = gap
+    work.hydroelastic[c] = hydroelastic
+    work.weight[c] = 0.0
+    if hydroelastic != 0:
+        work.weight[c] = stiffness[c] * wp.max(-gap, 0.0)
     work.anchor[c] = anchor
     # Valid row allocation gives a unique contact per normal slot.
     if family == _DENSE:
@@ -344,7 +405,7 @@ def _group_patches(
     if coefficient <= 0.0:
         return
     work.coefficient[rep] = coefficient
-    work.radius[rep] = radius
+    work.radius[rep] = wp.max(radius, _hydroelastic_spread(work, rep, touching))
     work.lead[rep] = touching
 
 
@@ -507,6 +568,83 @@ def _link_propagation_group(
 
 
 @wp.kernel(enable_backward=False)
+def _link_hydroelastic_pairs(contact_capacity: int, work: _Workspace):
+    """Group the contacts of each shape pair whose eligible contacts are all hydroelastic, one thread per contact.
+
+    Such a pair forms one group whatever its normals: its first contact leads it and the members chain in contact
+    order, which is what the ordered greedy clustering of :func:`_group_world` builds for it, one contact at a time.
+    """
+    i = wp.tid()
+    key = work.keys[i]
+    if key == wp.int64(9223372036854775807):
+        return
+    c = work.indices[i]
+    if work.eligible[c] != 1 or work.hydroelastic[c] == 0:
+        return
+    stride = wp.int64(contact_capacity + 1)
+    segment = key // stride
+    start = _lower_bound(work.keys, segment * stride, contact_capacity)
+    end = _lower_bound(work.keys, (segment + wp.int64(1)) * stride, contact_capacity)
+    head = int(-1)
+    following = int(-1)
+    last = int(-1)
+    for j in range(start, end):
+        other = work.indices[j]
+        if work.eligible[other] != 1:
+            continue
+        if work.shape_a[other] != work.shape_a[c] or work.shape_b[other] != work.shape_b[c]:
+            continue
+        if work.hydroelastic[other] == 0:
+            return
+        if head < 0:
+            head = other
+        if j > i and following < 0:
+            following = other
+        last = other
+    work.pure[c] = 1
+    work.group[c] = head
+    work.first_pair[c] = head
+    work.next_member[c] = following
+    if c == head:
+        work.tail[c] = last
+
+
+@wp.kernel(enable_backward=False)
+def _summarize_hydroelastic_pairs(
+    mu: wp.array2d[float],
+    propagation_mu: wp.array2d[float],
+    shape_radius: wp.array[float],
+    work: _Workspace,
+):
+    """Give each group of :func:`_link_hydroelastic_pairs` its coefficient, radius and lead, as :func:`_group_world` does."""
+    rep = wp.tid()
+    if work.pure[rep] == 0 or work.group[rep] != rep:
+        return
+    anchor_count = int(0)
+    first_anchor = int(-1)
+    touching = int(-1)
+    radius = float(0.0)
+    member = rep
+    while member >= 0:
+        radius = wp.max(radius, wp.max(shape_radius[work.shape_a[member]], shape_radius[work.shape_b[member]]))
+        if work.anchor[member] != 0:
+            anchor_count += 1
+            if first_anchor < 0:
+                first_anchor = member
+        if touching < 0 and work.gap[member] <= _TOUCH_TOLERANCE:
+            touching = member
+        member = work.next_member[member]
+    if first_anchor < 0 or touching < 0:
+        return
+    coefficient = _family_mu(work.family[rep], mu, propagation_mu, work.world[rep], work.slot[first_anchor] + 1)
+    if coefficient <= 0.0:
+        return
+    work.coefficient[rep] = coefficient
+    work.radius[rep] = wp.max(radius, _hydroelastic_spread(work, rep, touching))
+    work.lead[rep] = touching
+
+
+@wp.kernel(enable_backward=False)
 def _group_world(
     contact_capacity: int,
     world_count: int,
@@ -538,7 +676,8 @@ def _group_world(
     # greedy clustering without any scan over another world's witnesses.
     for i in range(start, end):
         c = work.indices[i]
-        if work.eligible[c] != 1:
+        # _link_hydroelastic_pairs grouped the pairs whose contacts are all hydroelastic.
+        if work.eligible[c] != 1 or work.pure[c] != 0:
             continue
         first_pair = c
         chosen = int(-1)
@@ -557,7 +696,8 @@ def _group_world(
             if work.group[other] != other:
                 continue
             compatible = bool(True)
-            if patch_mode == 0:
+            # The touching hydroelastic contacts of one shape pair form one curved patch.
+            if patch_mode == 0 and (work.hydroelastic[c] == 0 or work.hydroelastic[other] == 0):
                 member = other
                 while member >= 0:
                     if _host_dot3(work.normal[c], work.normal[member]) < _NORMAL_COSINE:
@@ -567,6 +707,8 @@ def _group_world(
                     member = work.next_member[member]
             if compatible and chosen < 0:
                 chosen = other
+                # Later witnesses have higher indices: neither the choice nor first_pair can change.
+                break
         if chosen < 0:
             chosen = c
         else:
@@ -577,7 +719,7 @@ def _group_world(
 
     for i in range(start, end):
         rep = work.indices[i]
-        if work.group[rep] != rep:
+        if work.group[rep] != rep or work.pure[rep] != 0:
             continue
         rejected = bool(False)
         anchor_count = int(0)
@@ -620,7 +762,7 @@ def _group_world(
         if coefficient <= 0.0:
             continue
         work.coefficient[rep] = coefficient
-        work.radius[rep] = radius
+        work.radius[rep] = wp.max(radius, _hydroelastic_spread(work, rep, touching))
         work.lead[rep] = touching
 
     row = row_count[world]
@@ -629,6 +771,16 @@ def _group_world(
     for i in range(start, end):
         rep = work.indices[i]
         if patch_mode != 0:
+            if work.lead[rep] >= 0:
+                if family == _DENSE:
+                    requested += 1
+                    row = _append_group(work, rep, world, row, row_capacity)
+                else:
+                    spin = _link_propagation_group(
+                        work, rep, world, spin, host_last_row, torsion_head, torsion_first, torsion_next
+                    )
+        elif work.group[rep] == rep and work.pure[rep] != 0:
+            # A pair of hydroelastic contacts forms a single group.
             if work.lead[rep] >= 0:
                 if family == _DENSE:
                     requested += 1
@@ -670,6 +822,7 @@ def _apply_rows(
     rebound_velocity: wp.array2d[float],
     membership: wp.array2d[int],
     row_radius: wp.array2d[float],
+    row_axis: wp.array2d[wp.vec3],
     propagation_body_a: wp.array2d[int],
     propagation_body_b: wp.array2d[int],
     propagation_J_a: wp.array3d[float],
@@ -679,6 +832,7 @@ def _apply_rows(
     propagation_mu: wp.array2d[float],
     propagation_target: wp.array2d[float],
     propagation_row_radius: wp.array2d[float],
+    propagation_row_axis: wp.array2d[wp.vec3],
 ):
     c = wp.tid()
     if work.status[0] != 0:
@@ -704,6 +858,7 @@ def _apply_rows(
         propagation_parent[world, row] = lead_row
         propagation_mu[world, row] = work.coefficient[rep]
         propagation_row_radius[world, row] = work.radius[rep]
+        propagation_row_axis[world, row] = normal
         propagation_target[world, row] = _prescribed_spin(work, lead, body_art, prescribed, body_velocity)
         propagation_body_a[world, row] = body_a
         propagation_body_b[world, row] = body_b
@@ -721,6 +876,7 @@ def _apply_rows(
     parent[world, row] = work.slot[lead]
     mu[world, row] = work.coefficient[rep]
     row_radius[world, row] = work.radius[rep]
+    row_axis[world, row] = work.normal[lead]
     phi[world, row] = 0.0
     rebound_velocity[world, row] = 0.0
     target[world, row] = _prescribed_spin(work, lead, body_art, prescribed, body_velocity)
@@ -866,9 +1022,11 @@ class DeviceTorsionPreparation:
             "spin_row",
             "family",
             "spare",
+            "hydroelastic",
+            "pure",
         ):
             setattr(w, name, wp.empty(self.capacity, dtype=int, device=device))
-        for name in ("gap", "coefficient", "radius"):
+        for name in ("gap", "coefficient", "radius", "weight"):
             setattr(w, name, wp.empty(self.capacity, dtype=float, device=device))
         for name in ("normal", "point"):
             setattr(w, name, wp.empty(self.capacity, dtype=wp.vec3, device=device))
@@ -897,6 +1055,7 @@ class DeviceTorsionPreparation:
         self._dummy_rows_int = wp.full((1, 1), -1, dtype=int, device=device)
         self._dummy_rows_float = wp.zeros((1, 1), dtype=float, device=device)
         self._dummy_rows_vector = wp.zeros((1, 1, 6), dtype=float, device=device)
+        self._dummy_rows_axis = wp.zeros((1, 1), dtype=wp.vec3, device=device)
         self._dummy_head = wp.full(1, -1, dtype=int, device=device)
         self._saved_state = None
         self._saved_names = ()
@@ -966,8 +1125,6 @@ class DeviceTorsionPreparation:
             status = int(self.work.status.numpy()[0])
         if status & 1:
             raise RuntimeError("Contact input overflow before contact torsion")
-        if status & 2:
-            raise ValueError("Contact torsion does not support hydroelastic contacts")
         if status & 16:
             raise RuntimeError("Persistent friction patch load ring does not match its contact torsion group")
 
@@ -1030,6 +1187,7 @@ class DeviceTorsionPreparation:
             "_propagation_row_mu": self._dummy_rows_float,
             "_propagation_target_velocity": self._dummy_rows_float,
             "_propagation_torsion_row_radius": self._dummy_rows_float,
+            "_propagation_torsion_row_axis": self._dummy_rows_axis,
             "_propagation_constraint_count": self._dummy_mf_count,
         }
         return [placeholders.get(name, self._dummy_rows_int) for name in names]
@@ -1153,6 +1311,19 @@ class DeviceTorsionPreparation:
             )
         else:
             wp.utils.radix_sort_pairs(w.keys, w.indices, self.capacity)
+            if not patches:
+                wp.launch(_link_hydroelastic_pairs, dim=self.capacity, inputs=[self.capacity, w], device=device)
+                wp.launch(
+                    _summarize_hydroelastic_pairs,
+                    dim=self.capacity,
+                    inputs=[
+                        s._row_mu,
+                        *self._propagation_rows("_propagation_row_mu"),
+                        s._contact_torsion_shape_radius,
+                        w,
+                    ],
+                    device=device,
+                )
             wp.launch(
                 _group_world,
                 dim=self.families * s._world_count,
@@ -1191,6 +1362,7 @@ class DeviceTorsionPreparation:
                 s._row_rebound_velocity,
                 s._contact_torsion_group,
                 s._torsion_row_radius,
+                s._torsion_row_axis,
                 *self._propagation_rows(
                     "_propagation_body_a",
                     "_propagation_body_b",
@@ -1201,6 +1373,7 @@ class DeviceTorsionPreparation:
                     "_propagation_row_mu",
                     "_propagation_target_velocity",
                     "_propagation_torsion_row_radius",
+                    "_propagation_torsion_row_axis",
                 ),
             ],
             device=device,

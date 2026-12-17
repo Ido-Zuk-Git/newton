@@ -5289,6 +5289,7 @@ def accumulate_torsion_wrenches_from_impulses(
     world_row_type: wp.array2d[wp.int32],
     world_row_parent: wp.array2d[wp.int32],
     world_impulses: wp.array2d[wp.float32],
+    world_row_axis: wp.array2d[wp.vec3],
     dense_slot_contact: wp.array2d[int],
     path: int,
     contact_count: wp.array[wp.int32],
@@ -5296,7 +5297,6 @@ def accumulate_torsion_wrenches_from_impulses(
     contact_world: wp.array[wp.int32],
     contact_slot: wp.array[wp.int32],
     contact_path: wp.array[wp.int32],
-    contact_normal: wp.array[wp.vec3],
     contact_shape0: wp.array[int],
     contact_shape1: wp.array[int],
     shape_body: wp.array[int],
@@ -5304,7 +5304,11 @@ def accumulate_torsion_wrenches_from_impulses(
     # outputs
     body_contact_wrench: wp.array[wp.spatial_vector],
 ):
-    """Add each spin row of family ``path`` (0 dense, 2 propagation) to its lead contact's bodies as a torque."""
+    """Add each spin row of family ``path`` (0 dense, 2 propagation) to its lead contact's bodies as a torque.
+
+    The torque is about the row's own axis ``world_row_axis``, which its Jacobian uses: on a hydroelastic group the
+    weighted mean normal, which differs from the lead contact's normal on a curved patch.
+    """
     world, row = wp.tid()
     if row >= world_constraint_count[world] or world_row_type[world, row] != PGS_CONSTRAINT_TYPE_TORSION:
         return
@@ -5317,11 +5321,71 @@ def accumulate_torsion_wrenches_from_impulses(
         return
     if contact_path[c] != path or contact_world[c] != world or contact_slot[c] != lead:
         return
-    torque = world_impulses[world, row] * inv_dt * (-contact_normal[c])
+    torque = world_impulses[world, row] * inv_dt * world_row_axis[world, row]
     if contact_shape0[c] >= 0 and shape_body[contact_shape0[c]] >= 0:
         wp.atomic_add(body_contact_wrench, shape_body[contact_shape0[c]], wp.spatial_vector(wp.vec3(0.0), torque))
     if contact_shape1[c] >= 0 and shape_body[contact_shape1[c]] >= 0:
         wp.atomic_add(body_contact_wrench, shape_body[contact_shape1[c]], wp.spatial_vector(wp.vec3(0.0), -torque))
+
+
+@wp.kernel
+def map_contact_slots(
+    contact_count: wp.array[wp.int32],
+    rigid_contact_max: int,
+    contact_world: wp.array[wp.int32],
+    contact_slot: wp.array[wp.int32],
+    contact_path: wp.array[wp.int32],
+    path: int,
+    # outputs
+    slot_contact: wp.array2d[int],
+):
+    """Record, for family ``path`` (0 dense, 2 propagation), which contact owns each normal-row slot of its world."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], rigid_contact_max):
+        return
+    slot = contact_slot[c]
+    if contact_path[c] == path and slot >= 0:
+        slot_contact[contact_world[c], slot] = c
+
+
+@wp.kernel
+def add_torsion_couples_to_contact_f(
+    world_constraint_count: wp.array[wp.int32],
+    world_row_type: wp.array2d[wp.int32],
+    world_row_parent: wp.array2d[wp.int32],
+    world_impulses: wp.array2d[wp.float32],
+    world_row_axis: wp.array2d[wp.vec3],
+    slot_contact: wp.array2d[int],
+    path: int,
+    contact_count: wp.array[wp.int32],
+    rigid_contact_max: int,
+    contact_world: wp.array[wp.int32],
+    contact_slot: wp.array[wp.int32],
+    contact_path: wp.array[wp.int32],
+    inv_dt: float,
+    # outputs
+    contact_f: wp.array[wp.spatial_vector],
+):
+    """Add each spin row of family ``path`` to the torque part of its lead contact's ``CONTACT_F`` row.
+
+    The couple is the one :func:`accumulate_torsion_wrenches_from_impulses` applies to shape 0's body, about the
+    row's axis. A lead contact has at most one spin row, so no other thread writes its row.
+    """
+    world, row = wp.tid()
+    if row >= world_constraint_count[world] or world_row_type[world, row] != PGS_CONSTRAINT_TYPE_TORSION:
+        return
+    lead = world_row_parent[world, row]
+    if lead < 0:
+        return
+    c = slot_contact[world, lead]
+    # The map is never cleared, so confirm the entry belongs to this step's lead contact.
+    if c < 0 or c >= wp.min(contact_count[0], rigid_contact_max):
+        return
+    if contact_path[c] != path or contact_world[c] != world or contact_slot[c] != lead:
+        return
+    torque = world_impulses[world, row] * inv_dt * world_row_axis[world, row]
+    f = contact_f[c]
+    contact_f[c] = wp.spatial_vector(wp.spatial_top(f), wp.spatial_bottom(f) + torque)
 
 
 @wp.kernel
