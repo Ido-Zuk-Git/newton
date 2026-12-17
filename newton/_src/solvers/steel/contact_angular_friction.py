@@ -138,17 +138,23 @@ def unsupplied_angular_friction(solver, modes: np.ndarray, torsion_radius: np.nd
     on_route = (shape_body < 0) | (route[np.maximum(shape_body, 0)] != 0)
     rows = solver._free_rigid_angular_rows
     none = np.zeros_like(on_route)
-    # Patch torsion, host and device, builds a row only when both shapes have supported geometry.
+    # Patch torsion, host and device, builds a row only when both shapes have supported geometry, or when both are
+    # hydroelastic: their hydroelastic contacts measure the patch.
     geometry = np.isin(model.shape_type.numpy(), _SUPPORTED_TYPES)
+    hydroelastic = (model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)) != 0
     unsupplied = []
-    for bit, radius, supported in (
-        (FRICTION_ROLLING_BIT, none, none),
-        (FRICTION_TORSIONAL_BIT, torsion_radius > 0.0, geometry),
+    for bit, radius, supported, hydro in (
+        (FRICTION_ROLLING_BIT, none, none, none),
+        (FRICTION_TORSIONAL_BIT, torsion_radius > 0.0, geometry, hydroelastic),
     ):
         requested = modes & bit != 0
         # Free-body pairs count only without rows; with rows assumed, only the pairs off the route remain.
-        unsupplied.append(_has_unsupplied_pair(model, requested, on_route, radius, supported, rows, present, True))
-        unsupplied.append(_has_unsupplied_pair(model, requested, on_route, radius, supported, True, present))
+        unsupplied.append(
+            _has_unsupplied_pair(model, requested, on_route, radius, supported, rows, present, True, hydro)
+        )
+        unsupplied.append(
+            _has_unsupplied_pair(model, requested, on_route, radius, supported, True, present, False, hydro)
+        )
     return tuple(unsupplied)
 
 
@@ -541,26 +547,30 @@ def _has_unsupplied_pair(
     rows_enabled: bool,
     present: np.ndarray | None,
     routed_only: bool = False,
+    hydroelastic: np.ndarray | None = None,
 ) -> bool:
     """Whether a candidate pair has a request that neither the free-body rows nor a torsion radius supply.
 
-    A radius supplies a pair off the free-body route whose shapes both have supported torsion ``geometry``. Only
-    ``present`` shapes count (all for ``None``); ``routed_only`` counts only pairs on the free-body route.
+    A radius supplies a pair off the free-body route whose shapes both have supported torsion ``geometry``, or are
+    both ``hydroelastic``. Only ``present`` shapes count (all for ``None``); ``routed_only`` counts only pairs on the
+    free-body route.
     """
+    if hydroelastic is None:
+        hydroelastic = np.zeros_like(requested)
     if present is not None:
         requested = requested & present
     if not np.any(requested):
         return False
-    # Category bits per shape: requested, on route, has a torsion radius, supported torsion geometry.
-    categories = (requested * 1 + on_route * 2 + radius * 4 + geometry * 8).astype(np.int32)
-    a, b = np.divmod(np.arange(256), 16)
-    patch = (((a | b) & 4) != 0) & (((a & b) & 8) != 0)
+    # Category bits per shape: requested, on route, has a torsion radius, supported torsion geometry, hydroelastic.
+    categories = (requested * 1 + on_route * 2 + radius * 4 + geometry * 8 + hydroelastic * 16).astype(np.int32)
+    a, b = np.divmod(np.arange(1024), 32)
+    patch = (((a | b) & 4) != 0) & (((a & b) & 24) != 0)
     # Patch torsion skips free-body pairs, which only the rows supply, so a radius supplies the others.
     routed = ((a & b) & 2) != 0
     unsupplied = (((a | b) & 1) != 0) & np.where(routed, not rows_enabled, ~patch & (not routed_only))
     if not np.any(unsupplied):
         return False
-    weights = unsupplied.astype(np.int64).reshape(16, 16)
+    weights = unsupplied.astype(np.int64).reshape(32, 32)
     authored, pairs = _shape_contact_pair_override(model)
     if not authored:
         topology = _shape_contact_pair_topology(model)

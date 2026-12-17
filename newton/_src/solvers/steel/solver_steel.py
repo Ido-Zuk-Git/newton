@@ -163,6 +163,7 @@ from .kernels import (
     accumulate_row_watermarks,
     accumulate_sparse_diagonal_response_diag,
     accumulate_torsion_wrenches_from_impulses,
+    add_torsion_couples_to_contact_f,
     advance_world_contact_counters,
     allocate_connect_slots,
     allocate_joint_velocity_limit_slots,
@@ -263,6 +264,7 @@ from .kernels import (
     invalidate_propagation_connect_anchors,
     invert_lower_factor_grouped,
     local_solve_launch_gate,
+    map_contact_slots,
     map_propagation_contact_units,
     mark_propagation_bodies,
     mask_passive_spring_stiffness,
@@ -1682,25 +1684,35 @@ def _use_mfgs_torsion_links(
     pair_cache: bool,
     velocity_limit_units: bool = False,
     stream_mf_lambda: bool = False,
+    world_count: int = 0,
+    sm_count: int = 0,
 ) -> bool:
     """Keep the contact-torsion row lists in shared memory when they fit the static shared-memory bound.
 
-    Otherwise the lists live in global memory, with identical results.
+    With ``world_count`` and ``sm_count`` the lists also stay in global memory when they would keep worlds from
+    being resident together: the lists then make the worlds queue for SMs in a second wave, which costs far more
+    than their global loads. Otherwise the lists live in global memory, with identical results.
     """
+    shape = {
+        "shared_metadata": shared_metadata,
+        "has_drive_rows": has_drive_rows,
+        "drive_rows": drive_rows,
+        "fuse_vel_limits": fuse_vel_limits,
+        "pair_cache": pair_cache,
+        "velocity_limit_units": velocity_limit_units,
+        "stream_mf_lambda": stream_mf_lambda,
+    }
     block_bytes = _mfgs_block_shared_bytes(
-        max_constraints,
-        free_body_constraint_max,
-        max_world_dofs,
-        shared_metadata=shared_metadata,
-        has_drive_rows=has_drive_rows,
-        drive_rows=drive_rows,
-        fuse_vel_limits=fuse_vel_limits,
-        pair_cache=pair_cache,
-        torsion_links=True,
-        velocity_limit_units=velocity_limit_units,
-        stream_mf_lambda=stream_mf_lambda,
+        max_constraints, free_body_constraint_max, max_world_dofs, torsion_links=True, **shape
     )
-    return block_bytes <= min(max_shared_memory, _STATIC_SHARED_MEMORY_BYTES)
+    if block_bytes > min(max_shared_memory, _STATIC_SHARED_MEMORY_BYTES):
+        return False
+    if world_count <= 0 or sm_count <= 0:
+        return True
+    # Same estimate as the pair cache: blocks per SM from shared memory alone.
+    without_bytes = _mfgs_block_shared_bytes(max_constraints, free_body_constraint_max, max_world_dofs, **shape)
+    resident = sm_count * (max_shared_memory // block_bytes)
+    return resident >= min(world_count, sm_count * (max_shared_memory // without_bytes))
 
 
 def _mfgs_block_shared_bytes(
@@ -2473,11 +2485,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         :attr:`~newton.solvers.SolverBase.Observables.contact_f` is populated when
         :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F` is requested. Each live rigid
         contact row holds the force [N] on shape 0's body, in world frame, from the solved
-        normal and friction impulses of the step divided by ``dt``. The torque part [N·m] is the
-        couple of the contact's rolling and spin friction rows on that body (see
-        :attr:`~newton.Model.shape_material_friction_mode`), which only free-body contacts have; it is
-        zero for every other contact, and the torsional friction of articulated contacts
-        (``steel:min_torsional_patch_radius``) is not reported. Contacts whose rows were dropped for capacity
+        normal and friction impulses of the step divided by ``dt``. The torque part [N·m] is a pure
+        couple on that body. It holds the couple of the contact's rolling and spin friction rows (see
+        :attr:`~newton.Model.shape_material_friction_mode`), which only free-body contacts have, and the
+        couple of the spin row of a contact-torsion group of articulated contacts
+        (``steel:min_torsional_patch_radius``), reported on the group's lead contact about the axis the
+        row turns about (that contact's normal, or for hydroelastic contacts the group's weighted mean
+        normal). It is zero for every other contact. Contacts whose rows were dropped for capacity
         report zero, as do rows beyond the contact count or the rigid capacity and the
         soft-contact rows.
 
@@ -3471,9 +3485,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 an effective footprint, not derived from the geometry: for uniform pressure on
                 a disk of radius ``R`` it is ``2 * R / 3``. Rows are rebuilt every step and
                 carry no spin history; free-body contacts get none. Supported geometry is
-                sphere, box, capsule, cylinder, cone, ellipsoid, plane and convex mesh.
+                sphere, box, capsule, cylinder, cone, ellipsoid, plane and convex mesh, and any
+                hydroelastic shape (a mesh pad, for example), whose other contacts get no torsion.
                 A warm-started solve starts each torsion row cold (only contact and friction rows
-                carry history); contacts with hydroelastic stiffness are rejected. Dense torsion rows count against ``articulation_constraint_max`` after
+                carry history). Hydroelastic contacts (positive contact stiffness) measure their
+                footprint instead: with point friction the hydroelastic contacts of one shape
+                pair, touching or separated, form one group whatever their normals (a patch region
+                stays one group). The row turns about their mean normal weighted by stiffness times
+                penetration (each touching contact weighs 1 when none penetrates), and the radius is
+                their weighted mean distance from the weighted centroid, but not less than the
+                shapes' radius; their geometry needs no supported type. On a small patch the tangent rows hold
+                twist only through lever arms of the patch size, which the sweep converges
+                slowly, so such a grasp turns without this row. Dense torsion rows count against ``articulation_constraint_max`` after
                 the world's other dense rows. A world whose groups do not all fit keeps the rows
                 that fit, and a world that dropped dense rows gets no dense torsion rows; both set
                 the world's :attr:`constraint_overflow` entry and warn when
@@ -3483,7 +3506,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the contacts back every step and cannot be captured in a CUDA graph. The
                 device preparation builds the same groups and rows with preallocated
                 buffers and supports CUDA graph capture of :meth:`step`. Invalid torsion
-                input (contact-buffer overflow, hydroelastic contacts, or a friction-patch load
+                input (contact-buffer overflow, or a friction-patch load
                 ring that does not match its group) makes an eager step raise before it applies
                 torsion rows. In a captured step the error is deferred: the failing step
                 restores its output motion arrays
@@ -4455,7 +4478,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 name
                 for name, requested in (
                     ("contact_compliance=True", self._contact_compliance and not colored),
-                    # Contact torsion rejects hydroelastic contacts, and every compliant contact is one.
+                    # The colored sweep solves no torsion row of a compliant contact.
                     (
                         "contact torsion with contact_compliance=True",
                         self._contact_torsion_enabled and self._contact_compliance and colored,
@@ -5039,12 +5062,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._torsion_row_radius = wp.zeros(
             self._row_parent.shape if self._contact_torsion_enabled else (1, 1), dtype=wp.float32, device=model.device
         )
+        # Axis of each torsion row: the spin turns body A by +axis. Reported couples use it, as the row's Jacobian does.
+        self._torsion_row_axis = wp.zeros(
+            self._row_parent.shape if self._contact_torsion_enabled else (1, 1), dtype=wp.vec3, device=model.device
+        )
         propagation_torsion_shape = (
             (self._world_count, self._propagation_max_constraints) if self._propagation_torsion_rows else (1, 1)
         )
         self._propagation_torsion_row_radius = wp.zeros(
             propagation_torsion_shape, dtype=wp.float32, device=model.device
         )
+        self._propagation_torsion_row_axis = wp.zeros(propagation_torsion_shape, dtype=wp.vec3, device=model.device)
         # Per-world lists the plain sweep walks in contact order: the torsion rows from the world's head and each
         # torsion row's member normal rows from its first member, both linked through _propagation_torsion_next.
         self._propagation_torsion_head = wp.full(propagation_torsion_shape[0], -1, dtype=wp.int32, device=model.device)
@@ -10725,7 +10753,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             mfgs_residency = {"world_count": self._world_count, "sm_count": int(getattr(model.device, "sm_count", 0))}
             # Shared lists come first; the pair cache is added only if every world stays resident beside them.
             self._mfgs_torsion_links = self._contact_torsion_enabled and _use_mfgs_torsion_links(
-                *mfgs_shape, **mfgs_metadata, pair_cache=False
+                *mfgs_shape, **mfgs_metadata, **mfgs_residency, pair_cache=False
             )
             global_torsion_links = self._contact_torsion_enabled and not self._mfgs_torsion_links
             if global_torsion_links and model.device.is_cuda:
@@ -11919,6 +11947,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             if self._free_rigid_angular_rows and inv_dt > 0.0:
                 report_free_rigid_angular_contact_torques(self, contacts, inv_dt, observables.contact_f)
+            if inv_dt > 0.0:
+                self._report_torsion_couples(contacts, inv_dt, observables.contact_f)
             if self._sleeping is not None and self._sleeping.contact_force_history is not None:
                 self._sleeping.latch_contact_forces(contacts, observables.contact_f, self._contact_stream(contacts))
         if observables is not None and observables.is_requested(self.ObservableKind.BODY_AWAKE):
@@ -12563,7 +12593,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             spin_families = []
             if self._contact_torsion_enabled:
                 spin_families.append(
-                    (0, self._constraint_count, self._row_type, self._row_parent, self._impulses, dense_slot_contact)
+                    (
+                        0,
+                        self._constraint_count,
+                        self._row_type,
+                        self._row_parent,
+                        self._impulses,
+                        self._torsion_row_axis,
+                        dense_slot_contact,
+                    )
                 )
             if self._propagation_torsion_rows:
                 spin_families.append(
@@ -12573,10 +12611,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._propagation_row_type,
                         self._propagation_row_parent,
                         self._propagation_impulses,
+                        self._propagation_torsion_row_axis,
                         propagation_slot_contact,
                     )
                 )
-            for path, count, row_type, row_parent, impulses, slot_contact in spin_families:
+            for path, count, row_type, row_parent, impulses, row_axis, slot_contact in spin_families:
                 wp.launch(
                     accumulate_torsion_wrenches_from_impulses,
                     dim=slot_contact.shape,
@@ -12585,6 +12624,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         row_type,
                         row_parent,
                         impulses,
+                        row_axis,
                         slot_contact,
                         path,
                         contacts.rigid_contact_count,
@@ -12592,7 +12632,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._contact_world,
                         self._contact_slot,
                         self._contact_path,
-                        contacts.rigid_contact_normal,
                         contacts.rigid_contact_shape0,
                         contacts.rigid_contact_shape1,
                         model.shape_body,
@@ -13508,6 +13547,74 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._compliance is not None:
             sources["compliance"] = self._compliance.status
         return sources
+
+    def _report_torsion_couples(self, contacts: Contacts, inv_dt: float, contact_f: wp.array) -> None:
+        """Add the solved couple of each contact-torsion spin row to its lead contact's ``CONTACT_F`` torque."""
+        if contacts is None or not contacts.rigid_contact_max or self._parent_wrench_scratch is None:
+            return
+        rigid_contact_max = min(contacts.rigid_contact_max, self._max_contacts_alloc)
+        _, _, _, dense_slot_contact, propagation_slot_contact = self._parent_wrench_scratch
+        families = []
+        if self._contact_torsion_enabled:
+            families.append(
+                (
+                    0,
+                    self._constraint_count,
+                    self._row_type,
+                    self._row_parent,
+                    self._impulses,
+                    self._torsion_row_axis,
+                    dense_slot_contact,
+                )
+            )
+        if self._propagation_torsion_rows:
+            families.append(
+                (
+                    2,
+                    self._propagation_constraint_count,
+                    self._propagation_row_type,
+                    self._propagation_row_parent,
+                    self._propagation_impulses,
+                    self._propagation_torsion_row_axis,
+                    propagation_slot_contact,
+                )
+            )
+        for path, count, row_type, row_parent, impulses, row_axis, slot_contact in families:
+            wp.launch(
+                map_contact_slots,
+                dim=rigid_contact_max,
+                inputs=[
+                    contacts.rigid_contact_count,
+                    rigid_contact_max,
+                    self._contact_world,
+                    self._contact_slot,
+                    self._contact_path,
+                    path,
+                ],
+                outputs=[slot_contact],
+                device=self.model.device,
+            )
+            wp.launch(
+                add_torsion_couples_to_contact_f,
+                dim=slot_contact.shape,
+                inputs=[
+                    count,
+                    row_type,
+                    row_parent,
+                    impulses,
+                    row_axis,
+                    slot_contact,
+                    path,
+                    contacts.rigid_contact_count,
+                    rigid_contact_max,
+                    self._contact_world,
+                    self._contact_slot,
+                    self._contact_path,
+                    inv_dt,
+                ],
+                outputs=[contact_f],
+                device=self.model.device,
+            )
 
     def _contact_force_inputs(self, contacts: Contacts, inv_dt: float) -> list:
         """Return the inputs shared by the contact-force kernels."""

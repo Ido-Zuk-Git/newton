@@ -1503,6 +1503,7 @@ def synthetic_fixture(*, worlds=3, witnesses=5, patches=True, seed=4, device="cp
         _row_overflow_warning_emitted=zero(5, wp.int32),
         _contact_torsion_group=full((worlds, dense), -1),
         _torsion_row_radius=zero((worlds, dense)),
+        _torsion_row_axis=zero((worlds, dense), wp.vec3),
         _body_to_joint=arr(np.arange(worlds * 2, dtype=np.int32), int),
         _body_to_articulation=arr(np.arange(worlds * 2, dtype=np.int32), int),
         _articulation_dof_start=arr(starts[:-1], int),
