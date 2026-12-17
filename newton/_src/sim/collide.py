@@ -3066,7 +3066,9 @@ class CollisionPipeline:
             and wp_device.is_cuda
             and _vmm.is_vmm_supported(wp_device)
         )
-        self._vmm_initial_contacts = min(int(rigid_contact_max), max(int(virtual_memory_initial_contacts), 1)) if rigid_contact_max > 0 else 0
+        self._vmm_initial_contacts = (
+            min(int(rigid_contact_max), max(int(virtual_memory_initial_contacts), 1)) if rigid_contact_max > 0 else 0
+        )
         self._vmm_sort_key_buf: _vmm.CudaVmmBuffer | None = None
         self._vmm_sort_key_group: _vmm.CudaVmmBufferGroup | None = None
         self._vmm_tearing_down = False
@@ -3307,7 +3309,9 @@ class CollisionPipeline:
             contact_matching=self._matching_enabled,
             contact_report=self.contact_report,
             rigid_contact_surface_velocity=self._rigid_contact_surface_velocity,
-            virtual_memory_buffers=self._vmm_contacts_enabled and not soft_self_contact and not self._mesh_recovery_pair_max,
+            virtual_memory_buffers=self._vmm_contacts_enabled
+            and not soft_self_contact
+            and not self._mesh_recovery_pair_max,
             virtual_memory_initial_contacts=self._vmm_initial_contacts,
         )
         if contacts._vmm_enabled:
@@ -3380,7 +3384,10 @@ class CollisionPipeline:
             int(contacts.rigid_contact_max),
         )
         needs_contacts = target > contacts.rigid_contact_active_capacity
-        needs_shared = target > shared_cap and (self._vmm_sort_key_group is not None or (self._contact_sorter is not None and self._contact_sorter.vmm_enabled))
+        needs_shared = target > shared_cap and (
+            self._vmm_sort_key_group is not None
+            or (self._contact_sorter is not None and self._contact_sorter.vmm_enabled)
+        )
         if not needs_contacts and not needs_shared and _fail_on_index is None:
             if contacts._vmm_owner_pipeline_id is None:
                 contacts._vmm_owner_pipeline_id = id(self)
@@ -3472,7 +3479,11 @@ class CollisionPipeline:
                 self._vmm_sort_key_group.close(best_effort=best_effort)
             except Exception as exc:
                 first_err = exc
-        if self._contact_sorter is not None and self._contact_sorter.vmm_enabled and not self._contact_sorter._vmm_closed:
+        if (
+            self._contact_sorter is not None
+            and self._contact_sorter.vmm_enabled
+            and not self._contact_sorter._vmm_closed
+        ):
             try:
                 self._contact_sorter.close(best_effort=best_effort)
             except Exception as exc:
@@ -3480,9 +3491,7 @@ class CollisionPipeline:
                     first_err = exc
         sk_closed = self._vmm_sort_key_group is None or self._vmm_sort_key_group.is_closed
         sorter_closed = (
-            self._contact_sorter is None
-            or not self._contact_sorter.vmm_enabled
-            or self._contact_sorter._vmm_closed
+            self._contact_sorter is None or not self._contact_sorter.vmm_enabled or self._contact_sorter._vmm_closed
         )
         if sk_closed and sorter_closed:
             self._vmm_closed = True

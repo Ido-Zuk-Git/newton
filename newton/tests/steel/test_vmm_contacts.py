@@ -12,6 +12,7 @@ import warp as wp
 
 import newton
 from newton._src.core import vmm as core_vmm
+from newton._src.geometry.contact_sort import ContactSorter
 from newton._src.sim.contacts import Contacts
 from newton._src.solvers.steel import vmm as steel_vmm
 from newton.solvers import SolverFeatherstone, SolverSemiImplicit, SolverSteel, SolverXPBD
@@ -207,8 +208,6 @@ class TestCoreVmmAndContacts(unittest.TestCase):
                 )
                 if split_pair_key:
                     # Force the two-pass pair-key radix path cleanly on both pipelines.
-                    from newton._src.geometry.contact_sort import ContactSorter
-
                     bits = max(int(pipe_d._contact_sort_shape_index_bits), 8)
                     pipe_d._contact_sorter = ContactSorter(
                         4096,
@@ -229,8 +228,12 @@ class TestCoreVmmAndContacts(unittest.TestCase):
                     )
                 c_d = pipe_d.contacts()
                 c_v = pipe_v.contacts()
-                solver_d = SolverSteel(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, warn_constraint_overflow=False)
-                solver_v = SolverSteel(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, warn_constraint_overflow=False)
+                solver_d = SolverSteel(
+                    model, deterministic=wp.DeterministicMode.RUN_TO_RUN, warn_constraint_overflow=False
+                )
+                solver_v = SolverSteel(
+                    model, deterministic=wp.DeterministicMode.RUN_TO_RUN, warn_constraint_overflow=False
+                )
                 try:
                     self.assertTrue(c_v.vmm_enabled)
                     self.assertTrue(pipe_v._contact_sorter.vmm_enabled)
@@ -261,10 +264,18 @@ class TestCoreVmmAndContacts(unittest.TestCase):
                         self.assertGreater(nd, 0)
                         self.assertEqual(nv, nd)
                         self.assertFalse(c_v.virtual_memory_saturated())
-                        np.testing.assert_array_equal(c_v.rigid_contact_shape0.numpy()[:nv], c_d.rigid_contact_shape0.numpy()[:nd])
-                        np.testing.assert_array_equal(c_v.rigid_contact_shape1.numpy()[:nv], c_d.rigid_contact_shape1.numpy()[:nd])
-                        np.testing.assert_array_equal(c_v.rigid_contact_point0.numpy()[:nv], c_d.rigid_contact_point0.numpy()[:nd])
-                        np.testing.assert_array_equal(c_v.rigid_contact_normal.numpy()[:nv], c_d.rigid_contact_normal.numpy()[:nd])
+                        np.testing.assert_array_equal(
+                            c_v.rigid_contact_shape0.numpy()[:nv], c_d.rigid_contact_shape0.numpy()[:nd]
+                        )
+                        np.testing.assert_array_equal(
+                            c_v.rigid_contact_shape1.numpy()[:nv], c_d.rigid_contact_shape1.numpy()[:nd]
+                        )
+                        np.testing.assert_array_equal(
+                            c_v.rigid_contact_point0.numpy()[:nv], c_d.rigid_contact_point0.numpy()[:nd]
+                        )
+                        np.testing.assert_array_equal(
+                            c_v.rigid_contact_normal.numpy()[:nv], c_d.rigid_contact_normal.numpy()[:nd]
+                        )
                         solver_d.step(s0_d, s1_d, ctrl_d, c_d, 1.0 / 240.0)
                         solver_v.step(s0_v, s1_v, ctrl_v, c_v, 1.0 / 240.0)
                         s0_d, s1_d = s1_d, s0_d
@@ -287,7 +298,9 @@ class TestCoreVmmAndContacts(unittest.TestCase):
                     self.assertEqual(nv, nd)
                     self.assertGreater(nd, 0)
                     self.assertLess(nv, prev_nv)
-                    np.testing.assert_array_equal(c_v.rigid_contact_shape0.numpy()[:nv], c_d.rigid_contact_shape0.numpy()[:nd])
+                    np.testing.assert_array_equal(
+                        c_v.rigid_contact_shape0.numpy()[:nv], c_d.rigid_contact_shape0.numpy()[:nd]
+                    )
 
                     # 4. Post-growth + advancing captured ping-pong (s0 -> s1 -> s0), checking live contacts and body states.
                     pipe_v.ensure_virtual_memory_contacts(c_v, 512)
@@ -313,10 +326,18 @@ class TestCoreVmmAndContacts(unittest.TestCase):
                     nv_cap = int(c_v.rigid_contact_count.numpy()[0])
                     self.assertEqual(nv_cap, nd_cap)
                     self.assertGreater(nv_cap, 0)
-                    np.testing.assert_array_equal(c_v.rigid_contact_shape0.numpy()[:nv_cap], c_d.rigid_contact_shape0.numpy()[:nd_cap])
-                    np.testing.assert_array_equal(c_v.rigid_contact_shape1.numpy()[:nv_cap], c_d.rigid_contact_shape1.numpy()[:nd_cap])
-                    np.testing.assert_array_equal(c_v.rigid_contact_point0.numpy()[:nv_cap], c_d.rigid_contact_point0.numpy()[:nd_cap])
-                    np.testing.assert_array_equal(c_v.rigid_contact_normal.numpy()[:nv_cap], c_d.rigid_contact_normal.numpy()[:nd_cap])
+                    np.testing.assert_array_equal(
+                        c_v.rigid_contact_shape0.numpy()[:nv_cap], c_d.rigid_contact_shape0.numpy()[:nd_cap]
+                    )
+                    np.testing.assert_array_equal(
+                        c_v.rigid_contact_shape1.numpy()[:nv_cap], c_d.rigid_contact_shape1.numpy()[:nd_cap]
+                    )
+                    np.testing.assert_array_equal(
+                        c_v.rigid_contact_point0.numpy()[:nv_cap], c_d.rigid_contact_point0.numpy()[:nd_cap]
+                    )
+                    np.testing.assert_array_equal(
+                        c_v.rigid_contact_normal.numpy()[:nv_cap], c_d.rigid_contact_normal.numpy()[:nd_cap]
+                    )
                     np.testing.assert_array_equal(s0_v.body_q.numpy(), s0_d.body_q.numpy())
                     np.testing.assert_array_equal(s0_v.body_qd.numpy(), s0_d.body_qd.numpy())
 
@@ -332,11 +353,11 @@ class TestCoreVmmAndContacts(unittest.TestCase):
         """Unsupported options stay dense; unwhitelisted solvers & wrong pipelines are rejected before launch."""
         # Unsupported options fall back to dense from construction and preserve rigid_contact_force.
         for kw in (
-            dict(requires_grad=True),
-            dict(contact_matching=True),
-            dict(per_contact_shape_properties=True),
-            dict(soft_contact_max=16),
-            dict(device="cpu"),
+            {"requires_grad": True},
+            {"contact_matching": True},
+            {"per_contact_shape_properties": True},
+            {"soft_contact_max": 16},
+            {"device": "cpu"},
         ):
             c = Contacts(
                 256,
@@ -475,7 +496,9 @@ class TestCoreVmmAndContacts(unittest.TestCase):
             self.assertEqual(int(c2.rigid_contact_count.numpy()[0]), n0)
             # Closed deterministic VMM pipeline must reject even matching-capacity dense Contacts before any mutation.
             c_dense = Contacts(target_cap, 0, device=self.device)
-            pipe_ref = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=target_cap)
+            pipe_ref = newton.CollisionPipeline(
+                model, include_static_kinematic_pairs=False, rigid_contact_max=target_cap
+            )
             pipe_ref.collide(state, c_dense)
             wp.synchronize()
             dn0 = int(c_dense.rigid_contact_count.numpy()[0])

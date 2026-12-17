@@ -10644,7 +10644,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if size in self._vmm_j_group_views:
                     self._J_by_size[size] = self._vmm_j_group_views[size]
                 else:
-                    self._J_by_size[size] = wp.zeros((row_groups, max_constraints, size), dtype=wp.float32, device=device)
+                    self._J_by_size[size] = wp.zeros(
+                        (row_groups, max_constraints, size), dtype=wp.float32, device=device
+                    )
                 self._Y_by_size[size] = (
                     wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
                     if size in self._elide_group_Y_sizes and size != self._packed_rod_size

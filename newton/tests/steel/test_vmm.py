@@ -16,6 +16,7 @@ import warp as wp
 import newton
 from newton import NewtonWarning
 from newton._src.sim.model import ModelFlags
+from newton._src.solvers.steel import kernels as steel_kernels
 from newton._src.solvers.steel import vmm as _vmm
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -28,7 +29,7 @@ from newton._src.solvers.steel.solver_steel import (
     _OVERFLOW_CAUSE_VMM_DENSE,
     _OVERFLOW_CAUSE_VMM_PATCH,
 )
-from newton.solvers import SolverSteel
+from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import _build_mixed_response_model, kernel_overrides
 
 
@@ -2104,8 +2105,6 @@ class TestSolverSteelVmm(unittest.TestCase):
 
     def test_vmm_patch_overflow_torsion_contact_f_clamped(self) -> None:
         """Device-torsion CONTACT_F reporting uses effective VMM contact count so rejected tail contacts stay zero."""
-        from newton.solvers import SolverBase
-
         tmpl = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(tmpl)
         torsion_cfg = newton.ModelBuilder.ShapeConfig(
@@ -2208,14 +2207,14 @@ class TestSolverSteelVmm(unittest.TestCase):
         model = b.finalize(device=self.device)
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
-        common = dict(
-            articulation_constraint_max=1024,
-            free_body_constraint_max=1024,
-            enable_joint_limits=True,
-            enable_joint_friction=True,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            warn_constraint_overflow=False,
-        )
+        common = {
+            "articulation_constraint_max": 1024,
+            "free_body_constraint_max": 1024,
+            "enable_joint_limits": True,
+            "enable_joint_friction": True,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
         ref = SolverSteel(model, **common, virtual_memory_buffers=False)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -2380,8 +2379,6 @@ class TestSolverSteelVmm(unittest.TestCase):
 
     def test_elide_group_y_par_row_diagonal_and_mixed_tiled_fallback(self) -> None:
         """2B: elide _Y_by_size on par_row/diagonal when _hinv_jt_writes_world; bitwise parity; mixed tiled keeps grouped Y."""
-        from newton._src.solvers.steel import kernels as steel_kernels
-
         # Direct kernel parity with row0 > 0 and singular diagonal L_ii == 0.0.
         rng = np.random.default_rng(7)
         arts, rows, n, world_dofs = 4, 8, 6, 12
@@ -2441,7 +2438,9 @@ class TestSolverSteelVmm(unittest.TestCase):
         b = newton.ModelBuilder()
         b.replicate(tmpl, copy_count=4, spacing=(3.0, 3.0, 0.0))
         m_mix = b.finalize(device=self.device)
-        s_mix = SolverSteel(m_mix, articulation_constraint_max=64, enable_joint_limits=False, warn_constraint_overflow=False)
+        s_mix = SolverSteel(
+            m_mix, articulation_constraint_max=64, enable_joint_limits=False, warn_constraint_overflow=False
+        )
         self.assertTrue(len(s_mix._hinv_jt_diag_sizes) > 0)
         self.assertNotIn(6, s_mix._elide_group_Y_sizes)
         self.assertEqual(s_mix._Y_by_size[6].shape[1], 64)
@@ -2474,14 +2473,14 @@ class TestSolverSteelVmm(unittest.TestCase):
         model = b_big.finalize(device=self.device)
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
-        common = dict(
-            articulation_constraint_max=1024,
-            free_body_constraint_max=1024,
-            drive_mode="rows",
-            enable_joint_limits=False,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            warn_constraint_overflow=False,
-        )
+        common = {
+            "articulation_constraint_max": 1024,
+            "free_body_constraint_max": 1024,
+            "drive_mode": "rows",
+            "enable_joint_limits": False,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
         ref = SolverSteel(model, **common, virtual_memory_buffers=False)
         vmm = SolverSteel(
             model,
@@ -2520,7 +2519,9 @@ class TestSolverSteelVmm(unittest.TestCase):
             wp.synchronize()
             np.testing.assert_array_equal(s0_v.body_q.numpy(), s0_r.body_q.numpy())
             np.testing.assert_array_equal(s0_v.body_qd.numpy(), s0_r.body_qd.numpy())
-            self.assertGreater(float(np.max(np.abs(vmm._J_by_size[6][:10, :vmm._vmm_mapped_dense_rows, :].numpy()))), 0.0)
+            self.assertGreater(
+                float(np.max(np.abs(vmm._J_by_size[6][:10, : vmm._vmm_mapped_dense_rows, :].numpy()))), 0.0
+            )
 
             # Inject failure in a grouped-J entry (index 2) and verify atomic rollback leaves mapped bytes & rows unchanged.
             res_before = vmm._vmm_dense_group.resident_bytes
@@ -2633,16 +2634,16 @@ class TestSolverSteelVmm(unittest.TestCase):
         model = b.finalize(device=self.device)
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
-        common_st = dict(
-            articulation_constraint_max=1024,
-            free_body_constraint_max=1024,
-            enable_joint_limits=True,
-            enable_joint_velocity_limits=True,
-            enable_joint_friction=True,
-            drive_mode="rows",
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            warn_constraint_overflow=False,
-        )
+        common_st = {
+            "articulation_constraint_max": 1024,
+            "free_body_constraint_max": 1024,
+            "enable_joint_limits": True,
+            "enable_joint_velocity_limits": True,
+            "enable_joint_friction": True,
+            "drive_mode": "rows",
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
         ref_st = SolverSteel(model, **common_st, virtual_memory_buffers=False)
         vmm = SolverSteel(
             model,
@@ -2709,13 +2710,13 @@ class TestSolverSteelVmm(unittest.TestCase):
         m_loc = b_loc.finalize(device=self.device)
         p_loc = newton.CollisionPipeline(m_loc, include_static_kinematic_pairs=False)
         c_loc = p_loc.contacts()
-        common_loc = dict(
-            articulation_constraint_max=1024,
-            free_body_constraint_max=1024,
-            enable_joint_limits=True,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            warn_constraint_overflow=False,
-        )
+        common_loc = {
+            "articulation_constraint_max": 1024,
+            "free_body_constraint_max": 1024,
+            "enable_joint_limits": True,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
         ref_loc = SolverSteel(m_loc, **common_loc, virtual_memory_buffers=False)
         s_loc = SolverSteel(
             m_loc,
@@ -2774,14 +2775,14 @@ class TestSolverSteelVmm(unittest.TestCase):
         m_p = b_p.finalize(device=self.device)
         p_p = newton.CollisionPipeline(m_p, include_static_kinematic_pairs=False)
         c_p = p_p.contacts()
-        common_p = dict(
-            articulation_constraint_max=1024,
-            free_body_constraint_max=1024,
-            drive_mode="rows",
-            enable_joint_limits=False,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            warn_constraint_overflow=False,
-        )
+        common_p = {
+            "articulation_constraint_max": 1024,
+            "free_body_constraint_max": 1024,
+            "drive_mode": "rows",
+            "enable_joint_limits": False,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
         ref_p = SolverSteel(m_p, **common_p, virtual_memory_buffers=False)
         s_p = SolverSteel(
             m_p,
