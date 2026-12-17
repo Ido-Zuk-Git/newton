@@ -3837,11 +3837,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
                 particles or loop-closing joints, and the solver uses ``row_schedule="interleaved"``,
                 ``friction_mode="fixed_normal"``, no joint friction, compliance, adhesion, velocity iterations,
-                fused drive velocity limits or bilateral pre-elimination. The production forward also requires
-                ``reuse_kinematics=False``. The mirrored forward
+                fused drive velocity limits, bilateral pre-elimination or hydroelastic shapes with contact
+                torsion. The production forward also requires ``reuse_kinematics=False``. The mirrored forward
                 (``DifferentiableOptions(forward="mirrored")``) requires ``solve_mode="serial"``, immediate
                 response, ``update_mass_matrix_interval=1``, no warm start, ``nesterov_momentum=True`` or
-                ``parallel_tree``, and with ``nesterov_momentum=None`` runs plain sweeps on every device; see
+                ``parallel_tree``, and ``velocity_limit_mode="stateless"`` with velocity limits, and with
+                ``nesterov_momentum=None`` runs plain sweeps on every device; see
                 :attr:`~newton.solvers.steel.DifferentiableOptions.forward`. Defaults to False.
 
                 .. experimental::
