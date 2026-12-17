@@ -1174,7 +1174,12 @@ def _collect_coplanar_face_indices(
             unit_n = -unit_n
         if wp.length_sq(wp.cross(unit_n, plane_normal)) > 1.0e-10:
             continue
-        if wp.abs(wp.dot(plane_normal, p0 - plane_point)) > 1.0e-6:
+        # Nearly parallel facets can share p0 yet diverge beyond the plane tolerance.
+        if (
+            wp.abs(wp.dot(plane_normal, p0 - plane_point)) > 1.0e-6
+            or wp.abs(wp.dot(plane_normal, p1 - plane_point)) > 1.0e-6
+            or wp.abs(wp.dot(plane_normal, p2 - plane_point)) > 1.0e-6
+        ):
             continue
 
         for k in range(3):
@@ -2160,8 +2165,10 @@ def create_build_manifold(
         else:
             projector_a, projector_b = create_body_projectors(plane_tracker_a, p_a, plane_tracker_b, p_b, normal)
 
-            valid_a = not excess_normal_deviation(normal, projector_a.normal)
-            valid_b = not excess_normal_deviation(normal, projector_b.normal)
+            aligned_a = not excess_normal_deviation(normal, projector_a.normal)
+            valid_a = aligned_a
+            aligned_b = not excess_normal_deviation(normal, projector_b.normal)
+            valid_b = aligned_b
             # The collision normal certifies parallel planes through witnesses.
             # Line projectors use sampled midpoints, so they also need a bound.
             if (
@@ -2181,9 +2188,16 @@ def create_build_manifold(
                     geom_b, projector_b, normal, True, relative_orientation_b, relative_position_b, data_provider
                 )
             # A convex mesh's coarse samples can all land on a shallow bevel whose plane passes
-            # through an edge witness yet fails normal-deviation or supporting-plane checks.
-            # Retry topology recovery on that cold failure path.
-            if not valid_a and geom_a.shape_type == int(GeoType.CONVEX_MESH):
+            # through an edge witness yet fails the supporting-plane check.
+            # Retry only for an original plane within the sampling tilt. A line has no fitted
+            # bevel plane, and a nonplanar sample has already gone through recovery.
+            if (
+                not valid_a
+                and aligned_a
+                and coarse_a_flat
+                and plane_tracker_a.largest_area_sq > 0.0
+                and geom_a.shape_type == int(GeoType.CONVEX_MESH)
+            ):
                 b_view = wp.array(ptr=b_buffer.ptr, shape=(5,), dtype=wp.vec2f)
                 recovered_a, new_a_count, new_a_tracker = recover_convex_mesh_supporting_face(
                     geom_a,
@@ -2209,7 +2223,13 @@ def create_build_manifold(
                         plane_tracker_a, p_a, plane_tracker_b, p_b, normal
                     )
                     valid_a = not excess_normal_deviation(normal, projector_a.normal)
-            if not valid_b and geom_b.shape_type == int(GeoType.CONVEX_MESH):
+            if (
+                not valid_b
+                and aligned_b
+                and coarse_b_flat
+                and plane_tracker_b.largest_area_sq > 0.0
+                and geom_b.shape_type == int(GeoType.CONVEX_MESH)
+            ):
                 local_anchor_b = wp.quat_rotate_inv(relative_orientation_b, p_b - relative_position_b)
                 b_view = wp.array(ptr=b_buffer.ptr, shape=(5,), dtype=wp.vec2f)
                 recovered_b, new_b_count, new_b_tracker = recover_convex_mesh_supporting_face(

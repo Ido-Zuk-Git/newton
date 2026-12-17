@@ -859,14 +859,13 @@ def test_convex_contact_shallow_bevelled_support(test, device):
         [0, 1, 2],
         compute_inertia=False,
     ).compute_convex_hull()
-    oct_counts = {}
     for case_name, probe_mesh, probe_half, pos_xy in (
         ("octagonal_center", cube_mesh, 0.025, (0.05, 0.03)),
         (
             "octagonal_corner",
             tiny_cube_mesh,
             0.002,
-            (r_inner * math.cos(math.pi / 4.0) - 0.005, r_inner * math.sin(math.pi / 4.0) - 0.005),
+            (-r_inner * math.cos(math.pi / 4.0) + 0.005, r_inner * math.sin(math.pi / 4.0) - 0.005),
         ),
     ):
         for swap in (False, True):
@@ -891,57 +890,61 @@ def test_convex_contact_shallow_bevelled_support(test, device):
                 contacts = pipeline.contacts()
                 pipeline.collide(state, contacts)
                 count = int(contacts.rigid_contact_count.numpy()[0])
-                oct_counts[(case_name, swap)] = count
-                if case_name == "octagonal_center":
-                    test.assertEqual(count, 4)
+                test.assertEqual(count, 4)
                 distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
                 newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
                 np.testing.assert_allclose(distances.numpy()[:count], separation, atol=1.0e-5)
-    test.assertEqual(oct_counts[("octagonal_corner", False)], oct_counts[("octagonal_corner", True)])
 
     # Distinct nearby facets (a shallow ridge whose shoulders sit 4.9 um above the ridge, inside
     # EPS = 10 um) must not be flattened into one horizontal plane that turns separation into
     # penetration.
-    ridge_profile = [(-0.1, 0.001), (-0.01, 4.9e-6), (0.0, 0.0), (0.01, 4.9e-6), (0.1, 0.001)]
-    ridge_verts = [[x, y, z] for x, z in ridge_profile for y in (-0.1, 0.1)]
-    ridge_mesh = newton.Mesh(np.array(ridge_verts), [0, 1, 2], compute_inertia=False).compute_convex_hull()
-    for swap in (False, True):
-        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        cfg = builder.ShapeConfig(margin=0.0, gap=1.0e-6)
-        slab_body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -0.1 + 1.0e-6), wp.quat_identity()))
-        ridge_body = builder.add_body()
-        if swap:
-            builder.add_shape_box(slab_body, hx=0.5, hy=0.5, hz=0.1, cfg=cfg)
-        builder.add_shape_convex_hull(ridge_body, mesh=ridge_mesh, cfg=cfg)
-        if not swap:
-            builder.add_shape_box(slab_body, hx=0.5, hy=0.5, hz=0.1, cfg=cfg)
-        model = builder.finalize(device=device)
-        state = model.state()
-        with test.subTest(case="shallow_ridge_no_phantom_penetration", swap=swap):
-            pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
-            contacts = pipeline.contacts()
-            pipeline.collide(state, contacts)
-            count = int(contacts.rigid_contact_count.numpy()[0])
-            test.assertGreaterEqual(count, 1)
-            distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
-            newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
-            shape0 = contacts.rigid_contact_shape0.numpy()[:count]
-            p0 = contacts.rigid_contact_point0.numpy()[:count]
-            p1 = contacts.rigid_contact_point1.numpy()[:count]
-            ridge_pts = np.where((shape0 == int(swap))[:, None], p0, p1)
-            # Shoulder vertices at |x| = 0.01 sit at z = 4.9 um (3.9 um separated > 2 um gap_sum),
-            # so only the single real ridge contact must be emitted, with no shoulder contacts.
-            test.assertEqual(count, 1)
-            test.assertTrue(np.all(np.abs(ridge_pts[:, 0]) < 5.0e-3))
-            expected_z = np.abs(ridge_pts[:, 0]) * (4.9e-6 / 0.01)
-            np.testing.assert_allclose(distances.numpy()[:count], expected_z - 1.0e-6, atol=1.0e-6)
+    for extent, shoulder in ((0.1, 0.01), (1.1, 1.0)):
+        ridge_profile = [(-extent, 0.001), (-shoulder, 4.9e-6), (0.0, 0.0), (shoulder, 4.9e-6), (extent, 0.001)]
+        ridge_verts = [[x, y, z] for x, z in ridge_profile for y in (-0.1, 0.1)]
+        ridge_mesh = newton.Mesh(np.array(ridge_verts), [0, 1, 2], compute_inertia=False).compute_convex_hull()
+        for swap in (False, True):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            cfg = builder.ShapeConfig(margin=0.0, gap=1.0e-6)
+            slab_body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -0.1 + 1.0e-6), wp.quat_identity()))
+            ridge_body = builder.add_body()
+            if swap:
+                builder.add_shape_box(slab_body, hx=extent + 0.4, hy=0.5, hz=0.1, cfg=cfg)
+            builder.add_shape_convex_hull(ridge_body, mesh=ridge_mesh, cfg=cfg)
+            if not swap:
+                builder.add_shape_box(slab_body, hx=extent + 0.4, hy=0.5, hz=0.1, cfg=cfg)
+            model = builder.finalize(device=device)
+            state = model.state()
+            with test.subTest(case="shallow_ridge_no_phantom_penetration", shoulder=shoulder, swap=swap):
+                pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+                contacts = pipeline.contacts()
+                pipeline.collide(state, contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                test.assertGreaterEqual(count, 1)
+                distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
+                newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
+                shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+                p0 = contacts.rigid_contact_point0.numpy()[:count]
+                p1 = contacts.rigid_contact_point1.numpy()[:count]
+                ridge_pts = np.where((shape0 == int(swap))[:, None], p0, p1)
+                # Only the ridge is within the combined gap. The wider ridge has nearly
+                # parallel facets, so a normal check alone would also admit both shoulders.
+                if shoulder == 0.01:
+                    test.assertEqual(count, 1)
+                else:
+                    test.assertLessEqual(count, 2)
+                test.assertTrue(np.all(np.abs(ridge_pts[:, 0]) < 5.0e-3))
+                expected_z = np.abs(ridge_pts[:, 0]) * (4.9e-6 / shoulder)
+                np.testing.assert_allclose(distances.numpy()[:count], expected_z - 1.0e-6, atol=1.0e-6)
 
-    # Shallow apex-down 5-vertex pyramid resting on a slab in a rotated frame must keep all 5
-    # contacts (apex + 4 rim vertices) instead of replacing them with a single 3-contact facet.
-    for angle_deg, depth in ((0.02, 0.0), (0.05, 1.0e-6)):
+    # Preserve the apex and four sampled rim contacts for both square and octagonal bases.
+    for angle_deg, depth, sides in ((0.02, 0.0, 4), (0.05, 1.0e-6, 4), (0.02, 0.0, 8)):
         r = 0.1
         h = r * math.tan(math.radians(angle_deg))
         pyr_verts = [[0.0, 0.0, 0.0]] + [[sx * r, sy * r, h] for sx in (-1, 1) for sy in (-1, 1)]
+        if sides == 8:
+            pyr_verts = [[0.0, 0.0, 0.0]] + [
+                [r * math.cos(k * math.pi / 4), r * math.sin(k * math.pi / 4), h] for k in range(8)
+            ]
         pyr_mesh = newton.Mesh(np.array(pyr_verts), [0, 1, 2], compute_inertia=False).compute_convex_hull()
         for swap in (False, True):
             builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -957,7 +960,7 @@ def test_convex_contact_shallow_bevelled_support(test, device):
                 builder.add_shape_box(slab_body, hx=0.5, hy=0.5, hz=0.1, cfg=cfg)
             model = builder.finalize(device=device)
             state = model.state()
-            with test.subTest(case="shallow_pyramid", angle_deg=angle_deg, swap=swap):
+            with test.subTest(case="shallow_pyramid", sides=sides, angle_deg=angle_deg, swap=swap):
                 pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
                 contacts = pipeline.contacts()
                 pipeline.collide(state, contacts)
