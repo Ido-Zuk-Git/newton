@@ -2102,6 +2102,159 @@ class TestSolverSteelVmm(unittest.TestCase):
         finally:
             vmm.close()
 
+    def test_vmm_patch_overflow_torsion_contact_f_clamped(self) -> None:
+        """Device-torsion CONTACT_F reporting uses effective VMM contact count so rejected tail contacts stay zero."""
+        from newton.solvers import SolverBase
+
+        tmpl = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(tmpl)
+        torsion_cfg = newton.ModelBuilder.ShapeConfig(
+            mu=0.8,
+            friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL,
+        )
+        lk0 = tmpl.add_link(
+            xform=wp.transform((0.0, 0.0, 0.049), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.mat33(0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.01),
+        )
+        lk = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.049), wp.quat_identity()))
+        tmpl.add_shape_sphere(
+            lk,
+            radius=0.05,
+            cfg=torsion_cfg,
+            custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+        )
+        j0 = tmpl.add_joint_prismatic(
+            -1, lk0, axis=(0.0, 0.0, 1.0), parent_xform=wp.transform((0.0, 0.0, 0.049), wp.quat_identity())
+        )
+        j = tmpl.add_joint_revolute(lk0, lk, axis=(0.0, 0.0, 1.0))
+        tmpl.add_articulation([j0, j])
+        tmpl.add_ground_plane(cfg=torsion_cfg)
+        builder = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(builder)
+        builder.replicate(tmpl, copy_count=2, spacing=(2.0, 2.0, 0.0))
+        model = builder.finalize(device=self.device)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=393216)
+        contacts = pipe.contacts()
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            vmm = SolverSteel(
+                model,
+                articulation_constraint_max=64,
+                friction_anchor_beta=0.2,
+                contact_torsion_device=True,
+                warn_constraint_overflow=False,
+                virtual_memory_buffers=True,
+                virtual_memory_growth="next_step",
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+            )
+        try:
+            self.assertTrue(vmm._contact_torsion_enabled)
+            self.assertTrue(vmm.virtual_memory_stats()["patch_vmm_enabled"])
+            s0, s1, ctrl = model.state(), model.state(), model.control()
+            # Give world 0 a spin velocity about z while gravity presses the prismatic Z joint into the ground.
+            qd = s0.joint_qd.numpy()
+            qd[1] = 2.0
+            s0.joint_qd.assign(qd)
+            newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+            pipe.collide(s0, contacts)
+            raw_count = int(contacts.rigid_contact_count.numpy()[0])
+            self.assertGreater(raw_count, 0)
+            obs = vmm.observables({SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
+            # Simulate a patch-VMM clamped step where raw_count > active patch capacity:
+            # rejected tail entries [raw_count, raw_count + tail_count) keep zero metadata (world=0, slot=0, path=0).
+            tail_count = min(64, int(contacts.rigid_contact_shape0.shape[0]) - raw_count)
+            self.assertGreater(tail_count, 0)
+            vmm._friction_patches._active_capacity = raw_count
+            contacts.rigid_contact_count.assign(np.array([raw_count + tail_count], dtype=np.int32))
+            vmm.step(s0, s1, ctrl, contacts, 1.0 / 240.0, observables=obs)
+            wp.synchronize()
+            self.assertEqual(int(vmm._vmm_step_contact_count(contacts).numpy()[0]), raw_count)
+            cf = obs.contact_f.numpy()
+            # Retained contacts [0, raw_count) carry nonzero torsion torque; rejected tail entries must stay 0.
+            retained_torque_norm = float(np.max(np.linalg.norm(cf[:raw_count, 3:6], axis=1)))
+            tail_wrench_norm = float(np.max(np.abs(cf[raw_count : raw_count + tail_count])))
+            self.assertGreater(retained_torque_norm, 0.0)
+            self.assertEqual(tail_wrench_norm, 0.0)
+        finally:
+            vmm.close()
+
+    def test_vmm_clamped_joint_limit_and_friction_row_stride(self) -> None:
+        """Clamped dense VMM steps index world_row_* metadata by allocation stride, not mapped_dense_rows."""
+        tmpl = newton.ModelBuilder()
+        links, joints = [], []
+        for i in range(6):
+            parent = -1 if i == 0 else links[-1]
+            lk = tmpl.add_link(xform=wp.transform((0.08 * i, 0.0, 0.5), wp.quat_identity()))
+            tmpl.add_shape_box(lk, hx=0.03, hy=0.03, hz=0.03)
+            j = tmpl.add_joint_revolute(
+                parent,
+                lk,
+                parent_xform=wp.transform((0.0 if i == 0 else 0.08, 0.0, 0.5 if i == 0 else 0.0), wp.quat_identity()),
+                axis=(0.0, 1.0, 0.0),
+                limit_lower=-0.5,
+                limit_upper=0.5,
+                friction=0.1,
+            )
+            links.append(lk)
+            joints.append(j)
+        tmpl.add_articulation(joints)
+        fb = tmpl.add_body(xform=wp.transform((0.0, 0.4, 0.05), wp.quat_identity()))
+        tmpl.add_shape_box(fb, hx=0.04, hy=0.04, hz=0.04)
+        tmpl.add_ground_plane()
+        b = newton.ModelBuilder()
+        b.replicate(tmpl, copy_count=256, spacing=(2.0, 2.0, 0.0))
+        model = b.finalize(device=self.device)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+        common = dict(
+            articulation_constraint_max=1024,
+            free_body_constraint_max=1024,
+            enable_joint_limits=True,
+            enable_joint_friction=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
+        ref = SolverSteel(model, **common, virtual_memory_buffers=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            vmm = SolverSteel(
+                model,
+                **common,
+                virtual_memory_buffers=True,
+                virtual_memory_growth="auto",
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+            )
+        try:
+            s0_r, s1_r, ctrl_r = model.state(), model.state(), model.control()
+            s0_v, s1_v, ctrl_v = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s0_r.joint_q, s0_r.joint_qd, s0_r)
+            newton.eval_fk(model, s0_v.joint_q, s0_v.joint_qd, s0_v)
+            pipe.collide(s0_r, contacts)
+            ref.step(s0_r, s1_r, ctrl_r, contacts, 1.0 / 240.0)
+            vmm.step(s0_v, s1_v, ctrl_v, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            self.assertLess(vmm._vmm_mapped_dense_rows, 1024)
+            vmm.prepare_for_capture(margin_factor=1.5)
+            self.assertLess(vmm._vmm_mapped_dense_rows, 1024)
+            pipe.collide(s1_r, contacts)
+            with wp.ScopedCapture(device=self.device) as cap_r:
+                ref.step(s1_r, s0_r, ctrl_r, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap_r.graph)
+            wp.synchronize()
+            del cap_r
+            with wp.ScopedCapture(device=self.device) as cap_v:
+                vmm.step(s1_v, s0_v, ctrl_v, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap_v.graph)
+            wp.synchronize()
+            del cap_v
+            np.testing.assert_array_equal(s0_v.body_q.numpy(), s0_r.body_q.numpy())
+            np.testing.assert_array_equal(s0_v.body_qd.numpy(), s0_r.body_qd.numpy())
+        finally:
+            vmm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

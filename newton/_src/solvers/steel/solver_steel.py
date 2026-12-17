@@ -14386,12 +14386,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                     propagation_slot_contact,
                 )
             )
+        effective_contact_count = self._vmm_step_contact_count(contacts)
         for path, count, row_type, row_parent, impulses, row_axis, slot_contact in families:
             wp.launch(
                 map_contact_slots,
                 dim=rigid_contact_max,
                 inputs=[
-                    contacts.rigid_contact_count,
+                    effective_contact_count,
                     rigid_contact_max,
                     self._contact_world,
                     self._contact_slot,
@@ -14412,7 +14413,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     row_axis,
                     slot_contact,
                     path,
-                    contacts.rigid_contact_count,
+                    effective_contact_count,
                     rigid_contact_max,
                     self._contact_world,
                     self._contact_slot,
@@ -21492,7 +21493,7 @@ def _get_joint_limit_warp_kernel(size: int, device_arch: str, warps_per_block: i
             if (slot < max_constraints) {{
                 // Through the strides: the direct solve's row offset stores J as a strided view.
                 *JY_ROW_PTR(J_group, group_idx, slot, local_dof) = side == 0 ? 1.0f : -1.0f;
-                const int row = world * max_constraints + slot;
+                const int row = world * world_row_type.shape[1] + slot;
                 world_row_type.data[row] = {PGS_CONSTRAINT_TYPE_JOINT_LIMIT};
                 world_row_parent.data[row] = -1;
                 world_row_mu.data[row] = 0.0f;
@@ -21640,7 +21641,7 @@ def _get_joint_friction_warp_kernel(size: int, device_arch: str, warps_per_block
             if (slot < max_constraints) {{
                 // Through the strides: the direct solve's row offset stores J as a strided view.
                 *JY_ROW_PTR(J_group, group_idx, slot, local_dof) = 1.0f;
-                const int row = world * max_constraints + slot;
+                const int row = world * world_row_type.shape[1] + slot;
                 world_row_type.data[row] = {PGS_CONSTRAINT_TYPE_JOINT_FRICTION};
                 world_row_parent.data[row] = -1;
                 world_row_mu.data[row] = bound;
