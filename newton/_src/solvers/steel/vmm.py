@@ -282,6 +282,22 @@ class CudaVmmBuffer:
         self._chunks.append([offset_ptr, delta, handle, True, True])
         self._mapped_bytes += delta
 
+    def zero_resident(self, stream: wp.Stream | None = None) -> None:
+        """Asynchronously zero all currently resident bytes on ``stream``."""
+        if self._closed or self._mapped_bytes <= 0:
+            return
+        s = stream if stream is not None else wp.get_stream(self.device)
+        with wp.ScopedDevice(self.device):
+            _cu_check(
+                self._lib.cuMemsetD8Async(
+                    ctypes.c_uint64(self.base_ptr),
+                    ctypes.c_ubyte(0),
+                    ctypes.c_size_t(self._mapped_bytes),
+                    ctypes.c_void_p(int(s.cuda_stream)),
+                ),
+                "cuMemsetD8Async",
+            )
+
     def rollback_staged(self, chunk: tuple[int, int, ctypes.c_uint64], *, stream: wp.Stream) -> None:
         """Quiesce any queued memset on ``stream``, then unmap and release a staged chunk."""
         offset_ptr, delta, handle = chunk

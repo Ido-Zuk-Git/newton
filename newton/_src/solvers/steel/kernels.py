@@ -11468,6 +11468,7 @@ def hinv_jt_par_row(
     n_arts: int,
     write_world: int,
     row0: int,
+    write_group: int,
     # Output: Y = H^-1 * J^T [n_arts_of_size, max_constraints, n_dofs]
     Y_group: wp.array3d[float],
     J_world: wp.array3d[float],
@@ -11505,6 +11506,31 @@ def hinv_jt_par_row(
 
     # Early exit if this constraint is beyond the actual count (or below the first stored row)
     if c >= n_constraints or c < row0:
+        return
+
+    if write_group == 0 and write_world != 0:
+        dof_offset = articulation_world_dof_offset[art]
+        for i in range(n_dofs):
+            j_i = J_group[idx, c, i]
+            J_world[world, c, dof_offset + i] = j_i
+            val = j_i
+            for k in range(i):
+                val -= L_group[idx, i, k] * Y_world[world, c, dof_offset + k]
+            L_ii = L_group[idx, i, i]
+            if L_ii != 0.0:
+                Y_world[world, c, dof_offset + i] = val / L_ii
+            else:
+                Y_world[world, c, dof_offset + i] = 0.0
+        for i_rev in range(n_dofs):
+            i = n_dofs - 1 - i_rev
+            val = Y_world[world, c, dof_offset + i]
+            for k in range(i + 1, n_dofs):
+                val -= L_group[idx, k, i] * Y_world[world, c, dof_offset + k]
+            L_ii = L_group[idx, i, i]
+            if L_ii != 0.0:
+                Y_world[world, c, dof_offset + i] = val / L_ii
+            else:
+                Y_world[world, c, dof_offset + i] = 0.0
         return
 
     # ----------------------------------------------------------------
@@ -11769,6 +11795,7 @@ def hinv_jt_diagonal(
     n_arts: int,
     write_world: int,
     row0: int,
+    write_group: int,
     # outputs
     Y_group: wp.array3d[float],
     J_world: wp.array3d[float],
@@ -11798,7 +11825,8 @@ def hinv_jt_diagonal(
         if factor != 0.0:
             response = jacobian / factor
             response = response / factor
-        Y_group[idx, c, i] = response
+        if write_group != 0:
+            Y_group[idx, c, i] = response
         if write_world != 0:
             J_world[world, c, dof_offset + i] = jacobian
             Y_world[world, c, dof_offset + i] = response

@@ -2255,6 +2255,639 @@ class TestSolverSteelVmm(unittest.TestCase):
         finally:
             vmm.close()
 
+    def test_vmm_patch_min_worlds_gating_and_boundaries(self) -> None:
+        """Per-pool patch gating activates below 2048 when omitted, preserves explicit min_worlds opt-out, and checks boundaries."""
+        model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
+        with self.assertRaises(ValueError):
+            SolverSteel(
+                model,
+                free_body_constraint_max=512,
+                virtual_memory_buffers=True,
+                virtual_memory_patch_min_worlds=-1,
+            )
+
+        # Below 393,216 contacts: patch VMM stays off even when both thresholds are omitted.
+        model.rigid_contact_max = 393215
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            s_below_c = SolverSteel(
+                model,
+                free_body_constraint_max=512,
+                friction_anchor_beta=0.2,
+                virtual_memory_buffers=True,
+            )
+        try:
+            st = s_below_c.virtual_memory_stats()
+            self.assertFalse(st["patch_vmm_enabled"])
+            self.assertFalse(st["enabled"])
+            self.assertIsNone(s_below_c.virtual_memory_min_worlds)
+            self.assertIsNone(s_below_c.virtual_memory_patch_min_worlds)
+        finally:
+            s_below_c.close()
+
+        # At 393,216 contacts with omitted thresholds: patch VMM activates at W=512 while MF/Dense stay dense.
+        model.rigid_contact_max = 393216
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            s_omitted = SolverSteel(
+                model,
+                free_body_constraint_max=512,
+                friction_anchor_beta=0.2,
+                virtual_memory_buffers=True,
+            )
+        try:
+            st = s_omitted.virtual_memory_stats()
+            self.assertTrue(st["patch_vmm_enabled"])
+            self.assertTrue(st["enabled"])
+            self.assertFalse(s_omitted._vmm_mf_enabled)
+            self.assertFalse(s_omitted._vmm_dense_enabled)
+        finally:
+            s_omitted.close()
+
+        # Explicit virtual_memory_min_worlds=2048 (patch omitted) preserves caller opt-out for patch too.
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            s_explicit_2048 = SolverSteel(
+                model,
+                free_body_constraint_max=512,
+                friction_anchor_beta=0.2,
+                virtual_memory_buffers=True,
+                virtual_memory_min_worlds=2048,
+            )
+        try:
+            st = s_explicit_2048.virtual_memory_stats()
+            self.assertFalse(st["patch_vmm_enabled"])
+            self.assertFalse(st["enabled"])
+            self.assertEqual(s_explicit_2048.virtual_memory_min_worlds, 2048)
+            self.assertIsNone(s_explicit_2048.virtual_memory_patch_min_worlds)
+        finally:
+            s_explicit_2048.close()
+
+        # High opt-out disables all pools; explicit patch override re-enables patch at inclusive boundary 512 vs 513.
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            s_patch_513 = SolverSteel(
+                model,
+                free_body_constraint_max=512,
+                friction_anchor_beta=0.2,
+                virtual_memory_buffers=True,
+                virtual_memory_min_worlds=10000,
+                virtual_memory_patch_min_worlds=513,
+            )
+        try:
+            self.assertFalse(s_patch_513.virtual_memory_stats()["patch_vmm_enabled"])
+            self.assertEqual(s_patch_513.virtual_memory_patch_min_worlds, 513)
+        finally:
+            s_patch_513.close()
+
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            s_patch_512 = SolverSteel(
+                model,
+                free_body_constraint_max=512,
+                friction_anchor_beta=0.2,
+                virtual_memory_buffers=True,
+                virtual_memory_min_worlds=10000,
+                virtual_memory_patch_min_worlds=512,
+            )
+        try:
+            st = s_patch_512.virtual_memory_stats()
+            self.assertTrue(st["patch_vmm_enabled"])
+            self.assertFalse(s_patch_512._vmm_mf_enabled)
+            self.assertEqual(s_patch_512.virtual_memory_min_worlds, 10000)
+            self.assertEqual(s_patch_512.virtual_memory_patch_min_worlds, 512)
+        finally:
+            s_patch_512.close()
+
+        # Default 2047 vs 2048 boundary (both thresholds omitted): W=2047 enables patch only; W=2048 enables MF + patch.
+        for w_cnt, expect_mf in ((2047, False), (2048, True)):
+            m_b = _build_box_stack_scene(w_cnt, boxes_per_world=1, device="cuda:0")
+            m_b.rigid_contact_max = 393216
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                s_b = SolverSteel(
+                    m_b,
+                    free_body_constraint_max=256,
+                    friction_anchor_beta=0.2,
+                    virtual_memory_buffers=True,
+                )
+            try:
+                st_b = s_b.virtual_memory_stats()
+                self.assertEqual(s_b._vmm_mf_enabled, expect_mf)
+                self.assertTrue(st_b["patch_vmm_enabled"])
+            finally:
+                s_b.close()
+
+    def test_elide_group_y_par_row_diagonal_and_mixed_tiled_fallback(self) -> None:
+        """2B: elide _Y_by_size on par_row/diagonal when _hinv_jt_writes_world; bitwise parity; mixed tiled keeps grouped Y."""
+        from newton._src.solvers.steel import kernels as steel_kernels
+
+        # Direct kernel parity with row0 > 0 and singular diagonal L_ii == 0.0.
+        rng = np.random.default_rng(7)
+        arts, rows, n, world_dofs = 4, 8, 6, 12
+        L = np.tril(rng.standard_normal((arts, n, n)).astype(np.float32))
+        for a in range(arts):
+            for i in range(n):
+                L[a, i, i] = 0.0 if (a == 1 and i == 2) else abs(L[a, i, i]) + 1.0
+        J = rng.standard_normal((arts, rows, n)).astype(np.float32)
+        offsets = np.array([0, 6, 0, 6], dtype=np.int32)
+        art_w = np.array([0, 0, 1, 1], dtype=np.int32)
+        counts = np.array([7, 5], dtype=np.int32)
+        row0 = 2
+        for kernel in (steel_kernels.hinv_jt_par_row, steel_kernels.hinv_jt_diagonal):
+            out = {}
+            for wg in (1, 0):
+                Y_g = wp.zeros((arts, rows, n) if wg else (1, 1, 1), dtype=wp.float32, device=self.device)
+                J_w = wp.zeros((2, rows, world_dofs), dtype=wp.float32, device=self.device)
+                Y_w = wp.zeros((2, rows, world_dofs), dtype=wp.float32, device=self.device)
+                wp.launch(
+                    kernel,
+                    dim=arts * rows,
+                    inputs=[
+                        wp.array(L, dtype=wp.float32, device=self.device),
+                        wp.array(J, dtype=wp.float32, device=self.device),
+                        wp.array(np.arange(arts, dtype=np.int32), dtype=wp.int32, device=self.device),
+                        wp.array(art_w, dtype=wp.int32, device=self.device),
+                        wp.array(offsets, dtype=wp.int32, device=self.device),
+                        wp.array(counts, dtype=wp.int32, device=self.device),
+                        n,
+                        rows,
+                        arts,
+                        1,
+                        row0,
+                        wg,
+                    ],
+                    outputs=[Y_g, J_w, Y_w],
+                    device=self.device,
+                )
+                out[wg] = (J_w.numpy(), Y_w.numpy())
+            np.testing.assert_array_equal(out[0][0], out[1][0])
+            np.testing.assert_array_equal(out[0][1], out[1][1])
+
+        # Mixed tiled (size=20) + non-tiled (size=6): _hinv_jt_diag_sizes non-empty must keep grouped Y for size=6.
+        tmpl = newton.ModelBuilder()
+        links, joints = [], []
+        for i in range(20):
+            parent = -1 if i == 0 else links[-1]
+            lk = tmpl.add_link(xform=wp.transform((0.08 * i, 0.0, 0.5), wp.quat_identity()))
+            tmpl.add_shape_box(lk, hx=0.03, hy=0.03, hz=0.03)
+            j = tmpl.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
+            links.append(lk)
+            joints.append(j)
+        tmpl.add_articulation(joints)
+        fb = tmpl.add_body(xform=wp.transform((0.0, 0.3, 0.05), wp.quat_identity()))
+        tmpl.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05)
+        tmpl.add_ground_plane()
+        b = newton.ModelBuilder()
+        b.replicate(tmpl, copy_count=4, spacing=(3.0, 3.0, 0.0))
+        m_mix = b.finalize(device=self.device)
+        s_mix = SolverSteel(m_mix, articulation_constraint_max=64, enable_joint_limits=False, warn_constraint_overflow=False)
+        self.assertTrue(len(s_mix._hinv_jt_diag_sizes) > 0)
+        self.assertNotIn(6, s_mix._elide_group_Y_sizes)
+        self.assertEqual(s_mix._Y_by_size[6].shape[1], 64)
+
+    def test_vmm_j_group_uneven_bindings_art_free_and_rollback(self) -> None:
+        """2C: row-unit grouped J VMM handles uneven n_arts (n_arts % W != 0 and n_arts < W), active art-free contact, and atomic rollback."""
+        # Build 256 heterogeneous worlds: n_arts[8] = 193 < W = 256 (>= 4 MiB), n_arts[6] = 564 (564 % 256 != 0, >= 4 MiB), active art-free contact.
+        b_big = newton.ModelBuilder()
+        for w in range(256):
+            ox = (w % 16) * 2.5
+            oy = (w // 16) * 2.5
+            b_big.begin_world()
+            if w < 193:  # n_arts[8] = 193 < W = 256!
+                links, joints = [], []
+                for i in range(8):
+                    parent = -1 if i == 0 else links[-1]
+                    lk = b_big.add_link(xform=wp.transform((ox + 0.08 * i, oy, 0.05), wp.quat_identity()))
+                    b_big.add_shape_box(lk, hx=0.04, hy=0.04, hz=0.04)
+                    j = b_big.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
+                    links.append(lk)
+                    joints.append(j)
+                b_big.add_articulation(joints)
+            n_boxes = 3 if (w % 5 == 0) else 2  # total size-6 arts = 564 (564 % 256 != 0!)
+            for k in range(n_boxes):
+                pos = (ox + 0.08, oy, 0.12) if (k == 0 and w < 193) else (ox + 0.6 + 0.15 * k, oy + 0.3, 0.05)
+                fb = b_big.add_body(xform=wp.transform(pos, wp.quat_identity()))
+                b_big.add_shape_box(fb, hx=0.04, hy=0.04, hz=0.04)
+            b_big.add_ground_plane()
+            b_big.end_world()
+        model = b_big.finalize(device=self.device)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+        common = dict(
+            articulation_constraint_max=1024,
+            free_body_constraint_max=1024,
+            drive_mode="rows",
+            enable_joint_limits=False,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
+        ref = SolverSteel(model, **common, virtual_memory_buffers=False)
+        vmm = SolverSteel(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            st = vmm.virtual_memory_stats()
+            self.assertTrue(st["dense_vmm_enabled"])
+            self.assertEqual(st["dense_j_group_sizes"], [6, 8])
+            self.assertEqual(vmm._Y_by_size[6].shape, (1, 1, 1))
+            self.assertEqual(vmm._Y_by_size[8].shape, (1, 1, 1))
+            for sz in (6, 8):
+                buf = vmm._vmm_j_group_bufs[sz]
+                view = vmm._J_by_size[sz]
+                n_arts = vmm._n_arts_by_size[sz]
+                self.assertEqual(int(view.ptr), int(buf.base_ptr))
+                self.assertEqual(tuple(view.strides), (sz * 4, n_arts * sz * 4, 4))
+                self.assertGreater(buf.resident_bytes, 0)
+                self.assertLess(buf.resident_bytes, buf.virtual_bytes)
+
+            # Bitwise parity across 10 steps with active art-free contacts & eager growth.
+            s0_r, s1_r, ctrl_r = model.state(), model.state(), model.control()
+            s0_v, s1_v, ctrl_v = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s0_r.joint_q, s0_r.joint_qd, s0_r)
+            newton.eval_fk(model, s0_v.joint_q, s0_v.joint_qd, s0_v)
+            for _ in range(10):
+                pipe.collide(s0_r, contacts)
+                ref.step(s0_r, s1_r, ctrl_r, contacts, 1.0 / 240.0)
+                vmm.step(s0_v, s1_v, ctrl_v, contacts, 1.0 / 240.0)
+                s0_r, s1_r = s1_r, s0_r
+                s0_v, s1_v = s1_v, s0_v
+            wp.synchronize()
+            np.testing.assert_array_equal(s0_v.body_q.numpy(), s0_r.body_q.numpy())
+            np.testing.assert_array_equal(s0_v.body_qd.numpy(), s0_r.body_qd.numpy())
+            self.assertGreater(float(np.max(np.abs(vmm._J_by_size[6][:10, :vmm._vmm_mapped_dense_rows, :].numpy()))), 0.0)
+
+            # Inject failure in a grouped-J entry (index 2) and verify atomic rollback leaves mapped bytes & rows unchanged.
+            res_before = vmm._vmm_dense_group.resident_bytes
+            rows_before = vmm._vmm_mapped_dense_rows
+            with self.assertRaises(RuntimeError):
+                vmm._vmm_dense_group.ensure_mapped_elements(1024, _fail_on_index=2)
+            self.assertEqual(vmm._vmm_dense_group.resident_bytes, res_before)
+            self.assertEqual(vmm._vmm_mapped_dense_rows, rows_before)
+
+            # External capture + recapture after verified growth, compared bitwise against dense captured ref.
+            pipe.collide(s0_r, contacts)
+            with wp.ScopedCapture(device=self.device) as cap_r:
+                ref.step(s0_r, s1_r, ctrl_r, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap_r.graph)
+            wp.synchronize()
+            del cap_r
+            vmm.prepare_for_capture(margin_factor=1.5)
+            with wp.ScopedCapture(device=self.device) as cap:
+                vmm.step(s0_v, s1_v, ctrl_v, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap.graph)
+            wp.synchronize()
+            del cap
+            np.testing.assert_array_equal(s1_v.body_q.numpy(), s1_r.body_q.numpy())
+            np.testing.assert_array_equal(s1_v.body_qd.numpy(), s1_r.body_qd.numpy())
+            rows_before_grow = vmm._vmm_mapped_dense_rows
+            vmm.ensure_virtual_memory_rows(dense_rows=min(1024, rows_before_grow + 64))
+            self.assertGreater(vmm._vmm_mapped_dense_rows, rows_before_grow)
+            pipe.collide(s1_r, contacts)
+            with wp.ScopedCapture(device=self.device) as cap_r2:
+                ref.step(s1_r, s0_r, ctrl_r, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap_r2.graph)
+            wp.synchronize()
+            del cap_r2
+            with wp.ScopedCapture(device=self.device) as cap2:
+                vmm.step(s1_v, s0_v, ctrl_v, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap2.graph)
+            wp.synchronize()
+            del cap2
+            np.testing.assert_array_equal(s0_v.body_q.numpy(), s0_r.body_q.numpy())
+            np.testing.assert_array_equal(s0_v.body_qd.numpy(), s0_r.body_qd.numpy())
+        finally:
+            vmm.close()
+
+        # Grouped J VMM under next_step growth policy: clamped step -> grow_virtual_memory() -> mapped rows grow.
+        vmm_ns = SolverSteel(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="next_step",
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            self.assertEqual(vmm_ns.virtual_memory_stats()["dense_j_group_sizes"], [6, 8])
+            rows0 = vmm_ns._vmm_mapped_dense_rows
+            s0_n, s1_n, ctrl_n = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s0_n.joint_q, s0_n.joint_qd, s0_n)
+            pipe.collide(s0_n, contacts)
+            vmm_ns.step(s0_n, s1_n, ctrl_n, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            grew = vmm_ns.grow_virtual_memory()
+            self.assertTrue(grew)
+            self.assertGreater(vmm_ns._vmm_mapped_dense_rows, rows0)
+            vmm_ns.step(s0_n, s1_n, ctrl_n, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            self.assertTrue(np.all(np.isfinite(s1_n.body_q.numpy())))
+        finally:
+            vmm_ns.close()
+
+    def test_vmm_j_group_static_bound_and_exclusions(self) -> None:
+        """2C: non-aliased static dense bound (exact DISTANCE+limits+vel+friction+drives+mimic) + stepped local & paired exclusions."""
+        # Case 1: Non-aliased scene (size=11 arm + size=6 free box per world) with root DISTANCE (6 rows) + limits + vel limits + friction + drives + mimic.
+        tmpl = newton.ModelBuilder()
+        links, joints = [], []
+        lk0 = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+        tmpl.add_shape_box(lk0, hx=0.04, hy=0.04, hz=0.04)
+        j0 = tmpl.add_joint_distance(-1, lk0, min_distance=0.0, max_distance=0.0)
+        links.append(lk0)
+        joints.append(j0)
+        for i in range(1, 6):
+            lk = tmpl.add_link(xform=wp.transform((0.08 * i, 0.0, 0.5), wp.quat_identity()))
+            tmpl.add_shape_box(lk, hx=0.03, hy=0.03, hz=0.03)
+            j = tmpl.add_joint_revolute(
+                links[-1],
+                lk,
+                axis=(0.0, 1.0, 0.0),
+                limit_lower=-0.5,
+                limit_upper=0.5,
+                velocity_limit=5.0,
+                friction=0.1,
+                target_ke=10.0,
+                target_kd=1.0,
+            )
+            links.append(lk)
+            joints.append(j)
+        tmpl.add_articulation(joints)
+        tmpl.set_joint_mimic(joints[-1], joints[-2])
+        # Multirow loop-closure connect (3 rows per world) exercised in _max_static_dense_rows_per_world.
+        tmpl.add_joint_ball(
+            parent=links[-1],
+            child=links[0],
+            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(0.4, 0.0, 0.0), wp.quat_identity()),
+        )
+        fb = tmpl.add_body(xform=wp.transform((0.0, 0.4, 0.05), wp.quat_identity()))
+        tmpl.add_shape_box(fb, hx=0.04, hy=0.04, hz=0.04)
+        tmpl.add_ground_plane()
+        b = newton.ModelBuilder()
+        b.replicate(tmpl, copy_count=256, spacing=(2.0, 2.0, 0.0))
+        model = b.finalize(device=self.device)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+        common_st = dict(
+            articulation_constraint_max=1024,
+            free_body_constraint_max=1024,
+            enable_joint_limits=True,
+            enable_joint_velocity_limits=True,
+            enable_joint_friction=True,
+            drive_mode="rows",
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
+        ref_st = SolverSteel(model, **common_st, virtual_memory_buffers=False)
+        vmm = SolverSteel(
+            model,
+            **common_st,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            self.assertFalse(vmm._jy_world_aliased)
+            self.assertEqual(vmm.virtual_memory_stats()["dense_j_group_sizes"], [6, 11])
+            self.assertEqual(vmm._connect_count, 256)
+            self.assertEqual(int(vmm._connect_rows_np[0]), 3)
+            # Exact static bound: 11 non-free DOFs * (2 lim + 2 vlim + 1 fric + 1 drive) + 6 (root DISTANCE) + 1 (mimic) + 3 (connect) = 76 -> aligned to 96 > 32.
+            static_bound = vmm._max_static_dense_rows_per_world(model)
+            self.assertEqual(static_bound, 11 * 6 + 6 + 1 + 3)
+            self.assertEqual(vmm._vmm_mapped_dense_rows, 96)
+            s0_r, s1_r, ctrl_r = model.state(), model.state(), model.control()
+            s0_v, s1_v, ctrl_v = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s0_r.joint_q, s0_r.joint_qd, s0_r)
+            newton.eval_fk(model, s0_v.joint_q, s0_v.joint_qd, s0_v)
+            pipe.collide(s0_r, contacts)
+            ref_st.step(s0_r, s1_r, ctrl_r, contacts, 1.0 / 240.0)
+            vmm.step(s0_v, s1_v, ctrl_v, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            np.testing.assert_array_equal(s1_v.body_q.numpy(), s1_r.body_q.numpy())
+            np.testing.assert_array_equal(s1_v.body_qd.numpy(), s1_r.body_qd.numpy())
+            # Second step: refresh collisions from matched s1_r and compare dense captured vs VMM captured bitwise.
+            pipe.collide(s1_r, contacts)
+            with wp.ScopedCapture(device=self.device) as cap_r:
+                ref_st.step(s1_r, s0_r, ctrl_r, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap_r.graph)
+            wp.synchronize()
+            del cap_r
+            vmm.prepare_for_capture(margin_factor=1.5)
+            with wp.ScopedCapture(device=self.device) as cap:
+                vmm.step(s1_v, s0_v, ctrl_v, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap.graph)
+            wp.synchronize()
+            del cap
+            np.testing.assert_array_equal(s0_v.body_q.numpy(), s0_r.body_q.numpy())
+            np.testing.assert_array_equal(s0_v.body_qd.numpy(), s0_r.body_qd.numpy())
+        finally:
+            vmm.close()
+
+        # Case 2: local_internal_fast_path excludes grouped J VMM while preserving world VMM; step and check parity.
+        tmpl_loc = newton.ModelBuilder()
+        l_loc, j_loc = [], []
+        for i in range(8):
+            parent = -1 if i == 0 else l_loc[-1]
+            lk = tmpl_loc.add_link(xform=wp.transform((0.08 * i, 0.0, 0.05), wp.quat_identity()))
+            tmpl_loc.add_shape_box(lk, hx=0.04, hy=0.04, hz=0.04)
+            j = tmpl_loc.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0), limit_lower=-0.5, limit_upper=0.5)
+            l_loc.append(lk)
+            j_loc.append(j)
+        tmpl_loc.add_articulation(j_loc)
+        for k in range(4):
+            fb = tmpl_loc.add_body(xform=wp.transform((0.3 + 0.15 * k, 0.3, 0.05), wp.quat_identity()))
+            tmpl_loc.add_shape_box(fb, hx=0.04, hy=0.04, hz=0.04)
+        tmpl_loc.add_ground_plane()
+        b_loc = newton.ModelBuilder()
+        b_loc.replicate(tmpl_loc, copy_count=256, spacing=(2.0, 2.0, 0.0))
+        m_loc = b_loc.finalize(device=self.device)
+        p_loc = newton.CollisionPipeline(m_loc, include_static_kinematic_pairs=False)
+        c_loc = p_loc.contacts()
+        common_loc = dict(
+            articulation_constraint_max=1024,
+            free_body_constraint_max=1024,
+            enable_joint_limits=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
+        ref_loc = SolverSteel(m_loc, **common_loc, virtual_memory_buffers=False)
+        s_loc = SolverSteel(
+            m_loc,
+            **common_loc,
+            virtual_memory_buffers=True,
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            self.assertTrue(s_loc._local_internal_fast_path)
+            # Both size=8 (8 MiB) and size=6 (24 MiB) exceed the 4 MiB threshold independently.
+            self.assertGreaterEqual(s_loc._n_arts_by_size[8] * 1024 * 8 * 4, 4 * 1024 * 1024)
+            self.assertGreaterEqual(s_loc._n_arts_by_size[6] * 1024 * 6 * 4, 4 * 1024 * 1024)
+            st_loc = s_loc.virtual_memory_stats()
+            self.assertTrue(st_loc["dense_vmm_enabled"])
+            self.assertEqual(st_loc["dense_j_group_sizes"], [])
+            self.assertLess(st_loc["mapped_dense_rows"], 1024)
+            s0_r, s1_r, ctrl_r = m_loc.state(), m_loc.state(), m_loc.control()
+            s0_v, s1_v, ctrl_v = m_loc.state(), m_loc.state(), m_loc.control()
+            newton.eval_fk(m_loc, s0_r.joint_q, s0_r.joint_qd, s0_r)
+            newton.eval_fk(m_loc, s0_v.joint_q, s0_v.joint_qd, s0_v)
+            for _ in range(3):
+                p_loc.collide(s0_r, c_loc)
+                ref_loc.step(s0_r, s1_r, ctrl_r, c_loc, 1.0 / 240.0)
+                s_loc.step(s0_v, s1_v, ctrl_v, c_loc, 1.0 / 240.0)
+                s0_r, s1_r = s1_r, s0_r
+                s0_v, s1_v = s1_v, s0_v
+            wp.synchronize()
+            self.assertLess(s_loc._vmm_mapped_dense_rows, 1024)
+            np.testing.assert_array_equal(s0_v.body_q.numpy(), s0_r.body_q.numpy())
+            np.testing.assert_array_equal(s0_v.body_qd.numpy(), s0_r.body_qd.numpy())
+        finally:
+            s_loc.close()
+
+        # Case 3: Non-factor paired response (_paired_response_primary_size=18, _paired_factor_coordinates=False) keeps grouped J dense.
+        tmpl_p = newton.ModelBuilder()
+        lp, jp = [], []
+        for i in range(18):
+            parent = -1 if i == 0 else lp[-1]
+            lk = tmpl_p.add_link(xform=wp.transform((0.08 * i, 0.0, 0.50), wp.quat_identity()))
+            tmpl_p.add_shape_box(lk, hx=0.03, hy=0.03, hz=0.03)
+            j = tmpl_p.add_joint_revolute(
+                parent,
+                lk,
+                parent_xform=wp.transform((0.0 if i == 0 else 0.08, 0.0, 0.50 if i == 0 else 0.0), wp.quat_identity()),
+                axis=(0.0, 1.0, 0.0),
+            )
+            lp.append(lk)
+            jp.append(j)
+        tmpl_p.add_articulation(jp)
+        fb_p = tmpl_p.add_body(xform=wp.transform((0.08, 0.0, 0.55), wp.quat_identity()))
+        tmpl_p.add_shape_box(fb_p, hx=0.04, hy=0.04, hz=0.04)
+        tmpl_p.add_ground_plane()
+        b_p = newton.ModelBuilder()
+        b_p.replicate(tmpl_p, copy_count=256, spacing=(3.0, 3.0, 0.0))
+        m_p = b_p.finalize(device=self.device)
+        p_p = newton.CollisionPipeline(m_p, include_static_kinematic_pairs=False)
+        c_p = p_p.contacts()
+        common_p = dict(
+            articulation_constraint_max=1024,
+            free_body_constraint_max=1024,
+            drive_mode="rows",
+            enable_joint_limits=False,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
+        ref_p = SolverSteel(m_p, **common_p, virtual_memory_buffers=False)
+        s_p = SolverSteel(
+            m_p,
+            **common_p,
+            virtual_memory_buffers=True,
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            self.assertEqual(s_p._paired_response_primary_size, 18)
+            self.assertEqual(s_p._paired_response_secondary_size, 6)
+            self.assertFalse(s_p._paired_factor_coordinates)
+            # Secondary size=6 (6 MiB) independently exceeds the 4 MiB threshold.
+            self.assertGreaterEqual(s_p._n_arts_by_size[6] * 1024 * 6 * 4, 4 * 1024 * 1024)
+            st_p = s_p.virtual_memory_stats()
+            self.assertTrue(st_p["dense_vmm_enabled"])
+            self.assertEqual(st_p["dense_j_group_sizes"], [])
+            self.assertLess(st_p["mapped_dense_rows"], 1024)
+            s0_r, s1_r, ctrl_r = m_p.state(), m_p.state(), m_p.control()
+            s0_v, s1_v, ctrl_v = m_p.state(), m_p.state(), m_p.control()
+            newton.eval_fk(m_p, s0_r.joint_q, s0_r.joint_qd, s0_r)
+            newton.eval_fk(m_p, s0_v.joint_q, s0_v.joint_qd, s0_v)
+            for _ in range(3):
+                p_p.collide(s0_r, c_p)
+                ref_p.step(s0_r, s1_r, ctrl_r, c_p, 1.0 / 240.0)
+                s_p.step(s0_v, s1_v, ctrl_v, c_p, 1.0 / 240.0)
+                s0_r, s1_r = s1_r, s0_r
+                s0_v, s1_v = s1_v, s0_v
+            wp.synchronize()
+            self.assertLess(s_p._vmm_mapped_dense_rows, 1024)
+            np.testing.assert_array_equal(s0_v.body_q.numpy(), s0_r.body_q.numpy())
+            np.testing.assert_array_equal(s0_v.body_qd.numpy(), s0_r.body_qd.numpy())
+        finally:
+            s_p.close()
+
+    def test_dead_dense_sizes_mimic_propagation_and_mixed_nonfree(self) -> None:
+        """2D: colored propagation with size-8 mimic arm + size-6 free boxes elides size-6 J/Y; mixed non-free size-6 stays allocated."""
+        # Case 1: size-8 arm with mimic joint + size-6 free box under colored propagation.
+        tmpl = newton.ModelBuilder()
+        links, joints = [], []
+        for i in range(8):
+            parent = -1 if i == 0 else links[-1]
+            lk = tmpl.add_link(xform=wp.transform((0.08 * i, 0.0, 0.5), wp.quat_identity()))
+            tmpl.add_shape_box(lk, hx=0.03, hy=0.03, hz=0.03)
+            j = tmpl.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
+            links.append(lk)
+            joints.append(j)
+        tmpl.add_articulation(joints)
+        tmpl.set_joint_mimic(joints[-1], joints[-2])
+        newton.solvers.mujoco.add_equality_joint(tmpl, joints[-1], joints[-3])
+        fb = tmpl.add_body(xform=wp.transform((0.0, 0.4, 0.05), wp.quat_identity()))
+        tmpl.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05)
+        tmpl.add_ground_plane()
+        b = newton.ModelBuilder()
+        b.replicate(tmpl, copy_count=4, spacing=(2.0, 2.0, 0.0))
+        m_prop = b.finalize(device=self.device)
+        s_prop = SolverSteel(
+            m_prop,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            enable_joint_limits=False,
+            warn_constraint_overflow=False,
+        )
+        self.assertGreater(s_prop._mimic_count, 0)
+        self.assertEqual(s_prop._mimic_sizes, frozenset({8}))
+        self.assertIn(6, s_prop._dead_dense_sizes)
+        self.assertEqual(s_prop._J_by_size[6].shape, (1, 1, 1))
+        self.assertEqual(s_prop._Y_by_size[6].shape, (1, 1, 1))
+        pipe = newton.CollisionPipeline(m_prop, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+        s0, s1, ctrl = m_prop.state(), m_prop.state(), m_prop.control()
+        newton.eval_fk(m_prop, s0.joint_q, s0.joint_qd, s0)
+        for _ in range(5):
+            pipe.collide(s0, contacts)
+            s_prop.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+            s0, s1 = s1, s0
+        wp.synchronize()
+        self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        self.assertTrue(np.all(np.isfinite(s0.body_q.numpy())))
+
+        # Case 2: mixed size-6 group containing a non-free 6-DOF articulated chain + free box must NOT enter _dead_dense_sizes.
+        tmpl2 = newton.ModelBuilder()
+        links2, joints2 = [], []
+        for i in range(6):
+            parent = -1 if i == 0 else links2[-1]
+            lk = tmpl2.add_link(xform=wp.transform((0.08 * i, 0.0, 0.5), wp.quat_identity()))
+            tmpl2.add_shape_box(lk, hx=0.03, hy=0.03, hz=0.03)
+            j = tmpl2.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
+            links2.append(lk)
+            joints2.append(j)
+        tmpl2.add_articulation(joints2)
+        fb2 = tmpl2.add_body(xform=wp.transform((0.0, 0.4, 0.05), wp.quat_identity()))
+        tmpl2.add_shape_box(fb2, hx=0.05, hy=0.05, hz=0.05)
+        tmpl2.add_ground_plane()
+        b2 = newton.ModelBuilder()
+        b2.replicate(tmpl2, copy_count=4, spacing=(2.0, 2.0, 0.0))
+        m_mix6 = b2.finalize(device=self.device)
+        s_mix6 = SolverSteel(
+            m_mix6,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            enable_joint_limits=False,
+            warn_constraint_overflow=False,
+        )
+        self.assertNotIn(6, s_mix6._dead_dense_sizes)
+
 
 if __name__ == "__main__":
     unittest.main()

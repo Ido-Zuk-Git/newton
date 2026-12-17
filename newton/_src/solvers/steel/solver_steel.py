@@ -2700,6 +2700,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     virtual_memory_initial_rows = _ConstructionOption()
     virtual_memory_row_block = _ConstructionOption()
     virtual_memory_min_worlds = _ConstructionOption()
+    virtual_memory_patch_min_worlds = _ConstructionOption()
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -3023,7 +3024,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         virtual_memory_growth: Literal["auto", "sync", "next_step"] = "auto",
         virtual_memory_initial_rows: int | None = None,
         virtual_memory_row_block: int = 32,
-        virtual_memory_min_worlds: int = 2048,
+        virtual_memory_min_worlds: int | None = None,
+        virtual_memory_patch_min_worlds: int | None = None,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -4101,10 +4103,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and destroy graphs before :meth:`close`.
             virtual_memory_initial_rows: Optional initial mapped row count per world for VMM-backed row buffers.
             virtual_memory_row_block: Row-count alignment granularity for VMM-backed row buffer growth.
-            virtual_memory_min_worlds: Minimum ``model.world_count`` required to activate VMM pools (default
-                ``2048``). Below this threshold, ``virtual_memory_buffers=True`` falls back cleanly to dense
-                world-major allocations so small-world runs incur zero stride or eager-sync overhead. Pass ``0``
-                to allow VMM at any world count meeting the byte/contact thresholds.
+            virtual_memory_min_worlds: Minimum ``model.world_count`` required to activate row-major VMM pools
+                (default ``None``, which uses ``2048`` for matrix-free/dense row pools and ``0`` for 1D friction-patch
+                VMM unless overridden). Passing an explicit integer gates both row-major and patch pools unless
+                ``virtual_memory_patch_min_worlds`` is also specified. Pass ``0`` to allow VMM at any world count
+                meeting the byte/contact thresholds.
+            virtual_memory_patch_min_worlds: Optional minimum ``model.world_count`` for 1D friction-patch VMM
+                (default ``None``, which uses ``0`` when ``virtual_memory_min_worlds`` is omitted or inherits
+                ``virtual_memory_min_worlds`` when specified).
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
@@ -4292,15 +4298,28 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError(f"virtual_memory_row_block must be >= 1, got {virtual_memory_row_block}")
         if virtual_memory_initial_rows is not None and virtual_memory_initial_rows < 1:
             raise ValueError(f"virtual_memory_initial_rows must be >= 1, got {virtual_memory_initial_rows}")
-        if virtual_memory_min_worlds < 0:
+        if virtual_memory_min_worlds is not None and virtual_memory_min_worlds < 0:
             raise ValueError(f"virtual_memory_min_worlds must be >= 0, got {virtual_memory_min_worlds}")
+        if virtual_memory_patch_min_worlds is not None and virtual_memory_patch_min_worlds < 0:
+            raise ValueError(f"virtual_memory_patch_min_worlds must be >= 0, got {virtual_memory_patch_min_worlds}")
         self._virtual_memory_buffers = bool(virtual_memory_buffers)
         self._virtual_memory_growth = virtual_memory_growth
         self._virtual_memory_initial_rows = (
             int(virtual_memory_initial_rows) if virtual_memory_initial_rows is not None else None
         )
         self._virtual_memory_row_block = int(virtual_memory_row_block)
-        self._virtual_memory_min_worlds = int(virtual_memory_min_worlds)
+        self._virtual_memory_min_worlds = (
+            int(virtual_memory_min_worlds) if virtual_memory_min_worlds is not None else None
+        )
+        self._virtual_memory_patch_min_worlds = (
+            int(virtual_memory_patch_min_worlds) if virtual_memory_patch_min_worlds is not None else None
+        )
+        self._vmm_row_min_worlds = 2048 if self._virtual_memory_min_worlds is None else self._virtual_memory_min_worlds
+        self._vmm_patch_min_worlds = (
+            self._virtual_memory_patch_min_worlds
+            if self._virtual_memory_patch_min_worlds is not None
+            else (self._virtual_memory_min_worlds if self._virtual_memory_min_worlds is not None else 0)
+        )
         self._vmm_step_clamped = False
         self._vmm_step_capturing = False
         self._vmm_mf_enabled = False
@@ -4311,6 +4330,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._vmm_dense_group: _vmm.CudaVmmBufferGroup | None = None
         self._vmm_mapped_dense_rows = 0
         self._vmm_dense_peak_demand = 0
+        self._vmm_j_group_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
+        self._vmm_j_group_views: dict[int, wp.array] = {}
         self._vmm_dense_sticky_demand: wp.array | None = None
         self._vmm_dense_sticky_overflow: wp.array | None = None
         self._vmm_mf_demand: wp.array | None = None
@@ -5033,7 +5054,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._contact_torsion_enabled
             and not self._closure_ds_active
             and not self._local_internal_fast_path
-            and self._mimic_count == 0
+            and 6 not in self._mimic_sizes
             and self._connect_count == 0
             and self._model_plan is not None
         ):
@@ -5050,20 +5071,26 @@ class SolverSteel(SolverBase, CouplingInterface):
                     dead_dense_sizes.add(6)
         self._dead_dense_sizes = frozenset(dead_dense_sizes)
         self._hinv_jt_diag_sizes -= self._dead_dense_sizes
-        # Tiled H^-1 J^T sets write_group = not _hinv_jt_writes_world, so sizes in _hinv_jt_diag_sizes
-        # write directly to world buffers and per-size diagonals without touching _Y_by_size[size]
-        # (unless torsion, paired response, local internal solves, or sparse direct closure read it).
-        self._elide_group_Y_sizes = (
-            self._hinv_jt_diag_sizes
-            if (
-                self._hinv_jt_writes_world
-                and not self._contact_torsion_enabled
-                and self._paired_response_primary_size is None
-                and not self._local_internal_fast_path
-                and not self._closure_ds_active
-            )
-            else frozenset()
-        )
+        # Write directly to world buffers without touching _Y_by_size[size] whenever no downstream consumer reads it.
+        if (
+            self._hinv_jt_writes_world
+            and not self._contact_torsion_enabled
+            and self._paired_response_primary_size is None
+            and not self._local_internal_fast_path
+            and not self._closure_ds_active
+        ):
+            if self._hinv_jt_diag_sizes:
+                self._elide_group_Y_sizes = self._hinv_jt_diag_sizes
+            else:
+                self._elide_group_Y_sizes = frozenset(
+                    size
+                    for size in self._size_groups
+                    if size != self._packed_rod_size
+                    and size not in self._articulated_body_sizes
+                    and not (model.device.is_cuda and 128 < size <= _dense_trisolve.MAX_DOFS and not self._jy_row0)
+                )
+        else:
+            self._elide_group_Y_sizes = frozenset()
         self._check_index_range(model)
 
         self._uses_mf_gs_sweep = (
@@ -10376,6 +10403,143 @@ class SolverSteel(SolverBase, CouplingInterface):
             if size not in reserved and size not in limit_sizes and size not in self._mimic_sizes
         )
 
+    def _max_static_dense_rows_per_world(self, model) -> int:
+        """Exact per-world upper bound on pre-contact dense rows from model topology."""
+        plan = self._model_plan
+        world_count = max(self._world_count, 1)
+        if plan is None or not model.articulation_count:
+            return 0
+        non_free = (plan.is_free_rigid == 0) & (plan.response_dof_count > 0)
+        rows_per_dof = (
+            2 * int(self._enable_joint_limits)
+            + 2 * int(self._enable_joint_velocity_limits)
+            + int(self._enable_joint_friction)
+            + int(self._has_drive_rows)
+        )
+        joint_rows = np.bincount(
+            plan.articulation_world[non_free],
+            weights=rows_per_dof * plan.response_dof_count[non_free],
+            minlength=world_count,
+        ).astype(np.int64)
+        if self._distance_limit_count > 0:
+            dist_joints = self._distance_limit_joint.numpy()
+            dist_arts = model.joint_articulation.numpy()[dist_joints]
+            dist_worlds = plan.articulation_world[dist_arts]
+            joint_rows += np.bincount(dist_worlds, minlength=world_count).astype(np.int64) * 6
+        if self._mimic_count:
+            joint_rows += np.bincount(self._mimic_world.numpy(), minlength=world_count).astype(np.int64)
+        if self._connect_count:
+            joint_rows += np.bincount(
+                self._connect_world.numpy(), weights=self._connect_rows_np, minlength=world_count
+            ).astype(np.int64)
+        return int(joint_rows.max()) if joint_rows.size else 0
+
+    def _plan_and_alloc_dense_vmm(self, model) -> None:
+        """Plan and allocate the row-unit dense VMM group (world J/Y and eligible grouped J)."""
+        device = model.device
+        worlds = self._world_count
+        d_rows = self._articulation_constraint_max
+        d_dofs = self._max_world_dofs
+        dense_vec_bytes = worlds * d_rows * d_dofs * 4
+        dense_vmm_eligible = (
+            self._virtual_memory_buffers
+            and worlds >= self._vmm_row_min_worlds
+            and self._virtual_memory_growth in ("auto", "sync", "next_step")
+            and _vmm.is_vmm_supported(device)
+            and dense_vec_bytes >= (4 * 1024 * 1024)
+            and self._solve_mode == "serial"
+            and d_dofs > 0
+            and not self._propagation_active
+            and not self._sparse_mass_matrix_active
+            and not self._sparse_diagonal_contact_solve
+            and self._packed_rod_size is None
+            and not self._jy_world_aliased
+            and not self._closure_ds_active
+            and not self._ds_row_offset
+            and not self._paired_factor_coordinates
+            and not self._contact_torsion_enabled
+            and self._rod_material is None
+            and not any(128 < s <= _dense_trisolve.MAX_DOFS for s in self._size_groups)
+            and not (
+                self._pinch_blocks
+                and self._articulated_contact_response == "immediate"
+                and self._worlds_can_pinch(model)
+            )
+        )
+        if not dense_vmm_eligible:
+            return
+        self._vmm_dense_enabled = True
+        init_d = self._virtual_memory_initial_rows
+        if init_d is None:
+            links_per_world = np.zeros(worlds, dtype=np.int32)
+            a2w = self._art_to_world.numpy()
+            b2a = self._body_to_articulation.numpy()
+            is_fb = self._is_free_rigid.numpy() if self._is_free_rigid is not None else None
+            for b_idx in range(b2a.shape[0]):
+                a_idx = int(b2a[b_idx])
+                if 0 <= a_idx < a2w.shape[0]:
+                    if is_fb is not None and a_idx < is_fb.shape[0] and is_fb[a_idx] != 0:
+                        continue
+                    w_idx = int(a2w[a_idx])
+                    if 0 <= w_idx < worlds:
+                        links_per_world[w_idx] += 1
+            p90_links = int(np.percentile(links_per_world, 90)) if worlds > 0 else 0
+            init_d = max(32, 16 * p90_links)
+        init_d = max(1, min(d_rows, init_d))
+        init_d = min(d_rows, ((init_d + 31) // 32) * 32)
+
+        j_group_eligible_sizes: list[int] = []
+        if (
+            not self._double_buffered
+            and self._paired_response_primary_size is None
+            and not self._local_internal_fast_path
+        ):
+            for size in self._dense_row_sizes:
+                if (
+                    size in self._sparse_mass_matrix_sizes
+                    or size == self._sparse_diagonal_response_size
+                    or size == self._packed_rod_size
+                    or size in self._articulated_body_sizes
+                    or self._execution_plan.hinv_jt_chunk_size(size) is not None
+                    or (device.is_cuda and 128 < size <= _dense_trisolve.MAX_DOFS)
+                ):
+                    continue
+                n_arts = self._n_arts_by_size[size]
+                if n_arts * d_rows * size * 4 >= (4 * 1024 * 1024):
+                    j_group_eligible_sizes.append(size)
+
+        if j_group_eligible_sizes:
+            static_rows = self._max_static_dense_rows_per_world(model)
+            static_aligned = ((static_rows + 31) // 32) * 32
+            init_d = min(d_rows, max(init_d, static_aligned))
+
+        world_row_bytes = worlds * d_dofs * 4
+        d_bufs = [_vmm.CudaVmmBuffer(dense_vec_bytes, device, init_byte=0) for _ in range(2)]
+        entries: list[tuple[_vmm.CudaVmmBuffer, int]] = [(b, world_row_bytes) for b in d_bufs]
+        j_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
+        for size in j_group_eligible_sizes:
+            n_arts = self._n_arts_by_size[size]
+            j_row_bytes = n_arts * size * 4
+            j_buf = _vmm.CudaVmmBuffer(d_rows * j_row_bytes, device, init_byte=0)
+            j_bufs[size] = j_buf
+            entries.append((j_buf, j_row_bytes))
+
+        self._vmm_dense_group = _vmm.CudaVmmBufferGroup(device, entries)
+        self._vmm_dense_group.ensure_mapped_elements(init_d)
+        self._vmm_mapped_dense_rows = init_d
+        d_strides = (d_dofs * 4, worlds * d_dofs * 4, 4)
+        self._J_world = d_bufs[0].view((worlds, d_rows, d_dofs), wp.float32, strides=d_strides)
+        self._Y_world = d_bufs[1].view((worlds, d_rows, d_dofs), wp.float32, strides=d_strides)
+        for size, j_buf in j_bufs.items():
+            n_arts = self._n_arts_by_size[size]
+            j_strides = (size * 4, n_arts * size * 4, 4)
+            self._vmm_j_group_bufs[size] = j_buf
+            self._vmm_j_group_views[size] = j_buf.view((n_arts, d_rows, size), wp.float32, strides=j_strides)
+        self._vmm_demand_pair = wp.zeros((2,), dtype=wp.int32, device=device)
+        self._vmm_pinned_pair = _vmm.CudaPinnedInt32(2, device)
+        self._vmm_dense_sticky_demand = wp.zeros((1,), dtype=wp.int32, device=device)
+        self._vmm_dense_sticky_overflow = wp.zeros((1,), dtype=wp.int32, device=device)
+
     def _allocate_buffers(self, model):
         """Allocate per-group mass-matrix and response buffers and per-contact row bookkeeping."""
         device = model.device
@@ -10387,6 +10551,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             for size in self._size_groups
             if size not in self._row_free_sizes and size not in self._dead_dense_sizes
         ]
+        # Double buffering ping-pongs H and J; decide before planning grouped VMM eligibility.
+        self._double_buffered = bool(
+            self._double_buffer
+            and device.is_cuda
+            and self._size_groups
+            and not self._sparse_mass_matrix_active
+            and not self._closure_ds_active
+        )
+        self._plan_and_alloc_dense_vmm(model)
         self._H_by_size = {}
         self._L_by_size = {}
         self._J_by_size = {}
@@ -10468,7 +10641,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._J_by_size[size] = self._Y_by_size[size] = stand_in
             else:
                 row_groups = 2 if size == self._packed_rod_size else n_arts
-                self._J_by_size[size] = wp.zeros((row_groups, max_constraints, size), dtype=wp.float32, device=device)
+                if size in self._vmm_j_group_views:
+                    self._J_by_size[size] = self._vmm_j_group_views[size]
+                else:
+                    self._J_by_size[size] = wp.zeros((row_groups, max_constraints, size), dtype=wp.float32, device=device)
                 self._Y_by_size[size] = (
                     wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
                     if size in self._elide_group_Y_sizes and size != self._packed_rod_size
@@ -10484,14 +10660,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._Linv_by_size[size] = wp.zeros((n_arts, size, size), dtype=wp.float32, device=device)
             self._tau_by_size[size] = wp.zeros((n_arts, size, 1), dtype=wp.float32, device=device)
             self._qdd_by_size[size] = wp.zeros((n_arts, size, 1), dtype=wp.float32, device=device)
-        # Double buffering ping-pongs H and J; sparse factors keep their own storage.
-        self._double_buffered = bool(
-            self._double_buffer
-            and device.is_cuda
-            and self._size_groups
-            and not self._sparse_mass_matrix_active
-            and not self._closure_ds_active
-        )
         self._H_bufs = None
         self._J_bufs = None
         if self._double_buffered:
@@ -10525,7 +10693,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         patch_vmm = bool(
             self._virtual_memory_buffers
-            and self._world_count >= self._virtual_memory_min_worlds
+            and self._world_count >= self._vmm_patch_min_worlds
             and self._friction_anchors_enabled
             and max_contacts >= 393216
             and not self._friction_history_compact
@@ -10619,69 +10787,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         elif self._ds_row_offset:
             # Stand-ins until closure_direct_sweep.allocate_row_offset_rows knows the factored row count.
             self._J_world = self._Y_world = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+        elif self._vmm_dense_enabled:
+            pass
         else:
-            worlds = self._world_count
             d_rows = self._articulation_constraint_max
             d_dofs = self._max_world_dofs
-            dense_vec_bytes = worlds * d_rows * d_dofs * 4
-            dense_vmm_eligible = (
-                self._virtual_memory_buffers
-                and worlds >= self._virtual_memory_min_worlds
-                and self._virtual_memory_growth in ("auto", "sync", "next_step")
-                and _vmm.is_vmm_supported(device)
-                and dense_vec_bytes >= (4 * 1024 * 1024)
-                and self._solve_mode == "serial"
-                and d_dofs > 0
-                and not self._propagation_active
-                and not self._sparse_mass_matrix_active
-                and not self._sparse_diagonal_contact_solve
-                and not self._paired_factor_coordinates
-                and not self._contact_torsion_enabled
-                and self._rod_material is None
-                and not any(128 < s <= _dense_trisolve.MAX_DOFS for s in self._size_groups)
-                and not (
-                    self._pinch_blocks
-                    and self._articulated_contact_response == "immediate"
-                    and self._worlds_can_pinch(model)
-                )
-            )
-            if dense_vmm_eligible:
-                self._vmm_dense_enabled = True
-                init_d = self._virtual_memory_initial_rows
-                if init_d is None:
-                    # Estimate from p90 articulated links per world so one heavy world does not pre-map all worlds.
-                    links_per_world = np.zeros(worlds, dtype=np.int32)
-                    a2w = self._art_to_world.numpy()
-                    b2a = self._body_to_articulation.numpy()
-                    is_fb = self._is_free_rigid.numpy() if self._is_free_rigid is not None else None
-                    for b_idx in range(b2a.shape[0]):
-                        a_idx = int(b2a[b_idx])
-                        if 0 <= a_idx < a2w.shape[0]:
-                            if is_fb is not None and a_idx < is_fb.shape[0] and is_fb[a_idx] != 0:
-                                continue
-                            w_idx = int(a2w[a_idx])
-                            if 0 <= w_idx < worlds:
-                                links_per_world[w_idx] += 1
-                    p90_links = int(np.percentile(links_per_world, 90)) if worlds > 0 else 0
-                    init_d = max(32, 16 * p90_links)
-                init_d = max(1, min(d_rows, init_d))
-                # Align to the 32-row H-inverse tiled-store chunk so partial mappings never split a tile; clamp after.
-                init_d = min(d_rows, ((init_d + 31) // 32) * 32)
-                d_bufs = [_vmm.CudaVmmBuffer(dense_vec_bytes, device, init_byte=0) for _ in range(2)]
-                self._vmm_dense_group = _vmm.CudaVmmBufferGroup(device, [(b, d_dofs * 4) for b in d_bufs])
-                self._vmm_dense_group.ensure_mapped_elements(worlds * init_d)
-                self._vmm_mapped_dense_rows = init_d
-                d_strides = (d_dofs * 4, worlds * d_dofs * 4, 4)
-                self._J_world = d_bufs[0].view((worlds, d_rows, d_dofs), wp.float32, strides=d_strides)
-                self._Y_world = d_bufs[1].view((worlds, d_rows, d_dofs), wp.float32, strides=d_strides)
-                self._vmm_demand_pair = wp.zeros((2,), dtype=wp.int32, device=device)
-                self._vmm_pinned_pair = _vmm.CudaPinnedInt32(2, device)
-                self._vmm_dense_sticky_demand = wp.zeros((1,), dtype=wp.int32, device=device)
-                self._vmm_dense_sticky_overflow = wp.zeros((1,), dtype=wp.int32, device=device)
-            else:
-                self._vmm_mapped_dense_rows = d_rows
-                self._J_world = wp.zeros((*shape, d_dofs), dtype=wp.float32, device=device)
-                self._Y_world = wp.zeros((*shape, d_dofs), dtype=wp.float32, device=device)
+            self._vmm_mapped_dense_rows = d_rows
+            self._J_world = wp.zeros((*shape, d_dofs), dtype=wp.float32, device=device)
+            self._Y_world = wp.zeros((*shape, d_dofs), dtype=wp.float32, device=device)
         self._rhs = wp.zeros(shape, dtype=wp.float32, device=device)
         self._impulses = wp.zeros(shape, dtype=wp.float32, device=device)
         self._diag = wp.zeros(shape, dtype=wp.float32, device=device)
@@ -10750,7 +10863,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         vec_virtual_bytes = worlds * rows * 6 * 4
         vmm_eligible = (
             self._virtual_memory_buffers
-            and worlds >= self._virtual_memory_min_worlds
+            and worlds >= self._vmm_row_min_worlds
             and self._mf_rows_possible
             and _vmm.is_vmm_supported(device)
             and vec_virtual_bytes >= (4 * 1024 * 1024)
@@ -10768,8 +10881,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if self._virtual_memory_buffers and not vmm_eligible:
             reasons: list[str] = []
-            if worlds < self._virtual_memory_min_worlds:
-                reasons.append(f"world_count={worlds} < virtual_memory_min_worlds={self._virtual_memory_min_worlds}")
+            if worlds < self._vmm_row_min_worlds:
+                reasons.append(f"world_count={worlds} < virtual_memory_min_worlds={self._vmm_row_min_worlds}")
             if not _vmm.is_vmm_supported(device):
                 reasons.append("CUDA VMM unsupported")
             if vec_virtual_bytes < (4 * 1024 * 1024):
@@ -10957,6 +11070,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "dense_resident_bytes": d_res,
             "mapped_dense_rows": int(self._vmm_mapped_dense_rows),
             "max_dense_rows": int(self._articulation_constraint_max),
+            "dense_j_group_sizes": sorted(self._vmm_j_group_bufs.keys()),
             "sticky_demand_mf": sticky_demand,
             "sticky_overflow_mf": sticky_overflow,
             **patch_stats,
@@ -11007,7 +11121,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 d_aligned = ((d_target + block - 1) // block) * block
                 d_aligned = min(self._articulation_constraint_max, ((d_aligned + 31) // 32) * 32)
                 delta += self._vmm_dense_group.ensure_mapped_elements(
-                    self._world_count * d_aligned, stream=stream, consumer_streams=consumers
+                    d_aligned, stream=stream, consumer_streams=consumers
                 )
                 self._vmm_mapped_dense_rows = d_aligned
                 self._vmm_mapping_generation = getattr(self, "_vmm_mapping_generation", 0) + 1
@@ -16575,8 +16689,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Rows are rebuilt every step; clear the grouped Jacobians once before any family writes.
         # Double-buffered Jacobians were cleared on the memset stream after their last use.
         if not sparse_active and not self._double_buffered and not self._closure_ds_active:
+            cur_stream = wp.get_stream(model.device) if self._vmm_j_group_bufs else None
             for size in self._dense_row_sizes:
-                self._J_by_size[size].zero_()
+                vmm_j_buf = self._vmm_j_group_bufs.get(size)
+                if vmm_j_buf is not None:
+                    vmm_j_buf.zero_resident(cur_stream)
+                else:
+                    self._J_by_size[size].zero_()
         if self._closure_ds_active and self._closure_ds_sweep:
             # The mechanism rows the last step wrote (row types and counts are still that step's); never the
             # closure rows' slots, which no regular builder writes.
@@ -17630,6 +17749,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 n_arts,
                 int(self._hinv_jt_writes_world),
                 self._jy_row0,
+                int(size not in self._elide_group_Y_sizes),
             ],
             outputs=[self._Y_by_size[size], self._J_world, self._Y_world],
             device=self.model.device,
@@ -17704,6 +17824,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 n_arts,
                 int(self._hinv_jt_writes_world),
                 self._jy_row0,
+                int(size not in self._elide_group_Y_sizes),
             ],
             outputs=[self._Y_by_size[size], self._J_world, self._Y_world],
             device=self.model.device,
