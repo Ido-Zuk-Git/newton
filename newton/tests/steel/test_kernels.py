@@ -75,6 +75,9 @@ def test_kernel_overrides_are_scoped_to_construction(test, device):
     test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, "auto"))
     test.assertEqual(pinned._kernel_overrides, {"tile_threads": 32, "serial_kernel_block_dim": 64})
     test.assertEqual(default._kernel_overrides, {})
+    # Some serial kernels do not launch on CUDA with 1024 threads per block.
+    with kernel_overrides({"serial_kernel_block_dim": 1024}), test.assertRaises(ValueError):
+        SolverSteel(model)
 
 
 def test_serial_block_dim_is_bitwise(test, device):
@@ -101,6 +104,14 @@ def test_serial_launch_block_dim_spreads_threads_over_the_sms(test, device):
             test.assertEqual(_serial_launch_block_dim(threads, sms), expected)
     # 1024 threads make 128 blocks for the 188 SMs instead of the 4 blocks of 256.
     test.assertEqual(-(-1024 // _serial_launch_block_dim(1024, sms)), 128)
+    # A solver's launches take the rule's size under "auto" and the pinned size otherwise.
+    model = _build_contact_scene(device)
+    auto = SolverSteel(model)
+    with kernel_overrides({"serial_kernel_block_dim": 256}):
+        pinned = SolverSteel(model)
+    for solver, expected in ((auto, (8, 64)), (pinned, (256, 256))):
+        solver._sm_count = sms
+        test.assertEqual((solver._serial_block_dim(1024), solver._serial_block_dim(24064)), expected)
 
 
 def test_kernel_overrides_validate_their_values(test, device):

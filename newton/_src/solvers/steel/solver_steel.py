@@ -3047,8 +3047,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 anchor-distance bounds of root DISTANCE joints, as unilateral rows. When ``False``
                 or ``None`` (the default), all of these limits are ignored and use no
                 ``articulation_constraint_max`` capacity; with ``None`` the constructor also warns
-                if a tree PRISMATIC, REVOLUTE or D6 DOF has a limit below ``MAXVAL`` in magnitude, leaving
-                out DOFs that are kinematic at construction and joints another coupled entry simulates.
+                if a tree PRISMATIC, REVOLUTE or D6 DOF that is not kinematic at construction has a limit
+                below ``MAXVAL`` in magnitude, or such a root DISTANCE joint has a bound these rows enforce,
+                leaving out joints another coupled entry simulates.
                 The attribute reads ``False`` for both. Ignoring limits by default matches the Steel
                 reference implementation this solver is ported from.
             joint_limit_activation_gap: Distance from a finite position limit [m or rad] at
@@ -6878,17 +6879,30 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Warn that the finite position limits of dynamic tree joint DOFs are ignored, if any DOF has one."""
         if not model.joint_count:
             return
-        limit_joint = np.isin(
-            model.joint_type.numpy(), (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6))
-        ) & (model.joint_articulation.numpy() >= 0)
+        joint_type = model.joint_type.numpy()
+        joint_articulation = model.joint_articulation.numpy()
+        dof_start = model.joint_qd_start.numpy()
+        lower = model.joint_limit_lower.numpy()
+        upper = model.joint_limit_upper.numpy()
+        # Limits cannot move a kinematic DOF, so only DOFs dynamic at construction count.
+        dynamic = self._kinematic_dof_mask_host == 0
+        simulated = joint_articulation >= 0
         if isinstance(model, ModelView):
             # Another coupled entry or the coupling algorithm simulates these joints.
-            limit_joint[model.coupling_disabled_joints.numpy()] = False
-        # Limits cannot move a kinematic DOF, so only DOFs dynamic at construction count.
-        limit_dof = np.repeat(limit_joint, np.diff(model.joint_qd_start.numpy())) & (self._kinematic_dof_mask_host == 0)
-        # Bounds at or beyond the builder's unlimited default MAXVAL get no row when limits are enabled.
-        finite = (np.abs(model.joint_limit_lower.numpy()) < MAXVAL) | (np.abs(model.joint_limit_upper.numpy()) < MAXVAL)
+            simulated[model.coupling_disabled_joints.numpy()] = False
+        limit_joint = (
+            np.isin(joint_type, (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6))) & simulated
+        )
+        limit_dof = np.repeat(limit_joint, np.diff(dof_start)) & dynamic
+        # The builder's default +/-MAXVAL bounds stand for unlimited joints, so only tighter ones count.
+        finite = (np.abs(lower) < MAXVAL) | (np.abs(upper) < MAXVAL)
         limited = int(np.count_nonzero(limit_dof & finite))
+        # A root DISTANCE joint holds its anchor-distance bounds on its first DOF, as the limit rows read them.
+        distance = np.flatnonzero((joint_type == int(JointType.DISTANCE)) & simulated & (model.joint_parent.numpy() < 0))
+        distance = distance[distance == model.articulation_start.numpy()[joint_articulation[distance]]]
+        first = dof_start[distance]
+        bounded = ((lower[first] > 0.0) & (lower[first] < MAXVAL)) | ((upper[first] >= 0.0) & (upper[first] < MAXVAL))
+        limited += int(np.count_nonzero(bounded & dynamic[first]))
         if limited:
             warnings.warn(
                 f"SolverSteel ignores the finite position limits of {limited} joint DOF(s) because "
@@ -7984,6 +7998,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._row_cursor,
                     ],
                     device=model.device,
+                    block_dim=self._serial_block_dim(self._n_arts_by_size[size]),
                 )
 
             self._reserve_rows(self._connect_world_index, self._slot_counter, launch_connect, ordered=True)
