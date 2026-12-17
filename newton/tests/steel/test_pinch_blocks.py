@@ -691,12 +691,13 @@ def _fused_immediate_block_parity_and_capture(test, device):
             row_ids = blk_rowid[w, 3 * c0 : 3 * c0 + n_rows]
             # Dense rows have non-negative row IDs; compare their G subblock directly against J @ Y.T.
             if np.all(row_ids >= 0):
-                ref_G = J_np[w, row_ids] @ Y_np[w, row_ids].T
+                ref_G = J_np[w, row_ids].astype(np.float64) @ Y_np[w, row_ids].astype(np.float64).T
                 np.fill_diagonal(ref_G, np.diag(ref_G) + blk_creg[w, 3 * c0 : 3 * c0 + n_rows])
                 actual_G = G_np[w, g_off : g_off + n_rows * n_rows].reshape(n_rows, n_rows)
-                np.testing.assert_allclose(actual_G, ref_G, atol=2.0e-5, rtol=2.0e-5)
+                # Cancellation in a float32 dot product can leave a small entry with a large relative error.
+                np.testing.assert_allclose(actual_G, ref_G, atol=1.0e-5 * np.abs(ref_G).max(), rtol=0.0)
 
-    # 2. Exact parity of fused vs unfused vs CUDA-graph-captured _launch_pgs_solve from identical pre-solve state,
+    # 2. Compare fused vs unfused vs CUDA-graph-captured _launch_pgs_solve from identical pre-solve state,
     # checked after both 1 sweep and 16 sweeps.
     pinch_kernel = solver._pgs_solve_mf_gs_pinch_kernel
     v_init = wp.clone(solver._v_hat)
@@ -779,6 +780,7 @@ def _sleeping_dof_chunk_skip_parity(test, device):
     awake = solver._sleeping.art_awake.numpy()
     test.assertLess(int(awake.sum()), len(awake), "expected resting chains to sleep")
 
+    test.assertTrue(solver._pgs_solve_mf_gs_kernels[0].uses_sleep_chunks)
     # Verify at least one full 32-DOF chunk is completely inactive while another still has active work.
     dof_active_np = solver._dynamics_dof_active.numpy()
     world_dofs = solver._world_dof_indices.numpy()[0]
@@ -786,7 +788,9 @@ def _sleeping_dof_chunk_skip_parity(test, device):
     chunk_has_active = [
         any(dof_active_np[d] != 0 for d in world_dofs[c * 32 : (c + 1) * 32] if d >= 0) for c in range(n_chunks)
     ]
-    test.assertTrue(any(not active for active in chunk_has_active), "expected at least one full 32-DOF chunk inactive")
+    test.assertTrue(
+        not all(chunk_has_active[: len(world_dofs) // 32]), "expected at least one full 32-DOF chunk inactive"
+    )
     test.assertTrue(any(chunk_has_active), "expected at least one 32-DOF chunk active")
 
     # Compare one PGS solve from identical pre-solve state with sleeping DOF chunks skipped vs all chunks active.
