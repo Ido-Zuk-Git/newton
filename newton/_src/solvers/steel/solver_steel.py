@@ -2971,6 +2971,20 @@ class SolverSteel(SolverBase, CouplingInterface):
         the same keys; where it gives a key, its value replaces the constructor argument. That
         helper exists for Newton's own tests and is not a supported interface.
 
+        Reading these options back from the solver gives the setting it resolved for
+        ``mass_solve``, ``parallel_tree_ab_factor_max_articulations``, ``closure_direct_factor``,
+        ``closure_direct_eps``, ``closure_direct_pivot_floor``, ``closure_direct_pivot_shift``,
+        ``closure_direct_bias``, ``closure_direct_timeconst`` and ``closure_direct_dampratio``
+        (``closure_direct_pivot_floor`` is ``1e-4`` at the defaults, for example). The others return
+        the argument as given, so an option left at ``None`` or ``"auto"`` reads back as ``None`` or
+        ``"auto"`` even though the solver picks a value of its own.
+
+        The launch-shape options (``closure_dd_lanes``, ``closure_dd_threads``, ``closure_ds_threads``,
+        ``closure_ds_bc``, ``closure_ds_contact_warps``, ``closure_ds_contact_rows_per_warp``,
+        ``closure_compact_worlds_per_warp`` and ``parallel_tree_ab_factor_max_articulations``),
+        ``closure_sweep_row_offset`` and ``closure_direct_pivot_shift`` are expected to be chosen
+        automatically in a future release; they may change or be removed.
+
         Args:
             model: Model to simulate.
             solve_mode: Gauss-Seidel sweep order of the matrix-free solve, which never assembles
@@ -3814,7 +3828,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 cap. Both factors give the same result bit for bit, and the solve that follows keeps the
                 parallel traversal, so the cap changes only speed; our benchmark presets that set it use 4,096.
                 A non-negative integer; setting it without both of those options raises :class:`ValueError`.
-                Construction-only.
+                Construction-only. May change or be removed in a future release (see above).
             closure_direct_factor: How loop-closure rows are solved. ``None`` (the default) keeps them as
                 bilateral rows of the matrix-free Gauss-Seidel sweep, beside the contact and joint rows, so a
                 loop closes only as far as ``iterations`` converge it; long or stiff loops then need many
@@ -3862,7 +3876,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 The shift trades accuracy along the nearly singular direction for a finite factor: on a flat
                 scissor's opening mode the shifted solve's velocities differ from the unshifted solution by
                 tens of percent, while worlds that never meet the floor run the unshifted arithmetic. Where
-                that mode matters, use the iterative closure sweep. Positive and finite. Construction-only.
+                that mode matters, use the iterative closure sweep. Positive and finite. Construction-only. May change
+                or be removed in a future release (see above).
             closure_direct_bias: How the sparse direct solve removes a closure's position error (its gap).
                 ``"baumgarte"`` (the default) asks each row to remove ``baumgarte`` times its gap per step, as
                 Steel's other rows do. ``"implicit"`` makes each row a spring-damper of time constant
@@ -3931,7 +3946,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 results bit for bit; consider it when memory limits the batch size. It raises
                 :class:`NotImplementedError` with ``drive_mode="rows"`` and :class:`ValueError` when the
                 factored rows leave no slot of ``articulation_constraint_max``, or when it is set without
-                ``closure_direct_contacts="sweep"``. Construction-only.
+                ``closure_direct_contacts="sweep"``. Construction-only. May change or be removed in a future release
+                (see above).
             closure_direct_dense_max_dofs: Which kernel factors the sparse direct solve. The block kernel runs
                 one thread block per world with the sparse factor in shared memory and handles mechanisms of
                 any size. The dense kernel gives each world a few threads that each hold the factor's nonzero
@@ -3951,11 +3967,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 uses 4, or 2 for factors of at least 100 entries from 16,384 worlds. Fewer lanes keep more
                 worlds resident; on our benchmarks 2 lanes were up to 35% faster at 16,384 worlds and more,
                 and 1 to 2% faster on some small platforms. One of 1, 2, 4, 8, 16 and 32; setting it without
-                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only.
+                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only. May change or be
+                removed in a future release (see above).
             closure_dd_threads: Threads per block of the dense kernel. ``None`` (the default) uses 64. It
                 changes only how worlds are grouped into blocks: on our benchmarks 32 to 256 threads were
                 within about 1% of each other. A multiple of 32 from 32 to 1024; setting it without
-                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only.
+                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only. May change or be
+                removed in a future release (see above).
             closure_ds_threads: Threads per world of the block kernel (see ``closure_direct_dense_max_dofs``).
                 ``None`` (the default) rounds the DOF count up to a power of two from 32 to 512. A small tree
                 has little parallel work per level, and one block per world caps the worlds resident per
@@ -3963,17 +3981,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 benchmark 192 was fastest, and on a walker of 129 to 256 DOFs 128 threads with
                 ``closure_ds_contact_rows_per_warp=4`` cut the step from 1,046 to 770 ms at 16,384 worlds. A block too wide for the device's resources
                 may fail to launch. A multiple of 32 from 32 to 1024; setting it without
-                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only.
+                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only. May change or be
+                removed in a future release (see above).
             closure_ds_bc: Columns that the block kernel's supernodal factorization updates per pass. More
                 columns reuse each load of the factor more often but need more shared memory; the solver lowers
                 the value to what fits. Default 4; on our Hoberman flower benchmark 8 was under 1% faster. A
                 positive integer; setting it without ``closure_direct_factor="sparse"`` raises
-                :class:`ValueError`. Construction-only.
+                :class:`ValueError`. Construction-only. May change or be removed in a future release (see above).
             closure_ds_contact_warps: With ``closure_direct_contacts``, warps of the block kernel that form
                 the swept rows' responses in parallel, each keeping its vector in shared memory. ``None`` (the
                 default) uses every warp of the block whose vector fits; fewer than 2 makes the whole block
                 solve one row at a time. A positive integer; setting it without ``closure_direct_contacts``
-                raises :class:`ValueError`. Construction-only.
+                raises :class:`ValueError`. Construction-only. May change or be removed in a future release (see above).
             closure_ds_contact_rows_per_warp: With ``closure_direct_contacts="elim"``, contact rows that each
                 warp of the block kernel solves per pass over the factor. ``None`` (the default) uses 3 when the
                 factor lives in global memory, else 2, as long as at least 8 warps keep their vectors in shared
@@ -3981,7 +4000,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 53% against one row, and a walker of 129 to 256 DOFs gained further with 4 rows (see
                 ``closure_ds_threads``). A positive integer;
                 setting it without ``closure_direct_contacts="elim"`` raises :class:`ValueError`.
-                Construction-only.
+                Construction-only. May change or be removed in a future release (see above).
             closure_compact_worlds_per_warp: With ``closure_direct_contacts="elim"``, worlds packed into each
                 warp of the contact sweep, each on ``32 / G`` lanes: 1, 2, 4, 8, 16 or 32. Packing fills the
                 lanes a small mechanism leaves idle. ``"auto"`` (the default) keeps one world per warp until the
@@ -3989,7 +4008,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and contact-row capacity. Results agree to float32 rounding, and bit for bit when ``32 / G``
                 lanes cover the longest DOF path. On our Robotiq gripper benchmark 8 was the fastest. A ``G`` whose shared
                 memory does not fit raises :class:`ValueError` at construction, as does setting it without
-                ``closure_direct_contacts="elim"``. Construction-only.
+                ``closure_direct_contacts="elim"``. Construction-only. May change or be removed in a future release (see
+                above).
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
