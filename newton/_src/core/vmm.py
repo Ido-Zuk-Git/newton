@@ -5,13 +5,36 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import ctypes
 import functools
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import ClassVar
 
 import warp as wp
+
+DEFAULT_VMM_INITIAL_CONTACTS = 65536
+_VMM_INITIAL_CONTACTS_OVERRIDE: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "newton_vmm_initial_contacts", default=None
+)
+
+
+def _current_vmm_initial_contacts() -> int:
+    val = _VMM_INITIAL_CONTACTS_OVERRIDE.get()
+    return DEFAULT_VMM_INITIAL_CONTACTS if val is None else int(val)
+
+
+@contextlib.contextmanager
+def _override_vmm_initial_contacts(value: int) -> Iterator[None]:
+    """Internal context manager to override initial VMM contact capacity in tests."""
+    token = _VMM_INITIAL_CONTACTS_OVERRIDE.set(int(value))
+    try:
+        yield
+    finally:
+        _VMM_INITIAL_CONTACTS_OVERRIDE.reset(token)
+
 
 _CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED = 102
 _CU_MEM_ALLOCATION_TYPE_PINNED = 1

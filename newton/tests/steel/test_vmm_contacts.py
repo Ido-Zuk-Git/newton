@@ -18,6 +18,20 @@ from newton._src.solvers.steel import vmm as steel_vmm
 from newton.solvers import SolverFeatherstone, SolverSemiImplicit, SolverSteel, SolverXPBD
 
 
+def _make_vmm_contacts(*args, virtual_memory_initial_contacts=None, **kwargs):
+    if virtual_memory_initial_contacts is not None:
+        with core_vmm._override_vmm_initial_contacts(virtual_memory_initial_contacts):
+            return Contacts(*args, **kwargs)
+    return Contacts(*args, **kwargs)
+
+
+def _make_vmm_pipeline(*args, virtual_memory_initial_contacts=None, **kwargs):
+    if virtual_memory_initial_contacts is not None:
+        with core_vmm._override_vmm_initial_contacts(virtual_memory_initial_contacts):
+            return newton.CollisionPipeline(*args, **kwargs)
+    return newton.CollisionPipeline(*args, **kwargs)
+
+
 def _build_boxes_scene(num_worlds: int, boxes_per_world: int, *, z0: float = 0.04, device: str = "cuda:0"):
     tmpl = newton.ModelBuilder()
     for i in range(boxes_per_world):
@@ -69,7 +83,7 @@ class TestCoreVmmAndContacts(unittest.TestCase):
         self.assertGreaterEqual(exact_n, 12)
 
         # Case A0: near-cap valid (active_capacity == exact_n + 1) -> accepts all exact_n contacts with saturated=False.
-        pipe_near = newton.CollisionPipeline(
+        pipe_near = _make_vmm_pipeline(
             model,
             include_static_kinematic_pairs=False,
             rigid_contact_max=256,
@@ -87,7 +101,7 @@ class TestCoreVmmAndContacts(unittest.TestCase):
             pipe_near.close()
 
         # Case A: exact fill (active_capacity == exact_n) -> fails closed with 0 published rows.
-        pipe_exact = newton.CollisionPipeline(
+        pipe_exact = _make_vmm_pipeline(
             model,
             include_static_kinematic_pairs=False,
             rigid_contact_max=256,
@@ -110,7 +124,7 @@ class TestCoreVmmAndContacts(unittest.TestCase):
             pipe_exact.close()
 
         # Case B: multi-box batch overflow (active_capacity = 10 < exact_n=16) -> 0 published rows, sticky across clear() and empty pass.
-        pipe_ovf = newton.CollisionPipeline(
+        pipe_ovf = _make_vmm_pipeline(
             model,
             include_static_kinematic_pairs=False,
             rigid_contact_max=256,
@@ -165,7 +179,7 @@ class TestCoreVmmAndContacts(unittest.TestCase):
     def test_vmm_contacts_hard_logical_cap_fails_closed(self) -> None:
         """Saturation at the hard logical rigid_contact_max fails closed with 0 published rows."""
         model = _build_boxes_scene(num_worlds=4, boxes_per_world=1, z0=0.04, device=self.device)
-        pipe = newton.CollisionPipeline(
+        pipe = _make_vmm_pipeline(
             model,
             include_static_kinematic_pairs=False,
             rigid_contact_max=10,
@@ -198,7 +212,7 @@ class TestCoreVmmAndContacts(unittest.TestCase):
                     rigid_contact_max=4096,
                     deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 )
-                pipe_v = newton.CollisionPipeline(
+                pipe_v = _make_vmm_pipeline(
                     model,
                     include_static_kinematic_pairs=False,
                     rigid_contact_max=4096,
@@ -359,7 +373,7 @@ class TestCoreVmmAndContacts(unittest.TestCase):
             {"soft_contact_max": 16},
             {"device": "cpu"},
         ):
-            c = Contacts(
+            c = _make_vmm_contacts(
                 256,
                 kw.pop("soft_contact_max", 0),
                 device=kw.pop("device", self.device),
@@ -372,7 +386,7 @@ class TestCoreVmmAndContacts(unittest.TestCase):
             self.assertIsNotNone(c.rigid_contact_force)
 
         # clear_buffers=True on VMM Contacts clears resident pages cleanly without touching unmapped tail.
-        c_clr = Contacts(
+        c_clr = _make_vmm_contacts(
             4096,
             0,
             device=self.device,
@@ -391,14 +405,14 @@ class TestCoreVmmAndContacts(unittest.TestCase):
 
         # Unwhitelisted solvers and mismatched pipelines reject VMM Contacts before launching kernels.
         model = _build_boxes_scene(num_worlds=2, boxes_per_world=1, z0=0.04, device=self.device)
-        pipe_v = newton.CollisionPipeline(
+        pipe_v = _make_vmm_pipeline(
             model,
             include_static_kinematic_pairs=False,
             rigid_contact_max=256,
             virtual_memory_contacts=True,
             virtual_memory_initial_contacts=64,
         )
-        pipe_other = newton.CollisionPipeline(
+        pipe_other = _make_vmm_pipeline(
             model,
             include_static_kinematic_pairs=False,
             rigid_contact_max=256,
@@ -439,7 +453,7 @@ class TestCoreVmmAndContacts(unittest.TestCase):
         logical_max = 1_048_576
         init_cap = 65_536
         target_cap = 300_000  # Crosses multiple 2 MiB chunks across Contacts, sort_key, and ContactSorter.
-        pipe = newton.CollisionPipeline(
+        pipe = _make_vmm_pipeline(
             model,
             include_static_kinematic_pairs=False,
             rigid_contact_max=logical_max,
@@ -525,7 +539,7 @@ class TestCoreVmmAndContacts(unittest.TestCase):
         solver = SolverSteel(model, warn_constraint_overflow=False)
 
         # Case 1 (R12898-1): Partial Contacts close + tearing-down fill_resident_byte rejection + retry.
-        pipe1 = newton.CollisionPipeline(
+        pipe1 = _make_vmm_pipeline(
             model,
             include_static_kinematic_pairs=False,
             rigid_contact_max=256,
@@ -577,7 +591,7 @@ class TestCoreVmmAndContacts(unittest.TestCase):
         # Case 2 (R12898-2): Partial CollisionPipeline close (both raising and best_effort=True) blocks reuse and retries.
         for best_effort in (False, True):
             with self.subTest(best_effort=best_effort):
-                pipe2 = newton.CollisionPipeline(
+                pipe2 = _make_vmm_pipeline(
                     model,
                     include_static_kinematic_pairs=False,
                     rigid_contact_max=256,

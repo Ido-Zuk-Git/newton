@@ -2697,10 +2697,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     closure_compact_worlds_per_warp = _ConstructionOption()
     virtual_memory_buffers = _ConstructionOption()
     virtual_memory_growth = _ConstructionOption()
-    virtual_memory_initial_rows = _ConstructionOption()
-    virtual_memory_row_block = _ConstructionOption()
-    virtual_memory_min_worlds = _ConstructionOption()
-    virtual_memory_patch_min_worlds = _ConstructionOption()
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -3022,10 +3018,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         closure_compact_worlds_per_warp: int | Literal["auto"] = "auto",
         virtual_memory_buffers: bool = False,
         virtual_memory_growth: Literal["auto", "sync", "next_step"] = "auto",
-        virtual_memory_initial_rows: int | None = None,
-        virtual_memory_row_block: int = 32,
-        virtual_memory_min_worlds: int | None = None,
-        virtual_memory_patch_min_worlds: int | None = None,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -4097,20 +4089,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 grows synchronously and requires ``ensure_virtual_memory_rows(full=True)`` before CUDA stream
                 capture; ``"next_step"`` never synchronizes for VMM growth during :meth:`step` and grows only on
                 explicit :meth:`grow_virtual_memory` calls. Stable virtual addresses do not update captured
-                capacity scalars or launch extents: after a captured VMM overflow, inspect status before
-                :meth:`reset`, discard invalid transitions, grow outside capture while sticky demand is latched,
-                restore affected state/history, recapture graphs when :attr:`vmm_mapping_generation` changes,
-                and destroy graphs before :meth:`close`.
-            virtual_memory_initial_rows: Optional initial mapped row count per world for VMM-backed row buffers.
-            virtual_memory_row_block: Row-count alignment granularity for VMM-backed row buffer growth.
-            virtual_memory_min_worlds: Minimum ``model.world_count`` required to activate row-major VMM pools
-                (default ``None``, which uses ``2048`` for matrix-free/dense row pools and ``0`` for 1D friction-patch
-                VMM unless overridden). Passing an explicit integer gates both row-major and patch pools unless
-                ``virtual_memory_patch_min_worlds`` is also specified. Pass ``0`` to allow VMM at any world count
-                meeting the byte/contact thresholds.
-            virtual_memory_patch_min_worlds: Optional minimum ``model.world_count`` for 1D friction-patch VMM
-                (default ``None``, which uses ``0`` when ``virtual_memory_min_worlds`` is omitted or inherits
-                ``virtual_memory_min_worlds`` when specified).
+                capacity scalars or launch extents: after a captured VMM overflow, discard invalid transitions,
+                grow outside capture while sticky demand is latched (pending demand and overflow survive
+                :meth:`reset`), restore affected state/history, recapture graphs when
+                :attr:`vmm_mapping_generation` changes, and destroy graphs before :meth:`close`.
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
@@ -4294,26 +4276,24 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError(
                 f"virtual_memory_growth must be 'auto', 'sync' or 'next_step', got {virtual_memory_growth!r}"
             )
-        if virtual_memory_row_block < 1:
-            raise ValueError(f"virtual_memory_row_block must be >= 1, got {virtual_memory_row_block}")
-        if virtual_memory_initial_rows is not None and virtual_memory_initial_rows < 1:
-            raise ValueError(f"virtual_memory_initial_rows must be >= 1, got {virtual_memory_initial_rows}")
-        if virtual_memory_min_worlds is not None and virtual_memory_min_worlds < 0:
-            raise ValueError(f"virtual_memory_min_worlds must be >= 0, got {virtual_memory_min_worlds}")
-        if virtual_memory_patch_min_worlds is not None and virtual_memory_patch_min_worlds < 0:
-            raise ValueError(f"virtual_memory_patch_min_worlds must be >= 0, got {virtual_memory_patch_min_worlds}")
+        vmm_initial_rows = self._kernel_overrides.get("virtual_memory_initial_rows", None)
+        vmm_row_block = int(self._kernel_overrides.get("virtual_memory_row_block", 32))
+        vmm_min_worlds = self._kernel_overrides.get("virtual_memory_min_worlds", None)
+        vmm_patch_min_worlds = self._kernel_overrides.get("virtual_memory_patch_min_worlds", None)
+        if vmm_row_block < 1:
+            raise ValueError(f"virtual_memory_row_block must be >= 1, got {vmm_row_block}")
+        if vmm_initial_rows is not None and int(vmm_initial_rows) < 1:
+            raise ValueError(f"virtual_memory_initial_rows must be >= 1, got {vmm_initial_rows}")
+        if vmm_min_worlds is not None and int(vmm_min_worlds) < 0:
+            raise ValueError(f"virtual_memory_min_worlds must be >= 0, got {vmm_min_worlds}")
+        if vmm_patch_min_worlds is not None and int(vmm_patch_min_worlds) < 0:
+            raise ValueError(f"virtual_memory_patch_min_worlds must be >= 0, got {vmm_patch_min_worlds}")
         self._virtual_memory_buffers = bool(virtual_memory_buffers)
         self._virtual_memory_growth = virtual_memory_growth
-        self._virtual_memory_initial_rows = (
-            int(virtual_memory_initial_rows) if virtual_memory_initial_rows is not None else None
-        )
-        self._virtual_memory_row_block = int(virtual_memory_row_block)
-        self._virtual_memory_min_worlds = (
-            int(virtual_memory_min_worlds) if virtual_memory_min_worlds is not None else None
-        )
-        self._virtual_memory_patch_min_worlds = (
-            int(virtual_memory_patch_min_worlds) if virtual_memory_patch_min_worlds is not None else None
-        )
+        self._virtual_memory_initial_rows = int(vmm_initial_rows) if vmm_initial_rows is not None else None
+        self._virtual_memory_row_block = vmm_row_block
+        self._virtual_memory_min_worlds = int(vmm_min_worlds) if vmm_min_worlds is not None else None
+        self._virtual_memory_patch_min_worlds = int(vmm_patch_min_worlds) if vmm_patch_min_worlds is not None else None
         self._vmm_row_min_worlds = 2048 if self._virtual_memory_min_worlds is None else self._virtual_memory_min_worlds
         self._vmm_patch_min_worlds = (
             self._virtual_memory_patch_min_worlds

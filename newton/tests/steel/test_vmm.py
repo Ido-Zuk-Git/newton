@@ -18,6 +18,7 @@ from newton import NewtonWarning
 from newton._src.sim.model import ModelFlags
 from newton._src.solvers.steel import kernels as steel_kernels
 from newton._src.solvers.steel import vmm as _vmm
+from newton._src.solvers.steel._testing import current_kernel_overrides
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
@@ -31,6 +32,26 @@ from newton._src.solvers.steel.solver_steel import (
 )
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import _build_mixed_response_model, kernel_overrides
+
+_VMM_INTERNAL_KEYS = frozenset(
+    {
+        "virtual_memory_initial_rows",
+        "virtual_memory_row_block",
+        "virtual_memory_min_worlds",
+        "virtual_memory_patch_min_worlds",
+    }
+)
+
+
+def _make_vmm_solver(model, **kwargs):
+    overrides = current_kernel_overrides()
+    for key in list(kwargs):
+        if key in _VMM_INTERNAL_KEYS:
+            overrides[key] = kwargs.pop(key)
+    if overrides:
+        with kernel_overrides(overrides):
+            return SolverSteel(model, **kwargs)
+    return SolverSteel(model, **kwargs)
 
 
 def _build_box_stack_scene(
@@ -298,7 +319,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             friction_anchor_beta=0.2,
             warn_constraint_overflow=False,
         )
-        vmm_sync = SolverSteel(
+        vmm_sync = _make_vmm_solver(
             model,
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
@@ -311,7 +332,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             virtual_memory_initial_rows=16,
             virtual_memory_row_block=32,
         )
-        vmm_atomic = SolverSteel(
+        vmm_atomic = _make_vmm_solver(
             model,
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.NOT_GUARANTEED,
@@ -410,7 +431,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 warn_constraint_overflow=False,
             )
-            vmm_solver = SolverSteel(
+            vmm_solver = _make_vmm_solver(
                 model,
                 contact_warmstart=False,
                 enable_bilateral_preelimination=False,
@@ -479,7 +500,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
         # initial_rows=5 cannot fit 2 full 3-row contact groups (6 rows), so only 1 complete 3-row group is admitted.
-        solver = SolverSteel(
+        solver = _make_vmm_solver(
             model,
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
@@ -547,7 +568,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
         )
-        solver_vl = SolverSteel(
+        solver_vl = _make_vmm_solver(
             model_vl,
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
@@ -641,7 +662,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
-        solver = SolverSteel(
+        solver = _make_vmm_solver(
             model,
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
@@ -708,7 +729,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             virtual_memory_buffers=False,
         )
-        s_vmm = SolverSteel(
+        s_vmm = _make_vmm_solver(
             m_b,
             free_body_constraint_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
@@ -762,7 +783,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         dense = SolverSteel(model, **common)
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             **common,
             virtual_memory_buffers=True,
@@ -809,7 +830,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         dense = SolverSteel(model, **common)
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             **common,
             virtual_memory_buffers=True,
@@ -902,7 +923,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         with kernel_overrides({"hinv_jt_kernel": "tiled"}):
             dense = SolverSteel(model, **common)
             with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
-                vmm = SolverSteel(
+                vmm = _make_vmm_solver(
                     model,
                     **common,
                     virtual_memory_buffers=True,
@@ -1000,7 +1021,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             }
             dense = SolverSteel(model, **common)
             with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
-                vmm = SolverSteel(
+                vmm = _make_vmm_solver(
                     model,
                     **common,
                     virtual_memory_buffers=True,
@@ -1054,7 +1075,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         b_big.replicate(tmpl_big, copy_count=16, spacing=(2.0, 2.0, 0.0))
         m_big = b_big.finalize(device="cuda:0")
         with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
-            s_big = SolverSteel(
+            s_big = _make_vmm_solver(
                 m_big,
                 articulation_constraint_max=256,
                 free_body_constraint_max=64,
@@ -1079,7 +1100,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         m_gpu = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
         pipe = newton.CollisionPipeline(m_gpu, include_static_kinematic_pairs=False, rigid_contact_max=524288)
         contacts = pipe.contacts()
-        s_gpu = SolverSteel(
+        s_gpu = _make_vmm_solver(
             m_gpu,
             free_body_constraint_max=512,
             friction_anchor_beta=0.2,
@@ -1153,7 +1174,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         dense = SolverSteel(model, **common)
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             **common,
             virtual_memory_buffers=True,
@@ -1220,7 +1241,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         dense = SolverSteel(model, **common)
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             **common,
             virtual_memory_buffers=True,
@@ -1323,7 +1344,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             model, include_static_kinematic_pairs=False, rigid_contact_max=524288, contact_matching="latest"
         )
         contacts = pipe.contacts()
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             free_body_constraint_max=128,
             friction_anchor_beta=0.2,
@@ -1397,7 +1418,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         dense = SolverSteel(model, **common)
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             **common,
             virtual_memory_buffers=True,
@@ -1471,7 +1492,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         builder.replicate(tmpl, copy_count=2048, spacing=(4.0, 0.5, 0.0))
         model = builder.finalize(device="cuda:0")
         newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             free_body_constraint_max=128,
             friction_anchor_beta=0.2,
@@ -1563,7 +1584,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         dense = SolverSteel(model, **common)
-        vmm = SolverSteel(model, **common, virtual_memory_buffers=True, virtual_memory_min_worlds=0)
+        vmm = _make_vmm_solver(model, **common, virtual_memory_buffers=True, virtual_memory_min_worlds=0)
         try:
             self.assertEqual(vmm.virtual_memory_stats()["growth_policy"], "auto")
             s_d0, s_d1 = model.state(), model.state()
@@ -1647,7 +1668,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         }
         dense = SolverSteel(model, **common)
         with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
-            vmm = SolverSteel(
+            vmm = _make_vmm_solver(
                 model,
                 **common,
                 virtual_memory_buffers=True,
@@ -1737,7 +1758,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         }
         dense = SolverSteel(model, **common)
         with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
-            vmm = SolverSteel(
+            vmm = _make_vmm_solver(
                 model,
                 **common,
                 virtual_memory_buffers=True,
@@ -1821,7 +1842,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         builder.replicate(tmpl, copy_count=1024, spacing=(3.0, 0.5, 0.0))
         model = builder.finalize(device="cuda:0")
         newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             free_body_constraint_max=256,
             friction_anchor_beta=0.2,
@@ -1918,7 +1939,7 @@ class TestSolverSteelVmm(unittest.TestCase):
     def test_vmm_reset_peaks_and_fully_mapped_sticky_agreement(self) -> None:
         """reset_virtual_memory_peaks clears fulfilled in-cap demand, preserves unmet demand, and stats agree when fully mapped."""
         model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             free_body_constraint_max=512,
             warn_constraint_overflow=False,
@@ -1970,7 +1991,9 @@ class TestSolverSteelVmm(unittest.TestCase):
         """Default virtual_memory_min_worlds=2048 falls back at W<threshold with NewtonWarning; inclusive boundary enables."""
         model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
         with self.assertRaises(ValueError):
-            SolverSteel(model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=-1)
+            _make_vmm_solver(
+                model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=-1
+            )
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             s_default = SolverSteel(model, free_body_constraint_max=512, virtual_memory_buffers=True)
@@ -1981,7 +2004,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         # Inclusive boundary: threshold == world_count (512) enables VMM; threshold == 513 falls back.
         with warnings.catch_warnings(record=True) as caught_hi:
             warnings.simplefilter("always")
-            s_above = SolverSteel(
+            s_above = _make_vmm_solver(
                 model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=513
             )
         self.assertFalse(s_above.virtual_memory_stats()["enabled"])
@@ -1991,7 +2014,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 for w in caught_hi
             )
         )
-        s_at = SolverSteel(
+        s_at = _make_vmm_solver(
             model, free_body_constraint_max=512, virtual_memory_buffers=True, virtual_memory_min_worlds=512
         )
         try:
@@ -2048,7 +2071,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         model = builder.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False, rigid_contact_max=524288)
         contacts = pipe.contacts()
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             articulation_constraint_max=256,
             free_body_constraint_max=256,
@@ -2141,7 +2164,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         contacts = pipe.contacts()
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("always")
-            vmm = SolverSteel(
+            vmm = _make_vmm_solver(
                 model,
                 articulation_constraint_max=64,
                 friction_anchor_beta=0.2,
@@ -2222,7 +2245,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         ref = SolverSteel(model, **common, virtual_memory_buffers=False)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            vmm = SolverSteel(
+            vmm = _make_vmm_solver(
                 model,
                 **common,
                 virtual_memory_buffers=True,
@@ -2262,7 +2285,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         """Per-pool patch gating activates below 2048 when omitted, preserves explicit min_worlds opt-out, and checks boundaries."""
         model = _build_box_stack_scene(512, boxes_per_world=1, device="cuda:0")
         with self.assertRaises(ValueError):
-            SolverSteel(
+            _make_vmm_solver(
                 model,
                 free_body_constraint_max=512,
                 virtual_memory_buffers=True,
@@ -2283,8 +2306,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             st = s_below_c.virtual_memory_stats()
             self.assertFalse(st["patch_vmm_enabled"])
             self.assertFalse(st["enabled"])
-            self.assertIsNone(s_below_c.virtual_memory_min_worlds)
-            self.assertIsNone(s_below_c.virtual_memory_patch_min_worlds)
+            self.assertIsNone(s_below_c._virtual_memory_min_worlds)
+            self.assertIsNone(s_below_c._virtual_memory_patch_min_worlds)
         finally:
             s_below_c.close()
 
@@ -2310,7 +2333,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         # Explicit virtual_memory_min_worlds=2048 (patch omitted) preserves caller opt-out for patch too.
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("always")
-            s_explicit_2048 = SolverSteel(
+            s_explicit_2048 = _make_vmm_solver(
                 model,
                 free_body_constraint_max=512,
                 friction_anchor_beta=0.2,
@@ -2321,15 +2344,15 @@ class TestSolverSteelVmm(unittest.TestCase):
             st = s_explicit_2048.virtual_memory_stats()
             self.assertFalse(st["patch_vmm_enabled"])
             self.assertFalse(st["enabled"])
-            self.assertEqual(s_explicit_2048.virtual_memory_min_worlds, 2048)
-            self.assertIsNone(s_explicit_2048.virtual_memory_patch_min_worlds)
+            self.assertEqual(s_explicit_2048._virtual_memory_min_worlds, 2048)
+            self.assertIsNone(s_explicit_2048._virtual_memory_patch_min_worlds)
         finally:
             s_explicit_2048.close()
 
         # High opt-out disables all pools; explicit patch override re-enables patch at inclusive boundary 512 vs 513.
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("always")
-            s_patch_513 = SolverSteel(
+            s_patch_513 = _make_vmm_solver(
                 model,
                 free_body_constraint_max=512,
                 friction_anchor_beta=0.2,
@@ -2339,13 +2362,13 @@ class TestSolverSteelVmm(unittest.TestCase):
             )
         try:
             self.assertFalse(s_patch_513.virtual_memory_stats()["patch_vmm_enabled"])
-            self.assertEqual(s_patch_513.virtual_memory_patch_min_worlds, 513)
+            self.assertEqual(s_patch_513._virtual_memory_patch_min_worlds, 513)
         finally:
             s_patch_513.close()
 
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("always")
-            s_patch_512 = SolverSteel(
+            s_patch_512 = _make_vmm_solver(
                 model,
                 free_body_constraint_max=512,
                 friction_anchor_beta=0.2,
@@ -2357,8 +2380,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             st = s_patch_512.virtual_memory_stats()
             self.assertTrue(st["patch_vmm_enabled"])
             self.assertFalse(s_patch_512._vmm_mf_enabled)
-            self.assertEqual(s_patch_512.virtual_memory_min_worlds, 10000)
-            self.assertEqual(s_patch_512.virtual_memory_patch_min_worlds, 512)
+            self.assertEqual(s_patch_512._virtual_memory_min_worlds, 10000)
+            self.assertEqual(s_patch_512._virtual_memory_patch_min_worlds, 512)
         finally:
             s_patch_512.close()
 
@@ -2486,7 +2509,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         ref = SolverSteel(model, **common, virtual_memory_buffers=False)
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             **common,
             virtual_memory_buffers=True,
@@ -2570,7 +2593,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             vmm.close()
 
         # Grouped J VMM under next_step growth policy: clamped step -> grow_virtual_memory() -> mapped rows grow.
-        vmm_ns = SolverSteel(
+        vmm_ns = _make_vmm_solver(
             model,
             **common,
             virtual_memory_buffers=True,
@@ -2649,7 +2672,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         ref_st = SolverSteel(model, **common_st, virtual_memory_buffers=False)
-        vmm = SolverSteel(
+        vmm = _make_vmm_solver(
             model,
             **common_st,
             virtual_memory_buffers=True,
@@ -2722,7 +2745,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         ref_loc = SolverSteel(m_loc, **common_loc, virtual_memory_buffers=False)
-        s_loc = SolverSteel(
+        s_loc = _make_vmm_solver(
             m_loc,
             **common_loc,
             virtual_memory_buffers=True,
@@ -2788,7 +2811,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         ref_p = SolverSteel(m_p, **common_p, virtual_memory_buffers=False)
-        s_p = SolverSteel(
+        s_p = _make_vmm_solver(
             m_p,
             **common_p,
             virtual_memory_buffers=True,
@@ -2894,14 +2917,14 @@ class TestSolverSteelVmm(unittest.TestCase):
         self.assertNotIn(6, s_mix6._dead_dense_sizes)
 
     def test_vmm_full_reset_preserves_unmet_demand_for_grow(self) -> None:
-        """Full reset preserves pending VMM demand/overflow across MF, dense, and patch pools so reset-then-grow still grows."""
-        model = _build_articulated_contact_scene(64, device=self.device)
+        """Full reset preserves pending VMM demand/overflow so reset-then-grow still grows."""
+        model = _build_box_stack_scene(512, boxes_per_world=2, device=self.device)
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
-        solver = SolverSteel(
+        solver = _make_vmm_solver(
             model,
-            free_body_constraint_max=256,
-            articulation_constraint_max=256,
+            free_body_constraint_max=512,
+            friction_anchor_beta=0.2,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             warn_constraint_overflow=False,
             virtual_memory_buffers=True,

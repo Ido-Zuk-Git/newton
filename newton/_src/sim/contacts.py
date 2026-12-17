@@ -141,7 +141,6 @@ class Contacts:
         soft_self_contact_edge_buffer_pre_alloc: int = 32,
         soft_self_contact_record_triangle_vertices: bool = False,
         virtual_memory_buffers: bool = False,
-        virtual_memory_initial_contacts: int = 65536,
     ):
         """
         Initialize Contacts storage.
@@ -255,7 +254,7 @@ class Contacts:
                 and _vmm.is_vmm_supported(wp_device)
             )
             if vmm_eligible:
-                init_cap = min(int(rigid_contact_max), max(int(virtual_memory_initial_contacts), 1))
+                init_cap = min(int(rigid_contact_max), max(_vmm._current_vmm_initial_contacts(), 1))
                 field_specs = [
                     ("rigid_contact_point_id", wp.int32, 4, 0x00),
                     ("rigid_contact_shape0", wp.int32, 4, 0xFF),

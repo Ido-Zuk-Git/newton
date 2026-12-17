@@ -2011,7 +2011,6 @@ class CollisionPipeline:
         dynamic_shape_scale: bool = False,
         publish_capacity: bool = True,
         virtual_memory_contacts: bool = False,
-        virtual_memory_initial_contacts: int = 65536,
     ):
         """
         Initialize the CollisionPipeline (expert API).
@@ -3067,7 +3066,7 @@ class CollisionPipeline:
             and _vmm.is_vmm_supported(wp_device)
         )
         self._vmm_initial_contacts = (
-            min(int(rigid_contact_max), max(int(virtual_memory_initial_contacts), 1)) if rigid_contact_max > 0 else 0
+            min(int(rigid_contact_max), max(_vmm._current_vmm_initial_contacts(), 1)) if rigid_contact_max > 0 else 0
         )
         self._vmm_sort_key_buf: _vmm.CudaVmmBuffer | None = None
         self._vmm_sort_key_group: _vmm.CudaVmmBufferGroup | None = None
@@ -3282,38 +3281,38 @@ class CollisionPipeline:
         """
         detector = self._soft_self_contact_detector
         soft_self_contact = detector is not None
-        contacts = Contacts(
-            self.rigid_contact_max,
-            self.soft_contact_max,
-            # Self-contact buffer sizing mirrors the detector configured by
-            # init_soft_self_contact(); Contacts ignores it when the flag is False.
-            soft_self_contact=soft_self_contact,
-            particle_count=self.model.particle_count,
-            tri_count=self.model.tri_count,
-            edge_count=self.model.edge_count,
-            soft_self_contact_vertex_buffer_pre_alloc=(
-                detector.vertex_collision_buffer_pre_alloc if soft_self_contact else 0
-            ),
-            soft_self_contact_edge_buffer_pre_alloc=(
-                detector.edge_collision_buffer_pre_alloc if soft_self_contact else 0
-            ),
-            soft_self_contact_record_triangle_vertices=(
-                detector.record_triangle_contacting_vertices if soft_self_contact else False
-            ),
-            # The per-thread replay array must span every soft candidate-pair thread (particle + edge +
-            # face), independent of soft_contact_max (which the caller may set smaller). See E2 fix.
-            soft_contact_tids_size=self._soft_contact_tids_size,
-            requires_grad=self.requires_grad,
-            device=self.model.device,
-            per_contact_shape_properties=self.narrow_phase.hydroelastic_sdf is not None,
-            contact_matching=self._matching_enabled,
-            contact_report=self.contact_report,
-            rigid_contact_surface_velocity=self._rigid_contact_surface_velocity,
-            virtual_memory_buffers=self._vmm_contacts_enabled
-            and not soft_self_contact
-            and not self._mesh_recovery_pair_max,
-            virtual_memory_initial_contacts=self._vmm_initial_contacts,
-        )
+        with _vmm._override_vmm_initial_contacts(self._vmm_initial_contacts):
+            contacts = Contacts(
+                self.rigid_contact_max,
+                self.soft_contact_max,
+                # Self-contact buffer sizing mirrors the detector configured by
+                # init_soft_self_contact(); Contacts ignores it when the flag is False.
+                soft_self_contact=soft_self_contact,
+                particle_count=self.model.particle_count,
+                tri_count=self.model.tri_count,
+                edge_count=self.model.edge_count,
+                soft_self_contact_vertex_buffer_pre_alloc=(
+                    detector.vertex_collision_buffer_pre_alloc if soft_self_contact else 0
+                ),
+                soft_self_contact_edge_buffer_pre_alloc=(
+                    detector.edge_collision_buffer_pre_alloc if soft_self_contact else 0
+                ),
+                soft_self_contact_record_triangle_vertices=(
+                    detector.record_triangle_contacting_vertices if soft_self_contact else False
+                ),
+                # The per-thread replay array must span every soft candidate-pair thread (particle + edge +
+                # face), independent of soft_contact_max (which the caller may set smaller). See E2 fix.
+                soft_contact_tids_size=self._soft_contact_tids_size,
+                requires_grad=self.requires_grad,
+                device=self.model.device,
+                per_contact_shape_properties=self.narrow_phase.hydroelastic_sdf is not None,
+                contact_matching=self._matching_enabled,
+                contact_report=self.contact_report,
+                rigid_contact_surface_velocity=self._rigid_contact_surface_velocity,
+                virtual_memory_buffers=self._vmm_contacts_enabled
+                and not soft_self_contact
+                and not self._mesh_recovery_pair_max,
+            )
         if contacts._vmm_enabled:
             contacts._vmm_owner_pipeline_id = id(self)
         contacts._contact_matching_mode = self.contact_matching
