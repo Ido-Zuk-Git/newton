@@ -2970,6 +2970,57 @@ class TestSolverSteelVmm(unittest.TestCase):
         finally:
             solver.close()
 
+    def test_vmm_ellipsoid_patch_limit_surface_bitwise_parity(self) -> None:
+        """Ellipsoid friction-patch limit surface matches dense bitwise under MF + dense + patch VMM."""
+        model = _build_box_stack_scene(512, boxes_per_world=2, device=self.device)
+        model.rigid_contact_max = 393216
+        pipe = newton.CollisionPipeline(
+            model, include_static_kinematic_pairs=False, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
+        contacts = pipe.contacts()
+        dense = SolverSteel(
+            model,
+            free_body_constraint_max=512,
+            friction_anchor_beta=0.2,
+            friction_patch_limit_surface="ellipsoid",
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+        )
+        vmm = _make_vmm_solver(
+            model,
+            free_body_constraint_max=512,
+            friction_anchor_beta=0.2,
+            friction_patch_limit_surface="ellipsoid",
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_min_worlds=0,
+            virtual_memory_patch_min_worlds=0,
+            virtual_memory_initial_rows=16,
+            virtual_memory_row_block=32,
+        )
+        try:
+            st = vmm.virtual_memory_stats()
+            self.assertTrue(st["enabled"])
+            self.assertTrue(st["patch_vmm_enabled"])
+            sd0, sd1, cd = model.state(), model.state(), model.control()
+            sv0, sv1, cv = model.state(), model.state(), model.control()
+            newton.eval_fk(model, sd0.joint_q, sd0.joint_qd, sd0)
+            newton.eval_fk(model, sv0.joint_q, sv0.joint_qd, sv0)
+            for _ in range(5):
+                pipe.collide(sd0, contacts)
+                dense.step(sd0, sd1, cd, contacts, 1.0 / 240.0)
+                pipe.collide(sv0, contacts)
+                vmm.step(sv0, sv1, cv, contacts, 1.0 / 240.0)
+                sd0, sd1 = sd1, sd0
+                sv0, sv1 = sv1, sv0
+            wp.synchronize()
+            np.testing.assert_array_equal(sv0.body_q.numpy(), sd0.body_q.numpy())
+            np.testing.assert_array_equal(sv0.body_qd.numpy(), sd0.body_qd.numpy())
+        finally:
+            vmm.close()
+
 
 if __name__ == "__main__":
     unittest.main()
