@@ -24353,9 +24353,18 @@ def _get_pgs_solve_mf_gs_kernel(
         # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
         # coefficients are already in registers. One row spanning more than a warp makes the dense pass worth deferring.
         if D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH:
+            # Only the rows the rebuild sums count, so stateless velocity-limit rows are left out.
+            affine_rows, affine_row = "m_dense", ""
+            if stateless_velocity_limits:
+                momentum_init += f"""
+    int affine_rows = 0;
+    for (int i = lane; i < m_dense; i += 32) affine_rows += (s_meta_dense[i] & {type_mask}) != {vlim_type};
+    for (int o = 16; o; o >>= 1) affine_rows += __shfl_xor_sync(MASK, affine_rows, o);"""
+                affine_rows = "affine_rows"
+                affine_row = f"\n                    && (s_meta_dense[i] & {type_mask}) != {vlim_type}"
             count_response = lanes(f"                    if ({{d}} < {D}) support += cur_dY_{{k}} != 0.0f;")
             dense_consume += f"""
-                if (iter == 0 && m_dense > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild) {{
+                if (iter == 0 && {affine_rows} > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild{affine_row}) {{
                     int support = 0;
 {count_response}
                     for (int o = 16; o; o >>= 1) support += __shfl_xor_sync(MASK, support, o);
