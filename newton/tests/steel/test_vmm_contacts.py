@@ -176,30 +176,41 @@ class TestCoreVmmAndContacts(unittest.TestCase):
             c_ovf.close()
             pipe_ovf.close()
 
-    def test_vmm_contacts_hard_logical_cap_fails_closed(self) -> None:
-        """Saturation at the hard logical rigid_contact_max fails closed with 0 published rows."""
+    def test_vmm_contacts_hard_logical_cap_retains_contacts_matching_dense(self) -> None:
+        """At the hard logical rigid_contact_max, saturation latches while retaining written contacts like dense."""
         model = _build_boxes_scene(num_worlds=4, boxes_per_world=1, z0=0.04, device=self.device)
-        pipe = _make_vmm_pipeline(
+        pipe_d = newton.CollisionPipeline(
+            model,
+            include_static_kinematic_pairs=False,
+            rigid_contact_max=10,
+        )
+        pipe_v = _make_vmm_pipeline(
             model,
             include_static_kinematic_pairs=False,
             rigid_contact_max=10,
             virtual_memory_contacts=True,
             virtual_memory_initial_contacts=10,
         )
-        c = pipe.contacts()
+        c_d = pipe_d.contacts()
+        c_v = pipe_v.contacts()
         try:
-            self.assertTrue(c.vmm_enabled)
-            self.assertEqual(c.rigid_contact_active_capacity, 10)
-            pipe.collide(model.state(), c)
+            self.assertTrue(c_v.vmm_enabled)
+            self.assertEqual(c_v.rigid_contact_active_capacity, 10)
+            state = model.state()
+            pipe_d.collide(state, c_d)
+            pipe_v.collide(state, c_v)
             wp.synchronize()
-            self.assertEqual(int(c.rigid_contact_count.numpy()[0]), 0)
-            self.assertTrue(c.virtual_memory_saturated())
+            dense_count = int(c_d.rigid_contact_count.numpy()[0])
+            vmm_count = int(c_v.rigid_contact_count.numpy()[0])
+            self.assertGreater(dense_count, 0)
+            self.assertEqual(vmm_count, dense_count)
+            self.assertTrue(c_v.virtual_memory_saturated())
             # Cannot grow past hard logical cap.
-            self.assertEqual(pipe.ensure_virtual_memory_contacts(c, 128), 0)
-            self.assertEqual(c.rigid_contact_active_capacity, 10)
+            self.assertEqual(pipe_v.ensure_virtual_memory_contacts(c_v, 128), 0)
+            self.assertEqual(c_v.rigid_contact_active_capacity, 10)
         finally:
-            c.close()
-            pipe.close()
+            c_v.close()
+            pipe_v.close()
 
     def test_vmm_contacts_dense_equivalence_sequences_and_both_radix_paths(self) -> None:
         """VMM Contacts matches dense exactly across empty, near-cap, shrinking, post-growth, captured, and both radix paths."""
@@ -355,10 +366,22 @@ class TestCoreVmmAndContacts(unittest.TestCase):
                     np.testing.assert_array_equal(s0_v.body_q.numpy(), s0_d.body_q.numpy())
                     np.testing.assert_array_equal(s0_v.body_qd.numpy(), s0_d.body_qd.numpy())
 
-                    # 5. Stale/mismatched capacity between Contacts and sorter is rejected before launch.
-                    c_v.ensure_virtual_memory_contacts(1024)
-                    with self.assertRaises(ValueError):
-                        pipe_v.collide(s0_v, c_v)
+                    # 5. Direct growth on pipeline-owned Contacts is rejected before mutation;
+                    #    mismatched external VMM Contacts capacity is also rejected before collide launch.
+                    with self.assertRaises(RuntimeError):
+                        c_v.ensure_virtual_memory_contacts(1024)
+                    c_ext = _make_vmm_contacts(
+                        pipe_v.rigid_contact_max,
+                        0,
+                        device=self.device,
+                        virtual_memory_buffers=True,
+                        virtual_memory_initial_contacts=1024,
+                    )
+                    try:
+                        with self.assertRaises(ValueError):
+                            pipe_v.collide(s0_v, c_ext)
+                    finally:
+                        c_ext.close()
                 finally:
                     c_v.close()
                     pipe_v.close()

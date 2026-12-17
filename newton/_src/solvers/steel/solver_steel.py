@@ -10462,7 +10462,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if not dense_vmm_eligible:
             return
-        self._vmm_dense_enabled = True
         init_d = self._virtual_memory_initial_rows
         if init_d is None:
             links_per_world = np.zeros(worlds, dtype=np.int32)
@@ -10508,18 +10507,28 @@ class SolverSteel(SolverBase, CouplingInterface):
             init_d = min(d_rows, max(init_d, static_aligned))
 
         world_row_bytes = worlds * d_dofs * 4
-        d_bufs = [_vmm.CudaVmmBuffer(dense_vec_bytes, device, init_byte=0) for _ in range(2)]
-        entries: list[tuple[_vmm.CudaVmmBuffer, int]] = [(b, world_row_bytes) for b in d_bufs]
+        d_bufs: list[_vmm.CudaVmmBuffer] = []
         j_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
-        for size in j_group_eligible_sizes:
-            n_arts = self._n_arts_by_size[size]
-            j_row_bytes = n_arts * size * 4
-            j_buf = _vmm.CudaVmmBuffer(d_rows * j_row_bytes, device, init_byte=0)
-            j_bufs[size] = j_buf
-            entries.append((j_buf, j_row_bytes))
+        try:
+            for _ in range(2):
+                d_bufs.append(_vmm.CudaVmmBuffer(dense_vec_bytes, device, init_byte=0))
+            entries: list[tuple[_vmm.CudaVmmBuffer, int]] = [(b, world_row_bytes) for b in d_bufs]
+            for size in j_group_eligible_sizes:
+                n_arts = self._n_arts_by_size[size]
+                j_row_bytes = n_arts * size * 4
+                j_buf = _vmm.CudaVmmBuffer(d_rows * j_row_bytes, device, init_byte=0)
+                j_bufs[size] = j_buf
+                entries.append((j_buf, j_row_bytes))
 
-        self._vmm_dense_group = _vmm.CudaVmmBufferGroup(device, entries)
-        self._vmm_dense_group.ensure_mapped_elements(init_d)
+            dense_group = _vmm.CudaVmmBufferGroup(device, entries)
+            dense_group.ensure_mapped_elements(init_d)
+        except Exception:
+            for b in [*d_bufs, *j_bufs.values()]:
+                b.close(best_effort=True)
+            raise
+
+        self._vmm_dense_enabled = True
+        self._vmm_dense_group = dense_group
         self._vmm_mapped_dense_rows = init_d
         d_strides = (d_dofs * 4, worlds * d_dofs * 4, 4)
         self._J_world = d_bufs[0].view((worlds, d_rows, d_dofs), wp.float32, strides=d_strides)

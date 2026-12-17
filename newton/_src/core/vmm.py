@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA Virtual Memory Management (VMM) growable GPU buffers for SolverSteel."""
+"""CUDA Virtual Memory Management (VMM) growable GPU buffers for Newton."""
 
 from __future__ import annotations
 
@@ -307,9 +307,11 @@ class CudaVmmBuffer:
 
     def fill_resident_byte(self, byte_value: int, stream: wp.Stream | None = None) -> None:
         """Asynchronously fill all currently resident bytes with ``byte_value`` on ``stream``."""
-        if self._tearing_down and not self._closed:
+        if self._closed:
+            raise RuntimeError("Cannot fill a closed CudaVmmBuffer.")
+        if self._tearing_down:
             raise RuntimeError("Cannot fill a tearing-down CudaVmmBuffer.")
-        if self._closed or self._mapped_bytes <= 0:
+        if self._mapped_bytes <= 0:
             return
         s = stream if stream is not None else wp.get_stream(self.device)
         with wp.ScopedDevice(self.device):

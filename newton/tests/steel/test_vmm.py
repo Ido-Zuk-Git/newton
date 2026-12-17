@@ -2971,7 +2971,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             solver.close()
 
     def test_vmm_ellipsoid_patch_limit_surface_bitwise_parity(self) -> None:
-        """Ellipsoid friction-patch limit surface matches dense bitwise under MF + dense + patch VMM."""
+        """Ellipsoid friction-patch limit surface matches dense bitwise under MF + patch VMM."""
         model = _build_box_stack_scene(512, boxes_per_world=2, device=self.device)
         model.rigid_contact_max = 393216
         pipe = newton.CollisionPipeline(
@@ -3020,6 +3020,38 @@ class TestSolverSteelVmm(unittest.TestCase):
             np.testing.assert_array_equal(sv0.body_qd.numpy(), sd0.body_qd.numpy())
         finally:
             vmm.close()
+
+    def test_vmm_dense_init_partial_failure_closes_allocated_buffers(self) -> None:
+        """Partial allocation/mapping failure in _plan_and_alloc_dense_vmm closes already-created buffers and leaves dense VMM disabled."""
+        model = _build_mixed_response_model(self.device, world_count=512, static_support=True, friction=0.7)
+
+        created: list[_vmm.CudaVmmBuffer] = []
+        orig_cls = _vmm.CudaVmmBuffer
+
+        def _failing_buf(*args, **kwargs):
+            if len(created) == 1:
+                raise RuntimeError("injected dense VMM buffer alloc failure")
+            buf = orig_cls(*args, **kwargs)
+            created.append(buf)
+            return buf
+
+        with (
+            mock.patch.object(_vmm, "CudaVmmBuffer", side_effect=_failing_buf),
+            self.assertRaisesRegex(RuntimeError, "injected dense VMM buffer alloc failure"),
+        ):
+            _make_vmm_solver(
+                model,
+                articulation_constraint_max=256,
+                free_body_constraint_max=512,
+                pinch_blocks=False,
+                warn_constraint_overflow=False,
+                virtual_memory_buffers=True,
+                virtual_memory_min_worlds=0,
+            )
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0]._closed)
+        with self.assertRaises(RuntimeError):
+            created[0].fill_resident_byte(0)
 
 
 if __name__ == "__main__":

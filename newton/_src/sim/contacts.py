@@ -43,7 +43,7 @@ def _finalize_vmm_rigid_contacts(
     logical_max: int,
     saturation_state: wp.array[wp.int32],
 ):
-    """Latch conservative saturation/peak demand and publish zero contacts on any saturated pass."""
+    """Latch conservative saturation/peak demand; zero contacts while growable, retain at hard logical cap."""
     raw = contact_counters[0]
     red_ovf = contact_counters[2]
     if raw > saturation_state[1]:
@@ -55,7 +55,8 @@ def _finalize_vmm_rigid_contacts(
             demand = raw
         if demand > saturation_state[1]:
             saturation_state[1] = demand
-        contact_counters[0] = 0
+        if active_capacity < logical_max:
+            contact_counters[0] = 0
 
 
 @wp.func
@@ -684,6 +685,11 @@ class Contacts:
         """
         if not self._vmm_enabled or self._vmm_group is None:
             return 0
+        if self._vmm_owner_pipeline_id is not None:
+            raise RuntimeError(
+                "Contacts owned by a CollisionPipeline must be grown via "
+                "pipeline.ensure_virtual_memory_contacts(contacts, ...)."
+            )
         self._check_vmm_host_op("ensure_virtual_memory_contacts")
         target = min(max(int(new_capacity), self._vmm_active_capacity), int(self.rigid_contact_max))
         if target <= self._vmm_active_capacity:
