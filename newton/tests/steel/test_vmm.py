@@ -626,8 +626,12 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertTrue(np.all(cap_vlim < ref_vlim))
             self.assertTrue(np.all(cap_cnt <= 10))
             self.assertTrue(solver_vl.virtual_memory_stats()["sticky_overflow_mf"])
-            # Full unmasked reset clears sticky overflow.
+            # Full unmasked reset preserves pending unmet VMM demand and sticky overflow until grow/acknowledge.
             solver_vl.reset(s1)
+            self.assertTrue(solver_vl.virtual_memory_stats()["sticky_overflow_mf"])
+            self.assertTrue(solver_vl.grow_virtual_memory())
+            self.assertGreater(solver_vl.virtual_memory_stats()["mapped_mf_rows"], 10)
+            self.assertTrue(solver_vl.acknowledge_virtual_memory_overflow())
             self.assertFalse(solver_vl.virtual_memory_stats()["sticky_overflow_mf"])
         finally:
             solver_vl.close()
@@ -2888,6 +2892,60 @@ class TestSolverSteelVmm(unittest.TestCase):
             warn_constraint_overflow=False,
         )
         self.assertNotIn(6, s_mix6._dead_dense_sizes)
+
+    def test_vmm_full_reset_preserves_unmet_demand_for_grow(self) -> None:
+        """Full reset preserves pending VMM demand/overflow across MF, dense, and patch pools so reset-then-grow still grows."""
+        model = _build_articulated_contact_scene(64, device=self.device)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+        solver = SolverSteel(
+            model,
+            free_body_constraint_max=256,
+            articulation_constraint_max=256,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="next_step",
+            virtual_memory_min_worlds=0,
+            virtual_memory_patch_min_worlds=0,
+            virtual_memory_initial_rows=4,
+            virtual_memory_row_block=32,
+        )
+        try:
+            s0, s1, ctrl = model.state(), model.state(), model.control()
+            newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+            pipe.collide(s0, contacts)
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            before = solver.virtual_memory_stats()
+            self.assertTrue(
+                before["sticky_overflow_dense"] or before["sticky_overflow_mf"] or before["sticky_overflow_patch"]
+            )
+            # Full reset must NOT wipe pending unmet demand or sticky overflow.
+            solver.reset(s1)
+            after_reset = solver.virtual_memory_stats()
+            self.assertEqual(after_reset["sticky_overflow_mf"], before["sticky_overflow_mf"])
+            self.assertEqual(after_reset["sticky_overflow_dense"], before["sticky_overflow_dense"])
+            self.assertEqual(after_reset["sticky_overflow_patch"], before["sticky_overflow_patch"])
+            self.assertGreaterEqual(after_reset["peak_demand_dense"], before["peak_demand_dense"])
+            self.assertGreaterEqual(after_reset["peak_demand_mf"], before["peak_demand_mf"])
+            self.assertGreaterEqual(after_reset["peak_demand_patch"], before["peak_demand_patch"])
+            # Growing after reset must still grow the overflowing pools.
+            self.assertTrue(solver.grow_virtual_memory())
+            after_grow = solver.virtual_memory_stats()
+            grew_any = (
+                after_grow["mapped_dense_rows"] > before["mapped_dense_rows"]
+                or after_grow["mapped_mf_rows"] > before["mapped_mf_rows"]
+                or after_grow["mapped_patch_capacity"] > before["mapped_patch_capacity"]
+            )
+            self.assertTrue(grew_any)
+            self.assertTrue(solver.acknowledge_virtual_memory_overflow())
+            after_ack = solver.virtual_memory_stats()
+            self.assertFalse(after_ack["sticky_overflow_mf"])
+            self.assertFalse(after_ack["sticky_overflow_dense"])
+            self.assertFalse(after_ack["sticky_overflow_patch"])
+        finally:
+            solver.close()
 
 
 if __name__ == "__main__":

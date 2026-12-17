@@ -6467,7 +6467,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         (``world_mask=None``) also restarts the device-side mass-matrix refresh cadence, including
         for existing CUDA graphs. It restarts the double-buffer schedule and warm-start history
         for subsequent eager :meth:`step` calls; existing graphs keep the host-side settings
-        captured into them.
+        captured into them. Pending virtual-memory demand and sticky overflow flags are
+        preserved across resets until handled by :meth:`grow_virtual_memory`,
+        :meth:`acknowledge_virtual_memory_overflow`, or :meth:`reset_virtual_memory_peaks`.
 
         Args:
             state: Simulation state; left unchanged. With ``enable_sleeping``, a masked reset
@@ -6568,19 +6570,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if self._friction_anchors_enabled:
             self._friction_patches.reset(world_mask, int(self.model.world_count))
-        if world_mask is None:
-            if self._vmm_mf_sticky_overflow is not None:
-                self._vmm_mf_sticky_overflow.zero_()
-            if self._vmm_mf_sticky_demand is not None:
-                self._vmm_mf_sticky_demand.zero_()
-            if getattr(self, "_vmm_dense_sticky_overflow", None) is not None:
-                self._vmm_dense_sticky_overflow.zero_()
-            if getattr(self, "_vmm_dense_sticky_demand", None) is not None:
-                self._vmm_dense_sticky_demand.zero_()
-            if getattr(self, "_vmm_patch_sticky_overflow", None) is not None:
-                self._vmm_patch_sticky_overflow.zero_()
-            if getattr(self, "_vmm_patch_sticky_demand", None) is not None:
-                self._vmm_patch_sticky_demand.zero_()
         self._clear_warmstart_history(world_mask)
         self._retake_status_snapshot()
 
