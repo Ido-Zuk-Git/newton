@@ -4,6 +4,8 @@
 import sys
 import time
 import unittest
+import unittest.mock
+import warnings
 from enum import Enum
 
 import numpy as np
@@ -11,16 +13,21 @@ import warp as wp
 from warp.geometry import IsoSurfaceMarchingCubes
 
 import newton
+from newton._src.geometry.contact_data import ContactData
+from newton._src.geometry.contact_reduction_global import GlobalContactReducerData
 from newton._src.geometry.contact_reduction_hydroelastic import (
     FIXED_EXP_NONE,
     SPECULATIVE_BIN_OFFSET,
+    HydroelasticContactReduction,
+    HydroelasticReductionConfig,
     _fixed_mantissa_bits,
     _fixed_shift,
     _from_fixed,
     _to_fixed,
+    export_hydroelastic_contact_to_buffer,
 )
 from newton._src.geometry.sdf_hydroelastic import (
-    _MAX_DETERMINISTIC_ISO_VOXELS,
+    _MAX_DETERMINISTIC_PAIR_ISO_VOXELS,
     _extract_mc_corner_pair,
     _mc_corner_offset,
     classify_hydroelastic_contact,
@@ -1209,6 +1216,27 @@ def _build_cube_sphere_scene(device, cube_half=0.1, sphere_radius=0.1):
     return model, state, sphere_body, rest_z
 
 
+def test_capture_on_a_poll_step(test, device):
+    """Capture collide() on a pass that would run the periodic overflow poll, which reads device memory."""
+    model, state, _, _ = _build_cube_sphere_scene(device)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=500)
+    contacts = pipeline.contacts()
+    hydro = pipeline.hydroelastic_sdf
+    hydro._host_warning_poll_interval = 2
+    pipeline.collide(state, contacts)
+    expected = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(expected, 0)
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
+    contacts.rigid_contact_count.zero_()
+    wp.capture_launch(capture.graph)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), expected)
+    # The captured pass is not counted, so the next eager pass runs the poll.
+    test.assertEqual(hydro._launch_counter, 1)
+    pipeline.collide(state, contacts)
+    test.assertEqual(hydro._launch_counter, 2)
+
+
 def _make_pipelines(model, configs, rigid_contact_maxes=None, deterministic=False):
     """Create collision pipelines and contacts for a list of HydroelasticSDF.Configs.
 
@@ -1621,10 +1649,6 @@ def test_reduced_vs_unreduced_contact_forces(test, device, anchor_contact=False,
     (pipe_red, contacts_red), (pipe_unr, contacts_unr) = _make_pipelines(
         model, [cfg_reduced, cfg_unreduced], [500, 20000], deterministic=deterministic
     )
-    if deterministic:
-        test.assertLessEqual(pipe_red.hydroelastic_sdf.max_num_iso_voxels, _MAX_DETERMINISTIC_ISO_VOXELS)
-        test.assertLessEqual(pipe_unr.hydroelastic_sdf.max_num_iso_voxels, _MAX_DETERMINISTIC_ISO_VOXELS)
-
     anchor_label = "with anchor" if anchor_contact else "without anchor"
 
     for pen in [0.0, 1e-4, 1e-3, 1e-2]:
@@ -1681,10 +1705,6 @@ def test_reduced_vs_unreduced_contact_moments(test, device, deterministic=False)
     (pipe_red, contacts_red), (pipe_unr, contacts_unr) = _make_pipelines(
         model, [cfg_reduced, cfg_unreduced], [500, 20000], deterministic=deterministic
     )
-    if deterministic:
-        test.assertLessEqual(pipe_red.hydroelastic_sdf.max_num_iso_voxels, _MAX_DETERMINISTIC_ISO_VOXELS)
-        test.assertLessEqual(pipe_unr.hydroelastic_sdf.max_num_iso_voxels, _MAX_DETERMINISTIC_ISO_VOXELS)
-
     # Filter to the cube-sphere shape pair (shape 1=cube, shape 2=sphere).
     sp = (1, 2)
 
@@ -2834,6 +2854,225 @@ class TestHydroelastic(unittest.TestCase):
 
 # --- Register tests ---
 
+
+def _pad_and_box(device, overlap=2.0e-4):
+    """A fixed hydroelastic pad and a 10 mm cube that sinks ``overlap`` [m] into it, so the pair has
+    penetrating faces surrounded by speculative ones."""
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(
+        is_hydroelastic=True, kh=1.0e8, gap=0.002, sdf_max_resolution=64, sdf_narrow_band_range=(-0.01, 0.01)
+    )
+    builder.add_shape_box(
+        -1, xform=wp.transform((0.0, 0.0, -0.005), wp.quat_identity()), hx=0.015, hy=0.015, hz=0.005, cfg=cfg
+    )
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.005 - overlap), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.005, hy=0.005, hz=0.005, cfg=cfg)
+    model = builder.finalize(device=device)
+    return model, model.state()
+
+
+def _deterministic_contacts(model, state, deterministic=True, **config):
+    """Collide once; return contact arrays and each contact's separation [m]."""
+    pipeline = newton.CollisionPipeline(
+        model,
+        rigid_contact_max=4096,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
+        sdf_hydroelastic_config=HydroelasticSDF.Config(reduce_contacts=True, **config),
+    )
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    names = ("rigid_contact_shape0", "rigid_contact_point0", "rigid_contact_normal", "rigid_contact_stiffness")
+    out = {name: getattr(contacts, name).numpy()[:count] for name in names}
+    shape_body = model.shape_body.numpy()
+    body_q = state.body_q.numpy()
+
+    def world(points, shapes):
+        result = points.copy()
+        for i, shape in enumerate(shapes):
+            body = shape_body[shape]
+            if body >= 0:
+                xform = wp.transform(wp.vec3(*body_q[body, :3]), wp.quat(*body_q[body, 3:]))
+                result[i] = np.array(wp.transform_point(xform, wp.vec3(*points[i])))
+        return result
+
+    p0 = world(contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_shape0.numpy()[:count])
+    p1 = world(contacts.rigid_contact_point1.numpy()[:count], contacts.rigid_contact_shape1.numpy()[:count])
+    out["separation"] = np.einsum("ij,ij->i", out["rigid_contact_normal"], p1 - p0)
+    return out
+
+
+def test_speculative_stiffness_default_is_constant(test, device):
+    """Pin speculative contacts to the fixed activation stiffness by default, also next to penetration."""
+    model, state = _pad_and_box(device)
+    contacts = _deterministic_contacts(model, state)
+    speculative = contacts["separation"] >= 0.0
+    test.assertTrue(speculative.any())
+    test.assertTrue((~speculative).any())
+    k_eff = 0.5e8  # series combination of two 1e8 N/m^3 shapes
+    np.testing.assert_allclose(contacts["rigid_contact_stiffness"][speculative], 1.0e-2 * k_eff, rtol=1.0e-5)
+    with test.assertRaisesRegex(ValueError, "speculative_stiffness"):
+        HydroelasticSDF.Config(speculative_stiffness="area")
+    with test.assertRaisesRegex(ValueError, "reduce_contacts"):
+        HydroelasticSDF.Config(speculative_stiffness="patch", reduce_contacts=False)
+    config = HydroelasticSDF.Config(speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH)
+    config.reduce_contacts = False  # changed after construction: rejected where the config is used
+    with test.assertRaisesRegex(ValueError, "reduce_contacts"):
+        newton.CollisionPipeline(model, sdf_hydroelastic_config=config)
+
+
+def test_speculative_stiffness_patch(test, device):
+    """Give every speculative contact of a pressing pair its face-area stiffness, in both determinism modes."""
+    model, state = _pad_and_box(device)
+    patch = HydroelasticSDF.SpeculativeStiffness.PATCH
+    k_eff = 0.5e8  # series combination of two 1e8 N/m^3 shapes
+    # A marching-cubes triangle is at most a diagonal cross-section of a voxel of the finer grid it was cut from.
+    sdf_index = model._shape_sdf_index.numpy()
+    voxel_size = model._texture_sdf_data.numpy()["voxel_size"]
+    voxel = max(float(np.max(voxel_size[sdf_index[shape]])) for shape in range(2))
+    area_max = np.sqrt(2.0) * voxel**2
+
+    constant = _deterministic_contacts(model, state)
+    lowered = _deterministic_contacts(model, state, speculative_stiffness=patch)
+    again = _deterministic_contacts(model, state, speculative_stiffness=patch)
+    for name, values in lowered.items():
+        np.testing.assert_array_equal(values, again[name], err_msg=name)
+    np.testing.assert_array_equal(constant["rigid_contact_point0"], lowered["rigid_contact_point0"])
+    speculative = constant["separation"] >= 0.0
+    test.assertTrue(speculative.any())
+    test.assertTrue((~speculative).any())
+    k_constant = constant["rigid_contact_stiffness"]
+    k_patch = lowered["rigid_contact_stiffness"]
+    np.testing.assert_array_equal(k_patch[~speculative], k_constant[~speculative])
+    # The pair penetrates, so exactly the speculative contacts drop to (face area) * k_eff.
+    np.testing.assert_array_equal(k_patch < k_constant, speculative)
+    test.assertTrue(np.all(k_patch[speculative] > 0.0))
+    test.assertTrue(np.all(k_patch[speculative] <= area_max * k_eff))
+
+    # Without determinism the contact set can vary between runs; check the same law on one run.
+    lowered = _deterministic_contacts(model, state, deterministic=False, speculative_stiffness=patch)
+    speculative = lowered["separation"] >= 0.0
+    test.assertTrue(speculative.any())
+    test.assertTrue(np.all(lowered["rigid_contact_stiffness"][speculative] > 0.0))
+    test.assertTrue(np.all(lowered["rigid_contact_stiffness"][speculative] <= area_max * k_eff))
+
+
+@wp.struct
+class _FaceStiffnessOutput:
+    count: wp.array[wp.int32]
+    distance: wp.array[wp.float32]
+    stiffness: wp.array[wp.float32]
+
+
+@wp.func
+def _write_face_stiffness(contact_data: ContactData, output: _FaceStiffnessOutput, output_index: int):
+    index = wp.atomic_add(output.count, 0, 1)
+    if index < output.distance.shape[0]:
+        output.distance[index] = contact_data.contact_distance
+        output.stiffness[index] = contact_data.contact_stiffness
+
+
+@wp.kernel
+def _buffer_faces_kernel(
+    position: wp.array[wp.vec3],
+    normal: wp.array[wp.vec3],
+    separation: wp.array[wp.float32],
+    area: wp.array[wp.float32],
+    pressure: wp.array[wp.float32],
+    reducer_data: GlobalContactReducerData,
+):
+    i = wp.tid()
+    export_hydroelastic_contact_to_buffer(
+        0, 1, position[i], normal[i], separation[i], area[i], pressure[i], i + 1, reducer_data
+    )
+
+
+def _reduce_faces(device, faces, speculative_patch_stiffness):
+    """Reduce hand-made faces of one shape pair; return each exported contact's separation and stiffness.
+
+    ``faces`` holds ``(position, normal, separation [m], area [m^2], pressure [Pa])`` tuples.
+    Both shapes have a material slope of 2e8 N/m^3, so the series slope is 1e8 N/m^3.
+    """
+    reduction = HydroelasticContactReduction(
+        capacity=64,
+        device=device,
+        writer_func=_write_face_stiffness,
+        config=HydroelasticReductionConfig(speculative_patch_stiffness=speculative_patch_stiffness),
+        deterministic=True,
+    )
+    reduction.clear()
+    columns = list(zip(*faces, strict=True))
+    wp.launch(
+        _buffer_faces_kernel,
+        dim=len(faces),
+        inputs=[
+            wp.array(columns[0], dtype=wp.vec3, device=device),
+            wp.array(columns[1], dtype=wp.vec3, device=device),
+            wp.array(columns[2], dtype=wp.float32, device=device),
+            wp.array(columns[3], dtype=wp.float32, device=device),
+            wp.array(columns[4], dtype=wp.float32, device=device),
+            reduction.get_data_struct(),
+        ],
+        device=device,
+    )
+    k_hydro = wp.full(2, 2.0e8, dtype=wp.float32, device=device)
+    transform = wp.full(2, wp.transform_identity(), dtype=wp.transform, device=device)
+    lower = wp.full(2, wp.vec3(-0.1), dtype=wp.vec3, device=device)
+    upper = wp.full(2, wp.vec3(0.1), dtype=wp.vec3, device=device)
+    resolution = wp.full(2, wp.vec3i(4), dtype=wp.vec3i, device=device)
+    gap = wp.full(2, 0.001, dtype=float, device=device)
+    reduction.reduce(k_hydro, transform, lower, upper, resolution, 1)
+    output = _FaceStiffnessOutput()
+    output.count = wp.zeros(1, dtype=wp.int32, device=device)
+    output.distance = wp.zeros(64, dtype=wp.float32, device=device)
+    output.stiffness = wp.zeros(64, dtype=wp.float32, device=device)
+    reduction.export(k_hydro, gap, transform, output, 1)
+    count = int(output.count.numpy()[0])
+    return output.distance.numpy()[:count], output.stiffness.numpy()[:count]
+
+
+def test_speculative_patch_counts_zero_pressure_penetration(test, device):
+    """Treat a pair whose penetrating face carries zero pressure as penetrating, in any normal bin."""
+    up = (0.0, 0.0, 1.0)
+    # The penetrating face grazes the other shape by 10 nm; its neighbor is 0.1 mm short of contact.
+    neighbor = ((0.001, 0.0, 0.0), up, 1.0e-4, 1.0e-6, 0.0)
+    k_patch = 1.0e-6 * 1.0e8  # face area times the series slope [N/m]
+    k_first_touch = 1.0e-2 * 1.0e8  # fixed activation area times the series slope [N/m]
+    for normal in (up, (1.0, 0.0, 0.0)):  # same normal bin as the neighbor, then another bin
+        for pressure in (1.0, 0.0):
+            faces = [((0.0, 0.0, 0.0), normal, -1.0e-8, 1.0e-6, pressure), neighbor]
+            with test.subTest(normal=normal, pressure=pressure):
+                distance, stiffness = _reduce_faces(device, faces, speculative_patch_stiffness=True)
+                speculative = distance >= 0.0
+                test.assertTrue(speculative.any())
+                test.assertTrue((~speculative).any())
+                np.testing.assert_allclose(stiffness[speculative], k_patch, rtol=1.0e-5)
+                if pressure > 0.0:
+                    # 1 Pa on 1e-6 m^2 over 10 nm: the copies of the face share 100 N/m.
+                    np.testing.assert_allclose(np.sum(stiffness[~speculative]), k_patch, rtol=1.0e-4)
+                else:
+                    # Zero pressure: each copy falls back to its face area times the series slope.
+                    np.testing.assert_allclose(stiffness[~speculative], k_patch, rtol=1.0e-5)
+
+                distance, stiffness = _reduce_faces(device, faces, speculative_patch_stiffness=False)
+                speculative = distance >= 0.0
+                np.testing.assert_array_equal(stiffness[speculative], np.float32(k_first_touch))
+                np.testing.assert_allclose(np.sum(stiffness[~speculative]), pressure * k_patch, rtol=1.0e-4)
+
+
+def test_speculative_patch_keeps_first_touch_guard(test, device):
+    """Keep the fixed activation area for a pair with no penetrating face."""
+    up = (0.0, 0.0, 1.0)
+    # Two speculative faces in different voxels, one 10 nm and one 0.1 mm short of contact.
+    faces = [((0.0, 0.0, 0.0), up, 1.0e-8, 1.0e-6, 0.0), ((0.06, 0.0, 0.0), up, 1.0e-4, 1.0e-6, 0.0)]
+    k_first_touch = np.float32(1.0e-2 * 1.0e8)
+    for patch in (True, False):
+        distance, stiffness = _reduce_faces(device, faces, speculative_patch_stiffness=patch)
+        test.assertEqual(len(distance), 2)
+        test.assertTrue(np.all(distance >= 0.0))
+        np.testing.assert_array_equal(stiffness, k_first_touch)
+
+
 add_function_test(
     TestHydroelastic,
     "test_hydroelastic_contact_band_boundaries",
@@ -3859,6 +4098,201 @@ def test_hydroelastic_traversal_buffers_have_headroom(test, device):
     test.assertEqual(reducer.contact_nbin_entry.shape[0], 0)
 
 
+def _build_bare_hydroelastic_sdf(device, deterministic, total_num_active_tiles=2048):
+    """Build a HydroelasticSDF from sizes alone; one iso voxel slot per 256 active tiles."""
+    return HydroelasticSDF(
+        num_shape_pairs=1,
+        total_num_tiles=8 * total_num_active_tiles,
+        total_num_active_tiles=total_num_active_tiles,
+        shape_material_kh=wp.zeros(2, dtype=wp.float32, device=device),
+        n_shapes=2,
+        device=device,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
+    )
+
+
+def test_deterministic_iso_voxel_buffer_uses_estimate(test, device):
+    """Size the deterministic iso-voxel buffer like the default mode, above the per-pair fingerprint limit."""
+    fast = _build_bare_hydroelastic_sdf(device, deterministic=False)
+    det = _build_bare_hydroelastic_sdf(device, deterministic=True)
+    test.assertEqual(fast.max_num_iso_voxels, 256 * 2048)
+    test.assertGreater(fast.max_num_iso_voxels, _MAX_DETERMINISTIC_PAIR_ISO_VOXELS)
+    test.assertEqual(det.max_num_iso_voxels, fast.max_num_iso_voxels)
+
+
+def test_buffer_overflow_warning(test, device):
+    """Warn on the host when a stage overflowed since the last poll, and name what to change."""
+    hydro = _build_bare_hydroelastic_sdf(device, deterministic=True)
+    n_peaks = hydro._stage_count_peak.shape[0]
+
+    def set_peaks(**peaks):
+        index = {"voxels": 4, "faces": 5, "pair_voxels": 6}
+        values = np.zeros(n_peaks, dtype=np.int32)
+        for name, value in peaks.items():
+            values[index[name]] = value
+        hydro._stage_count_peak.assign(values)
+
+    set_peaks(voxels=hydro.max_num_iso_voxels, faces=hydro.max_num_face_contacts)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        hydro._warn_buffer_overflow()
+    test.assertEqual(caught, [], "Counts at capacity must not warn")
+
+    set_peaks(voxels=hydro.max_num_iso_voxels + 1)
+    with test.assertWarnsRegex(newton.NewtonWarning, r"iso voxels: [\d,]+ needed.*buffer_mult_iso"):
+        hydro._warn_buffer_overflow()
+    test.assertEqual(int(hydro._stage_count_peak.numpy().max()), 0, "The poll must reset the peaks")
+
+    # This buffer's face estimate reaches the deterministic contact-id limit, which no multiplier can raise.
+    test.assertEqual(hydro.max_num_face_contacts, (1 << 20) - 1)
+    set_peaks(faces=hydro.max_num_face_contacts + 1)
+    with test.assertWarnsRegex(newton.NewtonWarning, r"face contacts: .*deterministic limit.*NOT_GUARANTEED"):
+        hydro._warn_buffer_overflow()
+
+    set_peaks(pair_voxels=3)
+    with test.assertWarnsRegex(newton.NewtonWarning, r"one shape pair: 3 over the deterministic limit"):
+        hydro._warn_buffer_overflow()
+
+
+def _box_stack_worlds(device, world_count, resolution):
+    """Replicate a world of one box resting 5 mm deep on another, with flat hydroelastic faces."""
+    world = newton.ModelBuilder()
+    world.default_shape_cfg = newton.ModelBuilder.ShapeConfig(
+        is_hydroelastic=True,
+        kh=1.0e8,
+        sdf_max_resolution=resolution,
+        sdf_narrow_band_range=(-0.05, 0.05),
+        gap=0.01,
+    )
+    for z in (0.0, 0.995):
+        body = world.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
+        world.add_shape_box(body=body, hx=0.5, hy=0.5, hz=0.5)
+    scene = newton.ModelBuilder()
+    scene.replicate(world, world_count, spacing=(3.0, 0.0, 0.0))
+    model = scene.finalize(device=device)
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    return model, state
+
+
+def test_deterministic_many_worlds_keep_all_iso_voxels(test, device):
+    """Keep every world's contacts in deterministic mode when all worlds together exceed the per-pair limit.
+
+    Identical worlds must get identical contact sets. Before face fingerprints
+    counted voxels per shape pair, the whole iso-voxel buffer was capped at the
+    per-pair limit, and the worlds whose voxels came last lost their contacts.
+    """
+    # About 19,400 iso voxels per world, so 24 worlds hold about 466,000.
+    world_count = 24
+    model, state = _box_stack_worlds(device, world_count, resolution=128)
+    pipeline = newton.CollisionPipeline(
+        model,
+        broad_phase="explicit",
+        rigid_contact_max=200 * world_count,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    contacts = pipeline.contacts()
+    hydro = pipeline.hydroelastic_sdf
+    shape_world = model.shape_world.numpy()
+
+    snapshots = []
+    for _ in range(2):
+        pipeline.collide(state, contacts)
+        voxel_count = int(hydro.iso_voxel_count.numpy()[0])
+        test.assertGreater(voxel_count, _MAX_DETERMINISTIC_PAIR_ISO_VOXELS, "Scene too small to exercise the limit")
+        test.assertLessEqual(voxel_count, hydro.max_num_iso_voxels, "Iso voxel buffer overflowed")
+        test.assertEqual(int(hydro._pair_voxel_overflow.numpy()[0]), 0)
+
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+        per_world = np.bincount(shape_world[shape0], minlength=world_count)
+        test.assertGreater(per_world[0], 0)
+        np.testing.assert_array_equal(per_world, np.full(world_count, per_world[0]))
+        snapshots.append(
+            (contacts.rigid_contact_point0.numpy()[:count].copy(), contacts.rigid_contact_normal.numpy()[:count].copy())
+        )
+    for expected, actual in zip(snapshots[0], snapshots[1], strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_buffer_overflow_warns_and_keeps_contacts_finite(test, device):
+    """Report a traversal overflow as a NewtonWarning and still export finite contacts."""
+    model, state = _box_stack_worlds(device, 1, resolution=64)
+    pipeline = newton.CollisionPipeline(
+        model,
+        broad_phase="explicit",
+        rigid_contact_max=200,
+        sdf_hydroelastic_config=HydroelasticSDF.Config(buffer_fraction=0.002),
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    contacts = pipeline.contacts()
+    hydro = pipeline.hydroelastic_sdf
+    hydro._host_warning_poll_interval = 1
+    with test.assertWarnsRegex(newton.NewtonWarning, r"Hydroelastic buffers overflowed.*needed"):
+        pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertLessEqual(count, contacts.rigid_contact_max)
+    test.assertTrue(np.all(np.isfinite(contacts.rigid_contact_point0.numpy()[:count])))
+    test.assertTrue(np.all(np.isfinite(contacts.rigid_contact_normal.numpy()[:count])))
+
+
+def test_face_buffer_overflow_warns(test, device):
+    """Count the faces that found the face-contact buffer full and warn about them.
+
+    A face that finds the buffer full undoes its count, so the count alone never
+    exceeds the capacity; the dropped faces are counted separately.
+    """
+    model, state = _box_stack_worlds(device, 1, resolution=128)
+    # Allocate about one face slot per hundred iso-voxel slots, so the faces overflow and the voxels fit.
+    with unittest.mock.patch("newton._src.geometry.sdf_hydroelastic._FACE_CONTACTS_PER_ISO_VOXEL", 0.01):
+        pipeline = newton.CollisionPipeline(
+            model,
+            broad_phase="explicit",
+            rigid_contact_max=200,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+    contacts = pipeline.contacts()
+    hydro = pipeline.hydroelastic_sdf
+    hydro._host_warning_poll_interval = 1
+    with test.assertWarnsRegex(newton.NewtonWarning, r"face contacts: [\d,]+ needed, [\d,]+ allocated"):
+        pipeline.collide(state, contacts)
+    test.assertLessEqual(int(hydro.iso_voxel_count.numpy()[0]), hydro.max_num_iso_voxels)
+    test.assertEqual(int(hydro.contact_reduction.contact_count.numpy()[0]), hydro.max_num_face_contacts)
+
+
+add_function_test(
+    TestHydroelastic,
+    "test_deterministic_iso_voxel_buffer_uses_estimate",
+    test_deterministic_iso_voxel_buffer_uses_estimate,
+    devices=scan_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_buffer_overflow_warning",
+    test_buffer_overflow_warning,
+    devices=scan_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_deterministic_many_worlds_keep_all_iso_voxels",
+    test_deterministic_many_worlds_keep_all_iso_voxels,
+    devices=cuda_devices,
+    check_output=False,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_buffer_overflow_warns_and_keeps_contacts_finite",
+    test_buffer_overflow_warns_and_keeps_contacts_finite,
+    devices=cuda_devices,
+    check_output=False,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_face_buffer_overflow_warns",
+    test_face_buffer_overflow_warns,
+    devices=cuda_devices,
+    check_output=False,
+)
 add_function_test(
     TestHydroelastic,
     "test_broad_phase_sizing_ignores_authored_pairs",
@@ -3872,6 +4306,37 @@ add_function_test(
     test_hydroelastic_traversal_buffers_have_headroom,
     devices=cuda_devices,
     check_output=False,
+)
+
+add_function_test(
+    TestHydroelastic,
+    "test_speculative_stiffness_default_is_constant",
+    test_speculative_stiffness_default_is_constant,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_speculative_stiffness_patch",
+    test_speculative_stiffness_patch,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_speculative_patch_counts_zero_pressure_penetration",
+    test_speculative_patch_counts_zero_pressure_penetration,
+    devices=scan_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_speculative_patch_keeps_first_touch_guard",
+    test_speculative_patch_keeps_first_touch_guard,
+    devices=scan_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_capture_on_a_poll_step",
+    test_capture_on_a_poll_step,
+    devices=cuda_devices,
 )
 
 

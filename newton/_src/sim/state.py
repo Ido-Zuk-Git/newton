@@ -74,25 +74,31 @@ class State:
         ``state_in`` and never writes it, so forces written once persist across substeps until the caller
         clears them."""
 
-        self.tendon_segment_rest_length: wp.array[float] | None = None
-        """Material rest lengths [m], shape (tendon_segment_count,). Initialized on the first solver step."""
+        self.tendon_segment_material_length: wp.array[float] | None = None
+        """Current unstretched material length [m] in each segment, shape (tendon_segment_count,)."""
         self.tendon_segment_attachment_l_local: wp.array[wp.vec3] | None = None
         """Previous left tangent points in body-local coordinates [m], shape (tendon_segment_count,)."""
         self.tendon_segment_attachment_r_local: wp.array[wp.vec3] | None = None
         """Previous right tangent points in body-local coordinates [m], shape (tendon_segment_count,)."""
         self.tendon_guide_active: wp.array[wp.bool] | None = None
         """Accepted routing activity, shape (tendon_guide_count,). Initialized on the first solver step."""
+        self.tendon_guide_wrap_angle: wp.array[float] | None = None
+        """Signed wrap [rad] for active rollers, zero otherwise, shape (tendon_guide_count,)."""
         # Initialization/reset bookkeeping is copied by assign() along with physical history.
         self._tendon_initialized: wp.array[wp.bool] | None = None
         self._tendon_rebaseline: wp.array[wp.bool] | None = None
+        # First rejected accepted-pose material solve: (status, component segment).
+        # Travels with the trajectory; cleared only by a tendon-history reset.
+        self._tendon_material_failure: wp.array[wp.vec2i] | None = None
 
         self.body_q: wp.array | None = None
         """Rigid body transforms (7-DOF) [m, unitless quaternion], shape (body_count,), dtype :class:`transform`."""
 
         self.body_qd: wp.array | None = None
         """Rigid body velocities (spatial) [m/s, rad/s], shape (body_count,), dtype :class:`spatial_vector`.
-        First three entries: linear velocity [m/s] relative to the body's center of mass in world frame;
-        last three: angular velocity [rad/s] in world frame.
+        The first three entries give the world velocity of the body's center of mass (COM) [m/s].
+        The last three give its angular velocity in world axes [rad/s].
+        The translation in :attr:`body_q` locates the body origin, which can be offset from the COM.
         See :ref:`Twist conventions in Newton <Twist conventions>` for more information."""
 
         self.body_f: wp.array | None = None
@@ -113,7 +119,11 @@ class State:
 
         self.joint_qd: wp.array | None = None
         """Generalized joint velocity coordinates [m/s or rad/s, depending on joint type], shape (joint_dof_count,), dtype float.
-        For FREE, DISTANCE, and ROD joints, the linear entries are child-COM velocity in the joint parent frame and the angular entries are angular velocity in that same frame."""
+        For FREE, DISTANCE, and ROD joints, the linear entries give the velocity of the child body's
+        COM and the angular entries give its angular velocity, both expressed in the joint parent frame.
+        For a world-aligned free root with identity joint frames, :attr:`joint_q` locates the body origin.
+        Recover its velocity with ``v_origin = v_com - cross(omega, R @ body_com)``, where ``R`` rotates
+        body vectors into world axes. See :ref:`Articulation parameterization`."""
 
     def clear_forces(self) -> None:
         """

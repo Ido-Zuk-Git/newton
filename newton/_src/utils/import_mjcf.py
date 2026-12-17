@@ -39,7 +39,6 @@ from ..solvers.mujoco.utils import (
     mjc_parse_polycoef,
     solref_invalid_mask,
 )
-from ..usd.schemas import solref_to_stiffness_damping
 from .deprecation import warn_deprecation
 from .heightfield import load_heightfield_elevation
 from .import_utils import (
@@ -100,6 +99,20 @@ def _parse_actuator_parameters(value: str) -> vec10:
     # Actuator parameters use zero-padding, unlike parse_vec's shorthand rules.
     values = [float(component) for component in value.split()[:10]]
     return vec10(*values, *([0.0] * (10 - len(values))))
+
+
+# Whitespace as C's isspace() sees it; MuJoCo's XML reader skips only these around numbers.
+_C_WHITESPACE = " \t\n\v\f\r"
+
+
+def _parse_actuator_gain(text: str) -> float:
+    # MuJoCo reads numbers with C's strtod, which also accepts hex floats and nan(...).
+    text = text.strip(_C_WHITESPACE)
+    if text.lstrip("+-")[:2].lower() == "0x":
+        return float.fromhex(text)
+    if re.fullmatch(r"[+-]?nan\([0-9a-z_]*\)", text, re.ASCII | re.IGNORECASE):
+        return float(text.partition("(")[0])
+    return float(text)
 
 
 def _load_mujoco_msh(filename: str) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
@@ -775,6 +788,12 @@ def parse_mjcf(
     source = os.fspath(source) if hasattr(source, "__fspath__") else source
 
     root, base_dir = _load_and_expand_mjcf(source, path_resolver)
+    # MuJoCo reads an empty or whitespace-only actuator gain as unset, so the class default applies.
+    for element in root.iter():
+        if element.tag in {"position", "velocity", "intvelocity", "damper"}:
+            for key in ("kp", "kv", "dampratio"):
+                if key in element.attrib and not element.attrib[key].strip(_C_WHITESPACE):
+                    del element.attrib[key]
     dcmotor_parameters = dcmotor.resolve_mjcf_parameters(root)
     mjcf_dirname = base_dir or "."  # Backward compatible fallback for mesh paths
     start_body_count = len(builder.body_mass)
@@ -1474,6 +1493,8 @@ def parse_mjcf(
 
     def parse_float(attrib, key, default) -> float:
         if key in attrib:
+            if key in ("kp", "kv", "dampratio"):
+                return _parse_actuator_gain(attrib[key])
             return float(attrib[key])
         else:
             return default
@@ -1776,20 +1797,6 @@ def parse_mjcf(
 
             if "condim" in geom_attrib:
                 shape_cfg.friction_mode = friction_mode_from_condim(int(geom_attrib["condim"]))
-
-            # MJCF solref also fills shape_material_ke/kd via the lossy
-            # conversion for back-compat with the legacy
-            # convert_solref(ke, kd, 1, 1) round-trip; raw solref is
-            # preserved in mujoco.solref by the registered
-            # mjcf_attribute_name="solref". See docs/solvers/mujoco.rst
-            # > "Shape-material contact stiffness and damping".
-            if "solref" in geom_attrib:
-                solref = parse_vec(geom_attrib, "solref", (0.02, 1.0))
-                geom_ke, geom_kd = solref_to_stiffness_damping(solref)
-                if geom_ke is not None:
-                    shape_cfg.ke = geom_ke
-                if geom_kd is not None:
-                    shape_cfg.kd = geom_kd
 
             # MuJoCo 3.9 margin/gap match shape_margin/shape_gap (identity import).
             # legacy_margin_gap=True restores the pre-3.9 mj_margin - mj_gap form.
@@ -2722,6 +2729,9 @@ def parse_mjcf(
                 (f, composed_world, composed_body_rel, _defaults, _childclass) for f in reversed(frame.findall("frame"))
             )
 
+    require_explicit_inertia = inertia_from_geom == "false" and not ignore_inertial_definitions
+    bodies_with_welded_inertia: set[int] = set()
+
     def parse_body(
         body,
         parent,
@@ -2764,15 +2774,6 @@ def parse_mjcf(
         body_name = sanitize_name(body_name)
         has_inertial_definition = body.find("inertial") is not None
         has_joint_definition = body.find("joint") is not None or body.find("freejoint") is not None
-        if (
-            inertia_from_geom == "false"
-            and not ignore_inertial_definitions
-            and has_joint_definition
-            and not has_inertial_definition
-        ):
-            raise ValueError(
-                f"MJCF body '{body_name}' requires an <inertial> element when compiler inertiafromgeom=\"false\"."
-            )
         infer_body_inertia_from_geoms = ignore_inertial_definitions or inertia_from_geom == "true"
         if inertia_from_geom == "auto" and not has_inertial_definition:
             infer_body_inertia_from_geoms = True
@@ -2804,6 +2805,7 @@ def parse_mjcf(
 
         joint_armature = []
         joint_name = []
+        raw_joint_names = []
         joint_pos = []
         joint_custom_attributes: dict[str, Any] = {}
         dof_custom_attributes: dict[str, dict[int, Any]] = {}
@@ -2823,10 +2825,14 @@ def parse_mjcf(
         freejoint = body.find("freejoint")
         if freejoint is not None:
             # <freejoint> is a <joint type="free"> that takes no default classes.
-            freejoint_name = freejoint.attrib.get("name") or f"{body_name}_freejoint"
-            joint_attribs = [{**freejoint.attrib, "type": "free", "name": freejoint_name}]
+            authored_freejoint_name = freejoint.attrib.get("name")
+            freejoint_name = authored_freejoint_name or f"{body_name}_freejoint"
+            joint_attribs = [({**freejoint.attrib, "type": "free", "name": freejoint_name}, authored_freejoint_name)]
         else:
-            joint_attribs = [resolve_element_attrib(joint, "joint", defaults) for joint in body.findall("joint")]
+            joint_attribs = [
+                (resolve_element_attrib(joint, "joint", defaults), joint.attrib.get("name"))
+                for joint in body.findall("joint")
+            ]
 
         # Multiple MJCF joints in a body are combined into one Newton joint whose DOFs
         # are ordered linear-first, independent of MJCF declaration order. Per-DOF
@@ -2834,18 +2840,21 @@ def parse_mjcf(
         # linear_axes/angular_axes) and only assigned DOF indices after the loop.
         linear_dof_attrs: list[dict[str, Any]] = []
         angular_dof_attrs: list[dict[str, Any]] = []
-        # (MJCF joint name, is_linear, index into linear/angular_dof_attrs, inert range)
-        mjcf_joint_dof_slots: list[tuple[str, bool, int, tuple[float, float] | None]] = []
+        # (sanitized MJCF joint name, authored MJCF joint name, is_linear, index into linear/angular_dof_attrs, inert range)
+        mjcf_joint_dof_slots: list[tuple[str, str | None, bool, int, tuple[float, float] | None]] = []
         # frictionloss for a native <joint type="ball"/>; captured in the ball branch
         # and read by the add_joint_ball call. Default 0.0 matches MJCF.
         ball_friction = 0.0
         ball_damping = default_joint_damping
         ball_stiffness = builder.default_joint_cfg.stiffness
-        for i, joint_attrib in enumerate(joint_attribs):
+        for i, (joint_attrib, authored_joint_name) in enumerate(joint_attribs):
             # default to hinge if not specified
             joint_type_str = joint_attrib.get("type", "hinge")
 
-            joint_name.append(sanitize_name(joint_attrib.get("name") or f"{body_name}_joint_{i}"))
+            raw_joint_name = authored_joint_name or joint_attrib.get("name") or f"{body_name}_joint_{i}"
+            if authored_joint_name:
+                raw_joint_names.append(authored_joint_name)
+            joint_name.append(sanitize_name(raw_joint_name))
             joint_pos.append(parse_vec(joint_attrib, "pos", (0.0, 0.0, 0.0)) * scale)
             joint_range = parse_vec(joint_attrib, "range", (default_joint_limit_lower, default_joint_limit_upper))
             joint_armature.append(parse_float(joint_attrib, "armature", default_joint_armature) * armature_scale)
@@ -2896,7 +2905,7 @@ def parse_mjcf(
                 if has_solreflimit_gain_baseline:
                     dof_attr[solreflimit_gain_baseline_key] = wp.vec2(default_joint_limit_ke, default_joint_limit_kd)
                 # ball joint has 3 angular DOFs; replicate attribute values across all of them
-                mjcf_joint_dof_slots.append((joint_name[-1], False, len(angular_dof_attrs), None))
+                mjcf_joint_dof_slots.append((joint_name[-1], raw_joint_name, False, len(angular_dof_attrs), None))
                 angular_dof_attrs.extend(dof_attr for _ in range(3))
                 # Lift frictionloss and damping into the builder's per-DOF arrays
                 # so they reach the MuJoCo spec on export.
@@ -3027,7 +3036,9 @@ def parse_mjcf(
                 hinge_names.append(joint_name[-1])
                 hinge_positions.append(joint_pos[-1])
                 hinge_axes.append(_unit_vector(axis_vec))
-                mjcf_joint_dof_slots.append((joint_name[-1], False, len(angular_dof_attrs), inert_range))
+                mjcf_joint_dof_slots.append(
+                    (joint_name[-1], authored_joint_name, False, len(angular_dof_attrs), inert_range)
+                )
                 angular_axes.append(ax)
                 angular_dof_attrs.append(dof_attr)
             else:
@@ -3037,7 +3048,9 @@ def parse_mjcf(
                         if np.linalg.norm(np.cross(slide_axis, hinge_axis)) > _AXIS_PARALLEL_TOLERANCE:
                             rotated_slide = (joint_name[-1], hinge_name)
                             break
-                mjcf_joint_dof_slots.append((joint_name[-1], True, len(linear_dof_attrs), inert_range))
+                mjcf_joint_dof_slots.append(
+                    (joint_name[-1], authored_joint_name, True, len(linear_dof_attrs), inert_range)
+                )
                 linear_axes.append(ax)
                 linear_dof_attrs.append(dof_attr)
 
@@ -3047,8 +3060,8 @@ def parse_mjcf(
                 dof_custom_attributes.setdefault(key, {})[dof_index] = value
         num_linear_dofs = len(linear_dof_attrs)
         mjcf_joint_dof_offsets = [
-            (name, slot if is_linear_slot else num_linear_dofs + slot, inert_range)
-            for name, is_linear_slot, slot, inert_range in mjcf_joint_dof_slots
+            (name, raw_name, slot if is_linear_slot else num_linear_dofs + slot, inert_range)
+            for name, raw_name, is_linear_slot, slot, inert_range in mjcf_joint_dof_slots
         ]
 
         body_custom_attributes = parse_custom_attributes(body_attrib, builder_custom_attr_body, parsing_mode="mjcf")
@@ -3195,6 +3208,8 @@ def parse_mjcf(
                 # Map free joint names so actuators can target them
                 for jn in joint_name:
                     joint_name_to_idx[jn] = joint_idx
+                for raw_jn in raw_joint_names:
+                    raw_joint_name_to_idx[raw_jn] = joint_idx
             elif joint_type == JointType.BALL and not angular_axes:
                 # MJCF <joint type="ball"/>: native ball joint with a single DOF entry.
                 # (The 3-hinge->ball conversion fills angular_axes and uses the generic path below.)
@@ -3219,6 +3234,8 @@ def parse_mjcf(
                 joint_indices.append(joint_idx)
                 for jn in joint_name:
                     joint_name_to_idx[jn] = joint_idx
+                for raw_jn in raw_joint_names:
+                    raw_joint_name_to_idx[raw_jn] = joint_idx
             else:
                 # When parent is world (-1), use world_xform to respect the xform argument
                 if parent == -1:
@@ -3246,14 +3263,18 @@ def parse_mjcf(
                 # This allows actuators to target specific DOFs when multiple MJCF joints are combined
                 if mjcf_joint_dof_offsets:
                     qd_start = builder.joint_qd_start[joint_idx]
-                    for mjcf_name, dof_offset, inert_range in mjcf_joint_dof_offsets:
+                    for mjcf_name, raw_mjcf_name, dof_offset, inert_range in mjcf_joint_dof_offsets:
                         mjcf_joint_name_to_dof[mjcf_name] = qd_start + dof_offset
+                        if raw_mjcf_name is not None:
+                            raw_mjcf_joint_name_to_dof[raw_mjcf_name] = qd_start + dof_offset
                         if inert_range is not None:
                             disabled_joint_ranges[qd_start + dof_offset] = inert_range
 
                 # Map raw MJCF joint names to Newton joint index for tendon/actuator resolution
                 for jn in joint_name:
                     joint_name_to_idx[jn] = joint_idx
+                for raw_jn in raw_joint_names:
+                    raw_joint_name_to_idx[raw_jn] = joint_idx
 
         # -----------------
         # add shapes (using shared helper for visual/collider partitioning)
@@ -3327,11 +3348,23 @@ def parse_mjcf(
                 I_m[2, 0] = I_m[0, 2]
                 I_m[2, 1] = I_m[1, 2]
 
+            m = float(inertial_attrib.get("mass", "0"))
+            # Apply compiler bounds and balanceinertia before rotation can perturb a zero principal moment.
+            if require_explicit_inertia:
+                principal_inertia = np.maximum(np.linalg.eigvalsh(I_m), bound_inertia)
+                triangle_tolerance = 8.0 * np.finfo(np.float32).eps * principal_inertia[2]
+                if (
+                    balance_inertia
+                    and principal_inertia[0] + principal_inertia[1] < principal_inertia[2] - triangle_tolerance
+                ):
+                    principal_inertia[:] = np.mean(principal_inertia)
+                if max(m, bound_mass) >= _MJ_MINVAL and principal_inertia[0] >= _MJ_MINVAL:
+                    bodies_with_welded_inertia.add(link)
+
             rot = wp.quat_to_matrix(inertial_frame.q)
             rot_np = np.array(rot).reshape(3, 3)
             I_m = rot_np @ I_m @ rot_np.T
             I_m = wp.mat33(I_m)
-            m = float(inertial_attrib.get("mass", "0"))
             builder.body_mass[link] = m
             builder.body_inv_mass[link] = 1.0 / m if m > 0.0 else 0.0
             builder.body_com[link] = com
@@ -3344,6 +3377,9 @@ def parse_mjcf(
             # don't modify the explicitly specified mass/com/inertia.  This matches
             # MuJoCo's behavior where <inertial> completely overrides geom contributions.
             builder.body_lock_inertia[link] = True
+        elif require_explicit_inertia and bound_mass >= _MJ_MINVAL and bound_inertia >= _MJ_MINVAL:
+            # Without an inertial element both quantities start at zero.
+            bodies_with_welded_inertia.add(link)
 
         # -----------------
         # recurse
@@ -3378,6 +3414,17 @@ def parse_mjcf(
             label_prefix=body_label_path,
             infer_inertia_from_geoms=infer_body_inertia_from_geoms,
         )
+
+        # Children (including those inside frames) have now been parsed. Only a
+        # fixed joint lets a descendant supply inertia to its parent's rigid assembly.
+        if require_explicit_inertia:
+            if has_joint_definition and link not in bodies_with_welded_inertia:
+                raise ValueError(
+                    f"MJCF body '{body_name}' requires an <inertial> element with positive mass and principal "
+                    'moments on itself or a welded descendant when compiler inertiafromgeom="false".'
+                )
+            if not has_joint_definition and link in bodies_with_welded_inertia:
+                bodies_with_welded_inertia.add(parent)
 
     def parse_common_attributes(attribs):
         return {
@@ -3723,6 +3770,7 @@ def parse_mjcf(
     # Maps individual MJCF joint names to their specific DOF index.
     # Used to resolve actuators targeting specific joints within combined Newton joints.
     mjcf_joint_name_to_dof: dict[str, int] = {}
+    raw_mjcf_joint_name_to_dof: dict[str, int] = {}
     # Keyed by DOF so inheritrange reads the same joint that actuator DOF resolution picked.
     disabled_joint_ranges: dict[int, tuple[float, float]] = {}
     mjcf_slide_joint_names: set[str] = set()
@@ -3737,6 +3785,7 @@ def parse_mjcf(
     raw_site_name_to_idx: dict[str, int] = {}
     raw_geom_name_to_idx: dict[str, int] = {}
     joint_name_to_idx: dict[str, int] = {}
+    raw_joint_name_to_idx: dict[str, int] = {}
 
     # Extract articulation label early for hierarchical label construction
     articulation_label = root.attrib.get("model")
@@ -3975,6 +4024,7 @@ def parse_mjcf(
         "tendon_joint_adr",
         "tendon_joint_num",
         "tendon_joint",
+        "tendon_joint_dof",
         "tendon_coef",
         "tendon_wrap_adr",
         "tendon_wrap_num",
@@ -4015,8 +4065,10 @@ def parse_mjcf(
                         logger.warning("<joint> in tendon '%s' missing joint attribute, skipping", tendon_name)
                     continue
 
-                # Look up joint index by name
-                joint_idx = joint_name_to_idx.get(joint_name)
+                # Match only exact authored MJCF joint names so 'a-b' and 'a_b' never collide,
+                # including when a root override (floating=True/False) removes the target joint.
+                joint_idx = raw_joint_name_to_idx.get(joint_name)
+                dof_idx = raw_mjcf_joint_name_to_dof.get(joint_name, -1) if joint_idx is not None else -1
                 if joint_idx is None:
                     if verbose:
                         logger.warning(
@@ -4025,7 +4077,7 @@ def parse_mjcf(
                     continue
 
                 coef = float(coef_str)
-                joint_entries.append((joint_idx, coef))
+                joint_entries.append((joint_idx, dof_idx, coef))
 
             if not joint_entries:
                 if verbose:
@@ -4040,13 +4092,14 @@ def parse_mjcf(
             joint_start = len(tendon_joint_attr.values) if tendon_joint_attr and tendon_joint_attr.values else 0
 
             # Add joints to the joint arrays
-            for joint_idx, coef in joint_entries:
-                builder.add_custom_values(
-                    **{
-                        "mujoco:tendon_joint": joint_idx,
-                        "mujoco:tendon_coef": coef,
-                    }
-                )
+            for joint_idx, dof_idx, coef in joint_entries:
+                joint_row: dict[str, Any] = {
+                    "mujoco:tendon_joint": joint_idx,
+                    "mujoco:tendon_coef": coef,
+                }
+                if "mujoco:tendon_joint_dof" in builder.custom_attributes:
+                    joint_row["mujoco:tendon_joint_dof"] = dof_idx
+                builder.add_custom_values(**joint_row)
 
             # Build values dict for tendon-level attributes
             tendon_values: dict[str, Any] = {
@@ -4069,7 +4122,7 @@ def parse_mjcf(
                 tendon_name_to_idx[sanitize_name(tendon_name)] = tendon_idx
 
             if verbose:
-                joint_names_str = ", ".join(f"{builder.joint_label[j]}*{c}" for j, c in joint_entries)
+                joint_names_str = ", ".join(f"{builder.joint_label[j]}*{c}" for j, _dof, c in joint_entries)
                 logger.info("Parsed fixed tendon: %s (%s)", tendon_name, joint_names_str)
 
         def find_shape_by_name(name: str, want_site: bool) -> int:

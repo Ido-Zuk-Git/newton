@@ -8,7 +8,6 @@ import inspect
 import itertools
 import sys
 import unittest
-import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1314,6 +1313,35 @@ def test_resized_property_array_is_rejected(test, device):
         solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
 
 
+def test_mixed_notification_advances_tracked_snapshots(test, device):
+    """Compare a later tracked notification against the edit a mixed notification already applied."""
+    model, _pipeline, solver, _states = _two_world_boxes(device)
+    mass = model.body_mass.numpy()
+    edited = mass.copy()
+    edited[0] *= 2.0
+    model.body_mass.assign(edited)
+    solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES | newton.ModelFlags.MODEL_PROPERTIES)
+    solver._sleeping.changed.zero_()
+    model.body_mass.assign(mass)
+    solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    owner = solver._body_to_articulation.numpy()[0]
+    np.testing.assert_array_equal(solver._sleeping.changed.numpy(), np.arange(2) == owner)
+
+
+def test_joint_axis_notification_marks_its_island(test, device):
+    """Diff a per-DOF array under the joint flag it declares, such as ``joint_axis`` under ``JOINT_PROPERTIES``."""
+    model, _pipeline, solver, _states = _two_world_boxes(device)
+    test.assertEqual(int(model.get_attribute_notify_flags("joint_axis")), int(newton.ModelFlags.JOINT_PROPERTIES))
+    axis = model.joint_axis.numpy()
+    dof = model.joint_qd_start.numpy()[1]
+    axis[dof] = (0.6, 0.8, 0.0)
+    model.joint_axis.assign(axis)
+    solver._sleeping.changed.zero_()
+    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+    owner = model.joint_articulation.numpy()[1]
+    np.testing.assert_array_equal(solver._sleeping.changed.numpy(), np.arange(2) == owner)
+
+
 def test_coincident_entity_counts_keep_property_owners(test, device):
     """Diff a body array only as a body property when body and joint counts coincide."""
     builder = newton.ModelBuilder()
@@ -1498,17 +1526,6 @@ def _expect_support_move_wakes(builder, support, sleepers, world_mask, device):
 _HISTORY = ("last_q", "last_qd", "last_body_q", "last_body_qd")
 
 
-def _expect_one_warning(test, category, pattern, call):
-    """Return ``call()``, requiring it to emit exactly one warning, of ``category`` and matching ``pattern``."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        result = call()
-    test.assertEqual(len(caught), 1, [f"{w.category.__name__}: {w.message}" for w in caught])
-    test.assertIs(caught[0].category, category)
-    test.assertRegex(str(caught[0].message), pattern)
-    return result
-
-
 class TestSteelSleepingProduction(unittest.TestCase):
     pass
 
@@ -1584,6 +1601,8 @@ for _name in (
     "test_successive_notifications_keep_every_wake",
     "test_replaced_property_array_wakes_its_island",
     "test_resized_property_array_is_rejected",
+    "test_mixed_notification_advances_tracked_snapshots",
+    "test_joint_axis_notification_marks_its_island",
     "test_coincident_entity_counts_keep_property_owners",
     "test_solver_body_attribute_notification_wakes_its_island",
     "test_mimic_articulation_stays_awake",
@@ -2835,6 +2854,256 @@ for _name in (
     add_function_test(TestSteelSleepingColoredPropagation, _name, globals()[_name], devices=devices)
 
 
+def _resting_chains_model(device, *, n_chains=3, links_per_chain=4, with_pusher=False):
+    """Passive articulated capsule chains resting on a plane, optionally with a driven prismatic pusher."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    link_len = 0.12
+    radius = 0.025
+    for c in range(n_chains):
+        y = c * 0.30
+        prev = -1
+        joints = []
+        for i in range(links_per_chain):
+            x = i * link_len
+            body = builder.add_link(xform=wp.transform(wp.vec3(x, y, radius + 0.002), wp.quat_identity()))
+            builder.add_shape_capsule(body, radius=radius, half_height=link_len * 0.35)
+            if i == 0:
+                joints.append(builder.add_joint_free(parent=-1, child=body))
+            else:
+                joints.append(
+                    builder.add_joint_revolute(
+                        parent=prev,
+                        child=body,
+                        parent_xform=wp.transform(wp.vec3(link_len * 0.5, 0.0, 0.0), wp.quat_identity()),
+                        child_xform=wp.transform(wp.vec3(-link_len * 0.5, 0.0, 0.0), wp.quat_identity()),
+                        axis=(0.0, 1.0, 0.0),
+                        armature=1.0e-3,
+                    )
+                )
+            prev = body
+        builder.add_articulation(joints)
+    if with_pusher:
+        body = builder.add_link(xform=wp.transform(wp.vec3(-0.30, 0.0, radius + 0.03), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+        joint = builder.add_joint_prismatic(
+            parent=-1,
+            child=body,
+            parent_xform=wp.transform(wp.vec3(-0.30, 0.0, radius + 0.03), wp.quat_identity()),
+            child_xform=wp.transform_identity(),
+            axis=(1.0, 0.0, 0.0),
+            target_ke=800.0,
+            target_kd=40.0,
+        )
+        builder.add_articulation([joint])
+    return builder.finalize(device=device)
+
+
+def test_immediate_colored_resting_chains_sleep_and_wake_on_contact(test, device):
+    """Sleep passive articulated chains under immediate colored sweeps and wake only the chain hit by a pusher."""
+    links = 4
+    model = _resting_chains_model(device, n_chains=3, links_per_chain=links, with_pusher=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512)
+    solver = SolverSteel(
+        model,
+        solve_mode="colored",
+        articulated_contact_response="immediate",
+        articulation_constraint_max=512,
+        enable_sleeping=True,
+        sleep_quiet_time=0.05,
+        iterations=12,
+        friction_anchor_beta=0.0,
+    )
+    test.assertTrue(solver._color_immediate)
+    test.assertIsNotNone(solver._immediate_colors)
+    states = [model.state(), model.state()]
+    control = model.control()
+    contacts = pipeline.contacts()
+    obs = solver.observables({SolverSteel.ObservableKind.BODY_AWAKE})
+
+    # Phase 1: chains settle and fall asleep while the driven pusher stays awake and clear of the chains.
+    for _ in range(150):
+        states[0].clear_forces()
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], control, contacts, DT, observables=obs)
+        states.reverse()
+
+    awake = obs.body_awake.numpy()
+    test.assertFalse(np.any(awake[: 3 * links]), "all resting chains must be asleep")
+    test.assertTrue(bool(awake[-1]), "driven pusher must remain awake")
+    frozen_before = states[0].body_q.numpy()[: 3 * links].copy()
+
+    # Phase 2: drive the pusher forward into chain 0 (at y=0); chains 1 and 2 remain untouched.
+    target = np.zeros(control.joint_target_q.size, dtype=np.float32)
+    target[-1] = 0.45
+    control.joint_target_q.assign(target)
+    chain0_woke = False
+    for _ in range(120):
+        states[0].clear_forces()
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], control, contacts, DT, observables=obs)
+        states.reverse()
+        cur_awake = obs.body_awake.numpy()
+        if np.all(cur_awake[:links]):
+            chain0_woke = True
+        # Untouched chains 1 and 2 must remain asleep throughout.
+        test.assertFalse(np.any(cur_awake[links : 3 * links]))
+
+    test.assertTrue(chain0_woke, "chain 0 must wake on contact with the moving pusher")
+    after = states[0].body_q.numpy()
+    test.assertGreater(float(np.max(np.abs(after[:links, :3] - frozen_before[:links, :3]))), 0.02)
+    np.testing.assert_array_equal(after[links : 3 * links], frozen_before[links : 3 * links])
+
+
+def test_immediate_colored_sleep_skip_constraints_parity(test, device):
+    """Match sleep and contact-wake behavior between sleep_skip_constraints=True and False under immediate coloring."""
+    traces = {}
+    for skip in (True, False):
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        for x in (0.0, 0.5):
+            body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.1), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+        solver = SolverSteel(
+            model,
+            solve_mode="colored",
+            articulated_contact_response="immediate",
+            enable_sleeping=True,
+            sleep_skip_constraints=skip,
+            sleep_quiet_time=0.05,
+            iterations=16,
+            friction_anchor_beta=0.0,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+        test.assertTrue(solver._color_immediate)
+        states = [model.state(), model.state()]
+        control = model.control()
+        contacts = pipeline.contacts()
+        force = np.zeros((2, 6), dtype=np.float32)
+        force[0, 0] = 8000.0
+        awake, poses, colors = [], [], []
+        for k in range(240):
+            if k == 120:
+                states[0].body_f.assign(force)
+            else:
+                states[0].clear_forces()
+            pipeline.collide(states[0], contacts)
+            solver.step(states[0], states[1], control, contacts, DT)
+            states.reverse()
+            awake.append(solver._sleeping.body_awake.numpy().copy())
+            poses.append(states[0].body_q.numpy().copy())
+            colors.append(int(solver._immediate_colors.count.numpy()[0]))
+        traces[skip] = (np.array(awake), np.array(poses), np.array(colors))
+
+    awake_skip, poses_skip, colors_skip = traces[True]
+    awake_full, poses_full, colors_full = traces[False]
+    slept = int(np.argmax(awake_skip.sum(axis=1) == 0))
+    test.assertGreater(slept, 0, "both boxes must fall asleep before the force")
+    test.assertLess(slept, 120)
+    hit = 120 + int(np.argmax(awake_skip[120:, 1] == 1))
+    test.assertGreater(hit, 120, "box 1 must wake on contact with box 0")
+    np.testing.assert_array_equal(awake_skip, awake_full)
+    np.testing.assert_allclose(poses_skip, poses_full, atol=1.0e-4, rtol=0.0)
+    # Skipping constraints leaves zero colors while all sleep; keeping them retains nonzero colors.
+    np.testing.assert_array_equal(colors_skip[slept + 1 : 120], 0)
+    test.assertTrue(np.all(colors_full[slept + 1 : 120] > 0))
+    test.assertGreater(int(colors_skip[120]), 0)
+    np.testing.assert_array_equal(awake_skip[-1], [0, 0])
+
+
+def test_immediate_colored_sleeping_cuda_graph_capture(test, device):
+    """Match eager sleep, all-asleep graph skip, force-wake and re-sleep bitwise under wp.ScopedCapture."""
+    links = 3
+    model = _resting_chains_model(device, n_chains=3, links_per_chain=links, with_pusher=False)
+    force_np = np.zeros((3 * links, 6), dtype=np.float32)
+    force_np[0, 0] = 50.0
+
+    traces = {}
+    for use_graph in (False, True):
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=512)
+        solver = SolverSteel(
+            model,
+            solve_mode="colored",
+            articulated_contact_response="immediate",
+            articulation_constraint_max=512,
+            enable_sleeping=True,
+            sleep_skip_constraints=True,
+            sleep_quiet_time=0.05,
+            iterations=12,
+            friction_anchor_beta=0.0,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+        test.assertTrue(solver._color_immediate)
+        states = [model.state(), model.state()]
+        control = model.control()
+        contacts = pipeline.contacts()
+        zero_f = wp.zeros_like(states[0].body_f)
+        push_f = wp.array(force_np, dtype=wp.spatial_vector, device=device)
+
+        def step_with(ext_f, pipeline=pipeline, contacts=contacts, solver=solver, states=states, control=control):
+            wp.copy(states[0].body_f, ext_f)
+            pipeline.collide(states[0], contacts)
+            solver.step(states[0], states[1], control, contacts, DT)
+            for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                wp.copy(getattr(states[0], name), getattr(states[1], name))
+
+        if use_graph:
+            graphs = []
+            for ext_f in (zero_f, push_f):
+                with wp.ScopedCapture(device=model.device) as capture:
+                    step_with(ext_f)
+                graphs.append(capture.graph)
+
+            def run(idx, graphs=graphs):
+                wp.capture_launch(graphs[idx])
+        else:
+
+            def run(idx, step_with=step_with, forces=(zero_f, push_f)):
+                step_with(forces[idx])
+
+        awake, poses, colors = [], [], []
+        for k in range(320):
+            run(1 if 150 <= k < 155 else 0)
+            awake.append(solver._sleeping.body_awake.numpy().copy())
+            poses.append(states[0].body_q.numpy().copy())
+            colors.append(int(solver._immediate_colors.count.numpy()[0]))
+        traces[use_graph] = (np.array(awake), np.array(poses), np.array(colors))
+
+    awake_e, poses_e, colors_e = traces[False]
+    awake_g, poses_g, colors_g = traces[True]
+    slept = int(np.argmax(awake_e.sum(axis=1) == 0))
+    test.assertGreater(slept, 0, "chains must fall asleep before the push")
+    test.assertLess(slept, 150)
+    # While all chains sleep, the immediate colored count drops to zero (eager and captured).
+    np.testing.assert_array_equal(colors_e[slept + 1 : 150], 0)
+    np.testing.assert_array_equal(colors_g[slept + 1 : 150], 0)
+    # Push wakes chain 0 while chains 1 and 2 stay asleep and frozen, then chain 0 sleeps again.
+    test.assertTrue(np.all(awake_e[150, :links] == 1))
+    test.assertTrue(np.all(awake_e[150, links:] == 0))
+    np.testing.assert_array_equal(
+        poses_e[150:, links:], np.broadcast_to(poses_e[149, links:], poses_e[150:, links:].shape)
+    )
+    np.testing.assert_array_equal(awake_e[-1], 0)
+    np.testing.assert_array_equal(colors_g[-1], 0)
+    # Captured replay matches eager bitwise.
+    np.testing.assert_array_equal(awake_g, awake_e)
+    np.testing.assert_array_equal(poses_g, poses_e)
+
+
+class TestSteelSleepingColoredImmediate(unittest.TestCase):
+    pass
+
+
+for _name in (
+    "test_immediate_colored_resting_chains_sleep_and_wake_on_contact",
+    "test_immediate_colored_sleep_skip_constraints_parity",
+    "test_immediate_colored_sleeping_cuda_graph_capture",
+):
+    add_function_test(TestSteelSleepingColoredImmediate, _name, globals()[_name], devices=devices)
+
+
 class _Heap:
     """Colored-propagation solver on arm-on-heap worlds, stepped in place so steps can be captured."""
 
@@ -3120,7 +3389,6 @@ def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, devi
         m_edit[0] *= 1.15
         model.body_mass.assign(m_edit)
         wp.capture_launch(cap_inertial.graph)
-        wp.synchronize_device(device)
         ch1 = solver._sleeping.changed.numpy()
         test.assertEqual(int(ch1[0]), 1)
         test.assertEqual(int(ch1[1:].sum()), 0)
@@ -3128,14 +3396,12 @@ def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, devi
         # Replay with no further edits: snapshot must have advanced inside the graph.
         solver._sleeping.changed.zero_()
         wp.capture_launch(cap_inertial.graph)
-        wp.synchronize_device(device)
         test.assertEqual(int(solver._sleeping.changed.numpy().sum()), 0)
 
         # Replay after editing body 2 only.
         m_edit[2] *= 1.15
         model.body_mass.assign(m_edit)
         wp.capture_launch(cap_inertial.graph)
-        wp.synchronize_device(device)
         ch3 = solver._sleeping.changed.numpy()
         test.assertEqual(int(ch3[2]), 1)
         test.assertEqual(int(ch3.sum()), 1)
@@ -3152,21 +3418,38 @@ def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, devi
         mu_edit[int(ground_shapes[0])] += 0.1
         model.shape_material_mu.assign(mu_edit)
         wp.capture_launch(cap_shape.graph)
-        wp.synchronize_device(device)
         test.assertTrue(bool(np.all(solver._sleeping.art_awake.numpy() == 1)))
         test.assertTrue(bool(np.all(solver._sleeping.body_awake.numpy() == 1)))
 
-        # 3) Variant swap (wake-all path) under CUDA graph capture.
-        slot_bodies = wp.array(np.array([0, 2, 4, 6], dtype=np.int32), dtype=wp.int32, device=device)
+        # Replay with no edit: the first replay advanced the shape snapshot, so nothing wakes.
+        solver._sleeping.art_awake.zero_()
+        solver._sleeping.body_awake.zero_()
+        wp.capture_launch(cap_shape.graph)
+        test.assertFalse(bool(np.any(solver._sleeping.art_awake.numpy())))
+        test.assertFalse(bool(np.any(solver._sleeping.body_awake.numpy())))
+
+        # 3) Variant swap (wake-all path) under CUDA graph capture, replayed with a selection changed in place.
+        slots = [0, 2, 4, 6]
+        slot_bodies = wp.array(np.array(slots, dtype=np.int32), dtype=wp.int32, device=device)
         sel = wp.array(np.array([1, 0, 1, 0], dtype=np.int32), dtype=wp.int32, device=device)
         wmask = wp.array(np.ones(5, dtype=bool), dtype=wp.bool, device=device)
         f = model.select_body_variants(sel, bodies=slot_bodies)
         solver.notify_model_changed(f, world_mask=wmask)
+        eager_mass = model.body_mass.numpy()[slots]
+        test.assertNotEqual(eager_mass[0], eager_mass[1])
         with wp.ScopedCapture(device=device) as capture:
             f = model.select_body_variants(sel, bodies=slot_bodies)
             solver.notify_model_changed(f, world_mask=wmask)
+        sel.assign(np.array([0, 1, 0, 1], dtype=np.int32))
+        solver._sleeping.art_awake.zero_()
+        solver._sleeping.body_awake.zero_()
+        solver._mass_update_requested.zero_()
         wp.capture_launch(capture.graph)
-        wp.synchronize_device(device)
+        np.testing.assert_array_equal(model.body_variant.numpy()[slots], [0, 1, 0, 1])
+        np.testing.assert_array_equal(model.body_mass.numpy()[slots], eager_mass[[1, 0, 3, 2]])
+        test.assertTrue(bool(np.all(solver._sleeping.art_awake.numpy() == 1)))
+        test.assertTrue(bool(np.all(solver._sleeping.body_awake.numpy() == 1)))
+        test.assertTrue(bool(np.all(solver._mass_update_requested.numpy() == 1)))
 
 
 def test_sleeping_notify_float16_attributes(test, device):
@@ -3243,7 +3526,6 @@ def test_sleeping_notify_float16_attributes(test, device):
     def _run_sequence(use_graph: bool):
         model, pipeline, solver, states = _build_f16_scene()
         flags = newton.ModelFlags.BODY_INERTIAL_PROPERTIES
-        ctrl = model.control()
         graph = None
         if use_graph:
             with wp.ScopedCapture(device=device) as cap:
@@ -3253,91 +3535,50 @@ def test_sleeping_notify_float16_attributes(test, device):
         def _notify():
             if graph is not None:
                 wp.capture_launch(graph)
-                wp.synchronize_device(device)
             else:
                 solver.notify_model_changed(flags)
+
+        def _pending_mask(arr, values):
+            # The mask the next step would consume; a step clears it.
+            solver._sleeping.changed.zero_()
+            arr.assign(values)
+            _notify()
+            return solver._sleeping.changed.numpy().copy()
 
         masks = []
         for attr_name in ("h_scalar", "h_vec", "h_mat"):
             arr = getattr(model.user, attr_name)
             base = np.full(arr.numpy().shape, pos_zero, dtype=np.float16)
-            arr.assign(base)
-            _notify()
-            _advance(pipeline, solver, states, ctrl, 400)
-            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
-
-            # +0.0 -> -0.0 must not wake sleepers.
+            edits = {}
+            for tag, value in (("neg_zero", neg_zero), ("nan1", nan1), ("nan2", nan2), ("edit", np.float16(1.5))):
+                edits[tag] = base.copy()
+                edits[tag].reshape(2, -1)[0, 0] = value
+            _pending_mask(arr, base)
+            # +0.0 -> -0.0 and a change of NaN payload must not wake sleepers; a numeric edit wakes only body 0.
+            masks.append((attr_name + "_signed_zero", _pending_mask(arr, edits["neg_zero"]), [0, 0]))
+            _pending_mask(arr, edits["nan1"])
+            masks.append((attr_name + "_nan_payload", _pending_mask(arr, edits["nan2"]), [0, 0]))
+            masks.append((attr_name + "_value_edit", _pending_mask(arr, edits["edit"]), [1, 0]))
+            _pending_mask(arr, base)
             solver._sleeping.changed.zero_()
-            neg = base.copy()
-            neg.reshape(2, -1)[0, 0] = neg_zero
-            arr.assign(neg)
-            _notify()
-            _advance(pipeline, solver, states, ctrl, 1)
-            masks.append(
-                (
-                    attr_name + "_signed_zero",
-                    solver._sleeping.changed.numpy().copy(),
-                    solver._sleeping.art_awake.numpy().copy(),
-                    solver._sleeping.body_awake.numpy().copy(),
-                )
-            )
-            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+        for tag, mask, expected in masks:
+            np.testing.assert_array_equal(mask, expected, err_msg=tag)
 
-            # Distinct NaN payloads must not wake sleepers.
-            n1 = base.copy()
-            n1.reshape(2, -1)[0, 0] = nan1
-            arr.assign(n1)
-            _notify()
-            _advance(pipeline, solver, states, ctrl, 400)
-            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
-
-            solver._sleeping.changed.zero_()
-            n2 = n1.copy()
-            n2.reshape(2, -1)[0, 0] = nan2
-            arr.assign(n2)
-            _notify()
-            _advance(pipeline, solver, states, ctrl, 1)
-            masks.append(
-                (
-                    attr_name + "_nan_payload",
-                    solver._sleeping.changed.numpy().copy(),
-                    solver._sleeping.art_awake.numpy().copy(),
-                    solver._sleeping.body_awake.numpy().copy(),
-                )
-            )
-            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
-
-            # Real numeric change on body 0 must wake only body 0.
-            solver._sleeping.changed.zero_()
-            edited = base.copy()
-            edited.reshape(2, -1)[0, 0] = np.float16(1.5)
-            arr.assign(edited)
-            _notify()
-            _advance(pipeline, solver, states, ctrl, 1)
-            masks.append(
-                (
-                    attr_name + "_value_edit",
-                    solver._sleeping.changed.numpy().copy(),
-                    solver._sleeping.art_awake.numpy().copy(),
-                    solver._sleeping.body_awake.numpy().copy(),
-                )
-            )
-            np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), [1, 0])
-            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0])
-
-            # Restore base value before next attribute.
-            arr.assign(base)
-            _notify()
+        # End to end: the numeric edit wakes only body 0 on the next step.
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+        arr.assign(edits["edit"])
+        _notify()
+        _advance(pipeline, solver, states, model.control(), 1)
+        np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), [1, 0])
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0])
         return masks
 
     eager_masks = _run_sequence(use_graph=False)
     if wp.get_device(device).is_cuda:
         graphed_masks = _run_sequence(use_graph=True)
-        for (e_tag, e_ch, e_art, e_body), (g_tag, g_ch, g_art, g_body) in zip(eager_masks, graphed_masks, strict=True):
+        for (e_tag, e_mask, _), (g_tag, g_mask, _) in zip(eager_masks, graphed_masks, strict=True):
             test.assertEqual(e_tag, g_tag)
-            np.testing.assert_array_equal(g_ch, e_ch, err_msg=f"{e_tag} changed")
-            np.testing.assert_array_equal(g_art, e_art, err_msg=f"{e_tag} art_awake")
-            np.testing.assert_array_equal(g_body, e_body, err_msg=f"{e_tag} body_awake")
+            np.testing.assert_array_equal(g_mask, e_mask, err_msg=e_tag)
 
 
 class TestSteelSleepingGraphNotify(unittest.TestCase):

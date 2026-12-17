@@ -274,6 +274,8 @@ def _sweep(
     v: wp.array[float],
 ):
     w, thread = wp.tid()
+    if counts[w] == 0:
+        return
     lane = thread % 32
     for iteration in range(iterations):
         for color in range(counts[w]):
@@ -582,6 +584,8 @@ def sweep_kernel(lane_steps: int, shared_dofs: int = _SHARED_DOFS):
         v: wp.array[float],
     ):
         w, thread = wp.tid()
+        if counts[w] == 0:
+            return
         lane = thread % 32
         n = world_dofs[w]
         for i in range(thread, n, _THREADS):

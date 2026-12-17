@@ -194,13 +194,7 @@ repository examples spend tuning effort, not a shared solver API.
      - Rigid contacts, structural joints, drives, and limits use the unified
        finite-material compliant ALM formulation. Authored stiffness determines
        physical compliance; :class:`~newton.solvers.SolverVBD` selects the
-       numerical ALM conditioning parameters internally. The legacy AVBD path
-       (``rigid_compliant_alm=False``) and its penalty-ramping and hard/soft
-       controls were removed after their 1.6 deprecation; rigid simulations
-       that relied on them may require stiffness retuning. The
-       ``rigid_avbd_alpha``, ``rigid_avbd_joint_alpha``,
-       ``rigid_avbd_contact_alpha``, and ``rigid_avbd_gamma`` arguments are
-       deprecated; omit them.
+       numerical ALM conditioning parameters internally.
 
        Optional numeric contact warm-starting with
        ``rigid_contact_history=True`` requires
@@ -272,17 +266,17 @@ repository examples spend tuning effort, not a shared solver API.
        ``row_watermark``, ``row_schedule``, ``use_parallel_streams``,
        ``double_buffer``, ``friction_mode``, ``nesterov_momentum``,
        ``velocity_terms_theta``,
-       ``closure_row_basis``.
+       ``closure_row_basis``, ``mass_solve``,
+       ``parallel_tree_ab_factor_max_articulations``, and the sparse direct
+       closure solver's ``closure_direct_*``, ``closure_dd_*``, ``closure_ds_*``,
+       ``closure_sweep_row_offset`` and ``closure_compact_worlds_per_warp``.
      - Experimental. The solve is matrix-free; ``solve_mode`` selects its
        Gauss-Seidel sweep order: ``"serial"`` (the default) sweeps each world's rows
        in order, ``"colored"`` solves the propagation contact rows in parallel
        batches (see below). On CPU both modes run world-serial portable kernels;
        contact torsion, contact compliance, joint friction, the non-default
        ``friction_mode`` values, ``nesterov_momentum`` and sleeping with
-       ``solve_mode="colored"`` require CUDA. The spellings
-       ``solve_mode="matrix_free"`` and ``"split"`` (whose dense
-       Delassus solve was removed) and ``articulated_contact_response="propagation_colored"``
-       are deprecated and map to the new options with a warning.
+       ``solve_mode="colored"`` require CUDA.
        Joint limits are enforced only with ``enable_joint_limits=True`` (off by
        default). Joint friction (:attr:`~newton.Model.joint_friction`, for
        example from MJCF ``frictionloss``) is enforced only with
@@ -304,7 +298,14 @@ repository examples spend tuning effort, not a shared solver API.
        positive value of its two bodies; zero sets no bound, so a contact is
        unbounded when neither body has a positive value. Friction acts through persistent patches by
        default (``friction_anchor_beta``), which hold static loads without creep;
-       ``friction_anchor_beta=0`` selects point friction. A small
+       ``friction_anchor_beta=0`` selects point friction. ``friction_history_compact=True``
+       carries the anchor history as a packed table of the live friction locations instead
+       of a mirror of the whole contact frame: the same results as long as no record is
+       dropped, less memory, and a per-step store that touches only the live records.
+       ``friction_locations_max`` caps that table and ``friction_history_status()`` reports
+       its high-water mark and any records dropped past it; the table is packed in key order,
+       so an overflowing budget drops the highest keys first and the last worlds lose their
+       history before the first. A small
        ``contact_regularization`` (for example ``0.02``) makes the
        normal-force split of redundant contacts unique and helps stacks hold at
        low iteration counts, at the cost of a small resting sag; it requires
@@ -367,12 +368,18 @@ repository examples spend tuning effort, not a shared solver API.
        and springs back rebounds low at large ``dt``.
        ``drive_stiffness_theta=0`` integrates the drive stiffness
        symplectically instead (damping stays implicit), as MuJoCo integrates
-       position actuators; it conserves a modified energy instead of
-       dissipating it, but needs ``w * dt < 2`` with ``w = sqrt(ke / m_eff)``.
-       Intermediate values trade the two: an undamped mode's oscillation
-       envelope decays by ``1 / sqrt(1 + theta * (w * dt)^2)`` per step,
-       values of at least ``0.5`` are unconditionally stable, and values below
-       ``0.5`` need ``w * dt < 2 / sqrt(1 - 2 * theta)``. ``drive_mode="rows"`` solves
+       position actuators, which removes that numerical damping of the
+       stiffness and can improve rebound. For an undamped, unsaturated drive
+       mode of constant ``w = sqrt(ke / m_eff)`` at fixed ``dt``, ``0``
+       conserves a modified energy and needs ``w * dt < 2``. Intermediate
+       values are stable for any ``dt`` at ``0.5`` or more and need
+       ``w * dt < 2 / sqrt(1 - 2 * theta)`` below ``0.5``; while
+       ``w * dt < 2 / (1 - theta)`` they decay the mode's oscillation envelope
+       by ``1 / sqrt(1 + theta * (w * dt)^2)`` per step; above that bound two
+       real eigenvalues set the response, which decays more slowly inside
+       the stability bound and grows outside it. Damping, contacts and effort limits still change the
+       energy, and these bounds do not cover a whole constrained mechanism.
+       ``drive_mode="rows"`` solves
        them as PGS rows together with contacts and limits instead, and each
        driven DOF then uses one row of ``articulation_constraint_max``. By default
        ``articulation_constraint_max`` is sized from the model: the joint rows of the
@@ -386,7 +393,12 @@ repository examples spend tuning effort, not a shared solver API.
        dense, and contacts between different articulations use propagation rows; the
        estimate counts every contact between two articulated bodies, an upper bound
        when a world holds several articulations, and none when
-       ``propagation_same_articulation_rows`` is set. Rows beyond
+       ``propagation_same_articulation_rows`` is set. ``free_body_constraint_max``
+       is sized the same way with the ``"immediate"`` response: three rows (six with
+       free-body rolling and spin friction) per estimated contact between bodies that
+       are free, static or without response DOFs in the busiest world, at most the pipeline's contact
+       capacity, plus the velocity-limit rows, between 512 and 1024 rows. With
+       ``"propagation"`` or without free bodies it stays 512. Rows beyond
        ``articulation_constraint_max`` (articulated bodies),
        ``free_body_constraint_max`` (free bodies) or
        ``propagation_constraint_max`` (propagation rows, see below) per world
@@ -423,7 +435,16 @@ repository examples spend tuning effort, not a shared solver API.
        the eigenbasis of each row group, so a direction the tree cannot move
        the closure along (the normal of a tilted planar loop, an unturned hinge
        normal of a Sarrus linkage) stays an inert row instead of a near copy of
-       a live one; ``"world"`` keeps the rows of earlier releases. On CUDA,
+       a live one; ``"world"`` keeps the rows of earlier releases.
+       ``closure_direct_factor="sparse"`` (experimental, CUDA) instead solves
+       the closures directly each substep with a sparse Cholesky factorization
+       of the regularized closure system, so loops close to that
+       regularization in one solve rather than as far as ``iterations``
+       converge them; ``closure_direct_contacts`` adds the world's contact,
+       joint-limit and mimic rows to it. Large articulations and looped
+       mechanisms can pair it with ``mass_solve="articulated_body"``, which
+       replaces the dense mass-matrix factor by articulated-body recursions
+       whose cost grows linearly with the DOF count. On CUDA,
        branched articulations with up to 128 DOFs—including batches that mix
        multiple articulation sizes or topologies—select sparse mass factors
        automatically from the model's structure when every articulated topology
@@ -434,7 +455,8 @@ repository examples spend tuning effort, not a shared solver API.
        faster or markedly slower); any serial-chain, diagonal, or >128-DOF
        articulation, warm-started contacts
        (``contact_warmstart=True``), a finite ``contact_friction_gap_max``,
-       and shapes with a positive restitution coefficient
+       shapes with a positive restitution coefficient and a world count whose
+       sparse rows would pass 2**31 - 1 elements
        keep the dense factors;
        ``parallel_tree`` traverses independent tree branches in parallel and is
        worth measuring on broad trees such as hands and on articulations with
@@ -447,7 +469,10 @@ repository examples spend tuning effort, not a shared solver API.
        ``reuse_kinematics`` (off by default) carries the kinematics a step
        publishes into the next step on CUDA when none of the restrictions in
        the option's docstring apply (gradients, joint velocity limits, sleeping,
-       the parallel tree); the attribute reports whether it runs, and a
+       the parallel tree, a joint whose parent body belongs to another
+       articulation, a joint listed before its parent body's joint;
+       world-parented joints still carry); the attribute reports whether it
+       runs, and a
        caller that writes joint or body state in place between steps then calls
        ``notify_state_changed`` or ``reset`` with a world mask. The
        experimental ``enable_sleeping`` freezes settled, supported islands of
@@ -521,27 +546,32 @@ repository examples spend tuning effort, not a shared solver API.
        tracked example disables triangle contact with ``enable_tri_contact``.
    * - :class:`~newton.solvers.SolverStyle3D`
      - :class:`~newton.solvers.SolverStyle3D.Config`, including ``iterations``,
-       ``linear_iterations``, ``drag_spring_stiff``, and ``enable_mouse_dragging``.
+       ``linear_iterations``, ``affine_rigidity_ratio``, ``drag_spring_stiff``,
+       and ``enable_mouse_dragging``.
        The public ``solver.config`` object can be edited between steps, and the
        updated values take effect on the next step. Recapture CUDA graphs after
        changing the configuration.
      - Cloth material stiffness is usually authored when calling
        :mod:`newton.solvers.style3d` helper functions. Examples tune
        ``Config.iterations`` and keep interaction-specific drag knobs
-       separate from material stiffness. The original constructor keyword
-       options and solver attribute aliases are deprecated as of Newton 1.8;
-       use ``Config`` and ``solver.config`` instead. Deprecated constructor
-       options cannot be combined with an explicit ``config``.
+       separate from material stiffness. For affine bodies,
+       ``affine_rigidity_ratio`` controls the SO(3) penalty relative to mean
+       directional inertia; it does not set contact stiffness. Rigid contacts
+       use shape material coefficients, while particle-rigid contacts use
+       ``Model.soft_contact_ke``, ``soft_contact_kd``, ``soft_contact_kf``, and
+       ``soft_contact_mu``. See :doc:`/solvers/style3d` for formulas and mixing
+       rules.
    * - :class:`~newton.solvers.SolverKamino`
      - :class:`~newton.solvers.SolverKamino.Config`, including
-       ``sparse_jacobian``, ``sparse_dynamics``, ``use_collision_detector``,
-       ``use_fk_solver``, ``collision_detector``, ``constraints``,
-       ``dynamics``, ``padmm``, ``fk``, ``rotation_correction``, and
-       ``integrator``.
-     - Experimental. Keep tuning guidance conservative and prefer a dedicated
-       Kamino guide for detailed PADMM or closed-loop mechanism tuning.
-       Examples construct and pass a ``Config`` object, often with
-       ``Config.from_model``.
+       ``dynamics_solver`` (``"padmm"``, ``"scc"``, or ``"lox"``),
+       ``sparse_jacobian``, ``sparse_dynamics``, ``use_fk_solver``,
+       ``constraints``, ``dynamics``, ``padmm``, ``scc``, ``lox``, ``fk``,
+       ``rotation_correction``, and ``integrator``.
+     - Experimental. See :doc:`/solvers/kamino` for choosing a dynamics solver,
+       constraint recovery and contact or limit compliance, and backend
+       settings. Select ``dynamics_solver`` when constructing the ``Config`` so
+       dependent defaults initialize consistently. Examples construct and pass
+       a ``Config`` object, often with ``Config.from_model``.
 
 Drive Gain Sanity Checks
 ------------------------

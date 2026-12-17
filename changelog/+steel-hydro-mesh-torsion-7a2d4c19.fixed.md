@@ -1,0 +1,1 @@
+Accept `steel:min_torsional_patch_radius` on hydroelastic mesh, SDF and heightfield shapes in `SolverSteel`. Construction refused them although their hydroelastic contacts measure their own patch; a grasp with mesh pads or a mesh object can now hold twist. Their non-hydroelastic contacts still get no torsion row.

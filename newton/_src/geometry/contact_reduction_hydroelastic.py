@@ -30,7 +30,7 @@ from typing import Any
 
 import warp as wp
 
-from newton._src.geometry.hashtable import hashtable_find_or_insert
+from newton._src.geometry.hashtable import hashtable_find, hashtable_find_or_insert
 
 from .contact_data import ContactData
 from .contact_reduction import (
@@ -1008,6 +1008,7 @@ def create_export_hydroelastic_reduced_contacts_kernel(
     anchor_contact: bool = False,
     moment_matching: bool = False,
     deterministic_sort_keys: bool = False,
+    speculative_patch_stiffness: bool = False,
 ):
     """Create a kernel that exports reduced hydroelastic contacts using a custom writer function.
 
@@ -1039,6 +1040,11 @@ def create_export_hydroelastic_reduced_contacts_kernel(
             reduced and unreduced contacts.
         deterministic_sort_keys: Whether to tag normal-bin and voxel-bin
             exports so deterministic contact sort keys remain unique.
+        speculative_patch_stiffness: Whether a speculative contact of a pair that
+            already has a penetrating contact takes its own face area, instead of
+            ``SPECULATIVE_CONTACT_AREA``, as activation area, and a penetrating contact
+            with zero stiffness takes its face area times the series stiffness (see
+            ``HydroelasticSDF.Config.speculative_stiffness``).
 
     Returns:
         A warp kernel that can be launched to export reduced hydroelastic contacts.
@@ -1277,6 +1283,24 @@ def create_export_hydroelastic_reduced_contacts_kernel(
             gap_b = shape_gap[shape_b_first]
             gap_sum = gap_a + gap_b
 
+            # Whether the pair already penetrates in some normal bin: then its speculative faces join a patch whose
+            # stiffness is area * pressure / depth, and they are activated with their own area so the ring around
+            # the patch is no stiffer than the field it joins. Only penetrating faces register normal-bin entries,
+            # so an entry marks penetration even when its faces carry zero pressure (a grazing face then gets the
+            # face-area fallback below). Decided once per entry that holds speculative faces.
+            pair_penetrating = int(0)
+            if wp.static(speculative_patch_stiffness):
+                has_speculative = int(0)
+                for idx in range(num_exported):
+                    if exported_depths[idx] >= 0.0:
+                        has_speculative = 1
+                if has_speculative != 0:
+                    for nb in range(wp.static(NUM_NORMAL_BINS)):
+                        if pair_penetrating == 0:
+                            pen_entry = hashtable_find(make_contact_key(shape_a_first, shape_b_first, nb), ht_keys)
+                            if pen_entry >= 0:
+                                pair_penetrating = 1
+
             # === Second pass: export contacts ===
             for idx in range(num_exported):
                 contact_id = exported_ids[idx]
@@ -1415,7 +1439,18 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                     # Speculative contacts never inherit penetrating
                     # force/wrench-matching stiffness from a mixed bin.
                     c_stiffness = SPECULATIVE_CONTACT_AREA * k_eff_first
+                    if wp.static(speculative_patch_stiffness):
+                        if pair_penetrating != 0:
+                            c_stiffness = area_i * k_eff_first
                     c_friction_scale = 1.0
+
+                if wp.static(speculative_patch_stiffness):
+                    # A face that only grazes the other shape (nanometres) can carry zero pressure at its
+                    # centroid, which exports zero stiffness: a compliant solver then treats the contact as
+                    # rigid and holds the body at first touch. Give such a face the linear law's tangent
+                    # stiffness, its area times the series stiffness.
+                    if depth < 0.0 and c_stiffness <= 0.0:
+                        c_stiffness = area_i * k_eff_first
 
                 # Transform contact to world space
                 normal_world = wp.transform_vector(transform_b, final_normal)
@@ -1503,12 +1538,16 @@ class HydroelasticReductionConfig:
             and unreduced contacts. Automatically enables ``anchor_contact``.
         hashtable_size_factor: Multiplier applied to the contact buffer capacity
             when allocating the reduction hashtable. Must be positive.
+        speculative_patch_stiffness: Activate speculative contacts of a pair that
+            already has a penetrating contact with their own face area instead of
+            ``SPECULATIVE_CONTACT_AREA``.
     """
 
     normal_matching: bool = True
     anchor_contact: bool = False
     moment_matching: bool = False
     hashtable_size_factor: float = 0.25
+    speculative_patch_stiffness: bool = False
 
 
 class HydroelasticContactReduction:
@@ -1663,6 +1702,7 @@ class HydroelasticContactReduction:
             anchor_contact=config.anchor_contact,
             moment_matching=config.moment_matching,
             deterministic_sort_keys=deterministic,
+            speculative_patch_stiffness=config.speculative_patch_stiffness,
         )
 
     @property
@@ -1920,52 +1960,4 @@ class HydroelasticContactReduction:
             ],
             device=self.device,
             record_tape=False,
-        )
-
-    def reduce_and_export(
-        self,
-        shape_material_k_hydro: wp.array,
-        shape_transform: wp.array,
-        shape_collision_aabb_lower: wp.array,
-        shape_collision_aabb_upper: wp.array,
-        shape_voxel_resolution: wp.array,
-        shape_gap: wp.array,
-        writer_data: Any,
-        grid_size: int,
-        *,
-        shape_material_ke: wp.array[wp.float32] | None = None,
-        shape_material_kd: wp.array[wp.float32] | None = None,
-    ):
-        """Convenience method to reduce and export in one call.
-
-        Combines ``reduce()`` and ``export()`` into a single method call.
-
-        Args:
-            shape_material_k_hydro: Per-shape hydroelastic material stiffness (dtype: float).
-            shape_material_ke: Shape stiffness [N/m], paired with ``shape_material_kd`` for damping.
-            shape_material_kd: Shape damping [N s/m]. Omitting either array generates zero damping.
-            shape_transform: Per-shape world transforms (dtype: wp.transform).
-            shape_collision_aabb_lower: Per-shape local AABB lower bounds (dtype: wp.vec3).
-            shape_collision_aabb_upper: Per-shape local AABB upper bounds (dtype: wp.vec3).
-            shape_voxel_resolution: Per-shape voxel grid resolution (dtype: wp.vec3i).
-            shape_gap: Per-shape contact gap (detection threshold) (dtype: float).
-            writer_data: Data struct for the writer function.
-            grid_size: Number of threads for the kernel launch.
-        """
-        self.reduce(
-            shape_material_k_hydro,
-            shape_transform,
-            shape_collision_aabb_lower,
-            shape_collision_aabb_upper,
-            shape_voxel_resolution,
-            grid_size,
-        )
-        self.export(
-            shape_material_k_hydro,
-            shape_gap,
-            shape_transform,
-            writer_data,
-            grid_size,
-            shape_material_ke=shape_material_ke,
-            shape_material_kd=shape_material_kd,
         )

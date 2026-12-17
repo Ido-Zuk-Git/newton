@@ -12,6 +12,20 @@ shared sliding budget. Normal rows stay independent in both cases. It uses the
 same articulated response and bilateral projection as existing dense rows. All
 state is rebuilt per step; there is no anchor or elastic orientation memory.
 Host grouping precludes graphs and throughput use.
+
+Hydroelastic contacts (positive contact stiffness) measure their own footprint.
+With point friction the hydroelastic contacts of one shape pair, touching or
+separated, form one group whatever their normals, because a curved pressure patch
+is not coplanar and a separated (speculative) contact can carry load; a patch
+region stays one group. Each witness weighs its stiffness times its penetration,
+the force of its piece of the pressure field, and each touching witness weighs 1
+when none penetrates. The group's row turns about the weighted mean normal, and
+its radius is the weighted mean distance of the witnesses from their weighted
+centroid, but not less than the shapes' radius. A bounded spin row matters most
+on such small patches: the contacts' own tangent rows hold twist only through
+lever arms of the patch size, a mode that the Gauss-Seidel sweep converges at
+about the ratio of the body's spin inertia to its mass times the squared patch
+radius.
 """
 
 import warnings
@@ -21,8 +35,9 @@ import numpy as np
 import warp as wp
 
 from ...exceptions import NewtonWarning
-from ...geometry import GeoType
+from ...geometry import GeoType, ShapeFlags
 from ...sim.enums import FRICTION_TORSIONAL_BIT
+from .closure_direct_sweep import rows_assign, rows_numpy
 from .kernels import (
     _CONTACT_END_GAP_SLOP,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -58,6 +73,15 @@ _SUPPORTED_TYPES = (
 )
 
 
+def _torsion_geometry(shape_type, shape_flags):
+    """Return which shapes can hold contact torsion.
+
+    A supported type has a closed-form contact plane. Any hydroelastic shape also qualifies: its hydroelastic
+    contacts measure their footprint, and its other contacts get no torsion row.
+    """
+    return np.isin(shape_type, _SUPPORTED_TYPES) | ((shape_flags & int(ShapeFlags.HYDROELASTIC)) != 0)
+
+
 def configure_contact_torsion(solver):
     """Enable contact torsion when any shape has a positive torsion radius, and validate the radii.
 
@@ -71,17 +95,20 @@ def configure_contact_torsion(solver):
         raise ValueError("steel:min_torsional_patch_radius must be finite and non-negative [m]")
     # Shapes with a positive radius, and those of them with an unsupported type.
     positive = [np.flatnonzero(radii > 0.0)]
-    unsupported = [positive[0][~np.isin(model.shape_type.numpy()[positive[0]], _SUPPORTED_TYPES)]]
+    capable = _torsion_geometry(model.shape_type.numpy(), model.shape_flags.numpy())
+    unsupported = [positive[0][~capable[positive[0]]]]
     variant_radius = model._variant_shape_custom.get("steel:min_torsional_patch_radius")
     if radius_array is not None and variant_radius is not None:
         variant_radii = variant_radius[0].numpy()
-        variant_types = model._variant_shape_geometry["shape_type"].numpy()
+        variant_capable = _torsion_geometry(
+            model._variant_shape_geometry["shape_type"].numpy(), model._variant_shape_geometry["shape_flags"].numpy()
+        )
         for row_starts, offsets, options in model._variant_set_options():
             option_radii = variant_radii[options]
             if not np.all(np.isfinite(option_radii)) or np.any(option_radii < 0.0):
                 raise ValueError("steel:min_torsional_patch_radius must be finite and non-negative [m]")
             option_positive = option_radii > 0.0
-            option_unsupported = option_positive & ~np.isin(variant_types[options], _SUPPORTED_TYPES)
+            option_unsupported = option_positive & ~variant_capable[options]
             positive.append((row_starts[:, None] + np.unique(offsets[option_positive])).ravel())
             unsupported.append((row_starts[:, None] + np.unique(offsets[option_unsupported])).ravel())
     positive = np.concatenate(positive)
@@ -97,7 +124,10 @@ def configure_contact_torsion(solver):
     if enabled:
         unsupported = np.unique(np.concatenate(unsupported)).tolist()
         if unsupported:
-            raise ValueError(f"Contact torsion does not support the geometry of shapes {unsupported}")
+            raise ValueError(
+                f"Contact torsion does not support the geometry of shapes {unsupported}; a mesh, SDF or "
+                "heightfield shape needs ShapeFlags.HYDROELASTIC"
+            )
     solver._contact_torsion_enabled = enabled
     solver._torsion_stats = {}
     if enabled:
@@ -131,6 +161,10 @@ class _Witness:
     gap: float
     anchor: bool
     """Whether this normal row is followed by its own tangent pair."""
+    hydroelastic: bool = False
+    """Whether the contact carries a positive hydroelastic stiffness."""
+    weight: float = 0.0
+    """Stiffness times penetration of a hydroelastic witness [N]; zero otherwise."""
 
 
 def _dot3(a, b):
@@ -166,8 +200,7 @@ def _contact_groups(solver, state, contacts):
     if count == 0:
         return []
     stiffness = contacts.rigid_contact_stiffness
-    if stiffness is not None and np.any(stiffness.numpy()[:count] > 0):
-        raise ValueError("Contact torsion does not support hydroelastic contacts")
+    stiffness = stiffness.numpy()[:count] if stiffness is not None else np.zeros(count, dtype=np.float32)
     paths = solver._contact_path.numpy()[:count]
     slots = solver._contact_slot.numpy()[:count]
     worlds = solver._contact_world.numpy()[:count]
@@ -205,7 +238,9 @@ def _contact_groups(solver, state, contacts):
         if a < 0 or b < 0 or radii is None or max(radii[a], radii[b]) <= 0.0:
             rejected.add(region)
             continue
-        if shape_types[a] not in _SUPPORTED_TYPES or shape_types[b] not in _SUPPORTED_TYPES:
+        hydroelastic = bool(stiffness[c] > 0.0)
+        # A hydroelastic footprint is measured, so its geometry needs no closed-form radius.
+        if not hydroelastic and (shape_types[a] not in _SUPPORTED_TYPES or shape_types[b] not in _SUPPORTED_TYPES):
             rejected.add(region)
             continue
         # Point friction gives every admitted normal its tangent pair. Patches give
@@ -242,18 +277,20 @@ def _contact_groups(solver, state, contacts):
         pa -= margins_a[c] * normals[c]
         pb += margins_b[c] * normals[c]
         gap = float(_dot3(normals[c], pa - pb))
-        if gap > _TOUCH_TOLERANCE and not patches:
+        # A hydroelastic group also holds its separated (speculative) contacts, which can carry load.
+        if gap > _TOUCH_TOLERANCE and not patches and not hydroelastic:
             continue
         admitted += 1
         if admitted > _MAX_GROUP_CONTACTS:
             raise RuntimeError("Contact torsion host grouping capacity exceeded; refusing dropped work")
-        witness = _Witness(world, slot, a, b, ba, bb, normals[c], (pa + pb) * 0.5, gap, anchor)
+        weight = float(np.float32(stiffness[c]) * np.float32(max(-gap, 0.0))) if hydroelastic else 0.0
+        witness = _Witness(world, slot, a, b, ba, bb, normals[c], (pa + pb) * 0.5, gap, anchor, hydroelastic, weight)
         if patches:
             groups.setdefault(region, []).append(witness)
             continue
         clusters = groups.setdefault((world, a, b, ba, bb), [])
         for cluster in clusters:
-            if all(
+            if (witness.hydroelastic and cluster[0].hydroelastic) or all(
                 _dot3(witness.normal, other.normal) >= _NORMAL_COSINE
                 and abs(_dot3(witness.normal, witness.point - other.point)) <= _TOUCH_TOLERANCE
                 for other in cluster
@@ -272,6 +309,44 @@ def _contact_groups(solver, state, contacts):
         if any(int(parents[witness.world, witness.slot]) not in members for witness in group):
             raise RuntimeError("Persistent friction patch load ring does not match its contact torsion group")
     return regions
+
+
+def _footprint_weights(group):
+    """Return the footprint weight of each witness of a group.
+
+    A hydroelastic witness weighs its stiffness times its penetration. When no witness penetrates, each touching
+    hydroelastic witness weighs 1.
+    """
+    weights = [np.float32(witness.weight) for witness in group]
+    if any(weight > 0.0 for weight in weights):
+        return weights
+    return [np.float32(witness.hydroelastic and witness.gap <= _TOUCH_TOLERANCE) for witness in group]
+
+
+def _hydroelastic_footprint(group):
+    """Return the weighted mean normal and radius of a group's hydroelastic witnesses, or None without one.
+
+    Sums run in float32 in member order, as the device preparation runs them.
+    """
+    weights = _footprint_weights(group)
+    total = np.float32(0.0)
+    normal = np.zeros(3, dtype=np.float32)
+    center = np.zeros(3, dtype=np.float32)
+    for witness, weight in zip(group, weights, strict=True):
+        total = np.float32(total + weight)
+        normal = (normal + weight * witness.normal.astype(np.float32)).astype(np.float32)
+        center = (center + weight * witness.point.astype(np.float32)).astype(np.float32)
+    length = np.float32(np.sqrt(np.float32(_dot3(normal, normal))))
+    if total <= 0.0 or length <= 0.0:
+        return None
+    normal = (normal / length).astype(np.float32)
+    center = (center / total).astype(np.float32)
+    spread = np.float32(0.0)
+    for witness, weight in zip(group, weights, strict=True):
+        offset = (witness.point.astype(np.float32) - center).astype(np.float32)
+        offset = (offset - _dot3(normal, offset) * normal).astype(np.float32)
+        spread = np.float32(spread + weight * np.float32(np.sqrt(_dot3(offset, offset))))
+    return normal, float(np.float32(spread / total))
 
 
 def _group_budget(solver, group, row_mu):
@@ -397,7 +472,8 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
         key: getattr(solver, f"_{key}").numpy()
         for key in ("row_type", "row_parent", "row_mu", "phi", "target_velocity", "row_rebound_velocity")
     }
-    jacobians = {size: array.numpy() for size, array in solver._J_by_size.items()}
+    # Through the row helpers: the direct solve's row offset stores J as views that skip aliased leading rows.
+    jacobians = {size: rows_numpy(array) for size, array in solver._J_by_size.items()}
     body_joint = solver._body_to_joint.numpy()
     body_art = solver._body_to_articulation.numpy()
     ancestor = solver.model.joint_ancestor.numpy()
@@ -410,6 +486,7 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
     body_velocities = augmented_state._body_v_s.numpy()
     shape_radius = solver._contact_torsion_shape_radius.numpy()
     row_radius = solver._torsion_row_radius.numpy()
+    row_axis = solver._torsion_row_axis.numpy()
     requested = count.copy()
     for group in groups:
         world = group[0].world
@@ -432,10 +509,15 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
         fields["row_mu"][world, row] = coefficient
         # A patch can span shape pairs; it takes the largest radius, as one pair takes the larger of its two.
         radius = float(max(max(shape_radius[w.shape_a], shape_radius[w.shape_b]) for w in group))
+        normal = lead.normal
+        footprint = _hydroelastic_footprint(group)
+        if footprint is not None:
+            normal = footprint[0]
+            radius = max(radius, footprint[1])
         row_radius[world, row] = radius
+        row_axis[world, row] = normal
         for witness in group:
             membership[world, witness.slot] = row
-        normal = lead.normal
         for body, sign in ((lead.body_a, 1.0), (lead.body_b, -1.0)):
             if body < 0:
                 continue
@@ -474,8 +556,9 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
     for name, values in fields.items():
         getattr(solver, f"_{name}").assign(values)
     solver._torsion_row_radius.assign(row_radius)
+    solver._torsion_row_axis.assign(row_axis)
     for size, values in jacobians.items():
-        solver._J_by_size[size].assign(values)
+        rows_assign(solver._J_by_size[size], values)
     solver._constraint_count.assign(count)
     solver._contact_torsion_group.assign(membership)
 
@@ -556,12 +639,18 @@ def torque_links_source(max_constraints, *, global_lists=False):
 """
 
 
-def torque_sweep_source(dofs, *, linked=False):
+def torque_sweep_source(dofs, *, linked=False, worlds_per_warp=1):
     """Return the coupled residual-budget angular solve inside each PGS sweep.
 
     ``linked`` walks the lists of :func:`torque_links_source`; otherwise every dense row is scanned
     for torsion rows and their members, in the same ascending order.
+
+    ``worlds_per_warp`` ``G > 1`` writes the pass for one world on ``32 / G`` lanes of the packed general sweep: lane
+    element ``k`` adds to partial ``k % G`` of the spin row's ``J v``, and ``fold`` (from the packed sweep's prologue)
+    combines the partials in the one-world butterfly's order, so the sum is bitwise that of 32 lanes.
     """
+    G = int(worlds_per_warp)
+    L = 32 // G
     if linked:
         torsion_rows = "for (int spin = torsion_head; spin >= 0; spin = torsion_next[spin]) {"
         members = "for (int n = torsion_first[spin]; n >= 0; n = torsion_next[n]) {"
@@ -574,7 +663,7 @@ def torque_sweep_source(dofs, *, linked=False):
                         world_torsion_group.data[off_dense + n] != spin"""
     first_skip = f"if ({non_member}) continue;" if non_member else ""
     rescale_skip = f"{non_member} ||" if non_member else ""
-    lanes = [f"lane + {k * 32}" if k else "lane" for k in range((dofs + 31) // 32)]
+    lanes = [f"lane + {k * L}" if k else "lane" for k in range((dofs + L - 1) // L)]
     # The spin row's own loads do not depend on the member walk, so they are issued before it.
     row_loads = "\n".join(
         f"""                float spin_J_{k} = {d} < {dofs} ? J_world.data[jy_world_base + spin * {dofs} + {d}] : 0.0f;
@@ -582,8 +671,12 @@ def torque_sweep_source(dofs, *, linked=False):
         for k, d in enumerate(lanes)
     )
     spin_dot = "\n".join(
-        f"                if ({d} < {dofs}) dot += spin_J_{k} * s_v[{d}];" for k, d in enumerate(lanes)
+        f"                if ({d} < {dofs}) dot{f'_{k % G}' if k % G else ''} += spin_J_{k} * s_v[{d}];"
+        for k, d in enumerate(lanes)
     )
+    dot_partials = ["dot"] + [f"dot_{j}" for j in range(1, G)]
+    dot_declaration = ", ".join(f"{name} = 0.0f" for name in dot_partials)
+    dot_sum = f"fold({', '.join(dot_partials)})" if G > 1 else "dot"
     spin_update = "\n".join(
         f"                    if ({d} < {dofs}) s_v[{d}] += spin_Y_{k} * delta;" for k, d in enumerate(lanes)
     )
@@ -643,7 +736,7 @@ def torque_sweep_source(dofs, *, linked=False):
                                 s_lam_dense[n + 1] = t1;
                                 s_lam_dense[n + 2] = t2;
                             }}
-                            for (int d = lane; d < {dofs}; d += 32) {{
+                            for (int d = lane; d < {dofs}; d += {L}) {{
                                 s_v[d] += Y_world.data[jy_world_base + (n + 1) * {dofs} + d] * delta1
                                     + Y_world.data[jy_world_base + (n + 2) * {dofs} + d] * delta2;
                             }}
@@ -654,9 +747,9 @@ def torque_sweep_source(dofs, *, linked=False):
                 }}
                 float bound = radius * fmaxf(normal_budget - sliding_used, 0.0f);
                 if (spin_group == {_TORSION_SPIN_RETIRED}) bound = 0.0f;
-                float dot = 0.0f;
+                float {dot_declaration};
 {spin_dot}
-                float residual = warp_sum(dot) + spin_rhs;
+                float residual = warp_sum({dot_sum}) + spin_rhs;
                 float old = s_lam_dense[spin];
                 float diagonal = spin_diag;
                 float trial = diagonal > 0.0f ? old - omega * residual / diagonal : 0.0f;
