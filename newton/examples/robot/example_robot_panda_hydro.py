@@ -108,6 +108,8 @@ class Example:
         )
 
         builder = newton.ModelBuilder()
+        if self.solver_type == "steel":
+            newton.solvers.SolverSteel.register_custom_attributes(builder)
         # URDF mesh colliders are imported as plain meshes; keep hydroelastic disabled
         # for import-time shapes unless they provide explicit mesh.sdf payloads.
         builder.default_shape_cfg = shape_cfg
@@ -252,8 +254,19 @@ class Example:
                 wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), np.pi / 2),
             )
             self.object_body_local = builder.add_body(xform=object_xform, label="object")
+            pen_cfg, pen_attributes = shape_cfg_primitives, None
+            if self.solver_type == "steel":
+                # Each pad touches the pen on a patch about 1 mm wide. Steel's point friction holds the twist of
+                # such a patch only after hundreds of iterations, so give each pad a spin row (contact torsion),
+                # whose radius the hydroelastic contacts measure; this sets only its lower bound.
+                pen_cfg = replace(pen_cfg, friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL)
+                pen_attributes = {"steel:min_torsional_patch_radius": 1.0e-4}
             builder.add_shape_capsule(
-                body=self.object_body_local, radius=radius, half_height=length / 2, cfg=shape_cfg_primitives
+                body=self.object_body_local,
+                radius=radius,
+                half_height=length / 2,
+                cfg=pen_cfg,
+                custom_attributes=pen_attributes,
             )
             self.grasping_offset = [-0.03, 0.0, 0.13]
             self.place_offset = 0.01
@@ -335,8 +348,12 @@ class Example:
                 friction_anchor_beta=0.0,
                 enable_restitution=False,
                 iterations=args.pgs_iterations,
+                contact_torsion_device=True,
                 articulation_constraint_max=1536,
                 free_body_constraint_max=1024,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN
+                if self.deterministic_solver
+                else wp.DeterministicMode.NOT_GUARANTEED,
             )
         else:
             # Create MuJoCo solver with Newton contacts
@@ -637,8 +654,8 @@ class Example:
             action=argparse.BooleanOptionalAction,
             default=False,
             help=(
-                "Additionally make the solver bit-exact. Separate from --deterministic because "
-                "it instruments every atomic scatter in the solver and costs ~7x step time, "
+                "Additionally make the solver (MuJoCo or Steel) bit-exact. Separate from --deterministic "
+                "because it can cost much more step time (~7x for MuJoCo), "
                 "while contact ordering is what varies between runs."
             ),
         )

@@ -418,10 +418,10 @@ class SensorHydroelasticTactile:
       For these two, :meth:`update` reads ``com`` from the state the step wrote, so
       ``state`` is then required.
     - :class:`~newton.solvers.SolverSteel` writes a pure couple (zero, or the rolling
-      and spin friction couple of free-body contacts) with the force acting at the
-      contact point. The sensor takes ``tau + (p - origin) x f``, with ``p`` the
-      midpoint of the two effective surface points at the collision pose, as in
-      :class:`~newton.sensors.SensorContact`.
+      and spin friction couple of free-body contacts, or the contact-torsion friction
+      couple) with the force acting at the contact point. The sensor takes
+      ``tau + (p - origin) x f``, with ``p`` the midpoint of the two effective surface
+      points at the collision pose, as in :class:`~newton.sensors.SensorContact`.
 
     For SolverVBD and SolverXPBD on a moving body, the force then acts at the contact
     point where the step left the body, and the image shows the collision pose. When

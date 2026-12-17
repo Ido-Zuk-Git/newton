@@ -463,6 +463,93 @@ def test_pressure_face_buffer_size(test, device):
             build(output_pressure_faces=True, pressure_face_buffer_fraction=bad)
 
 
+def test_pinch_images_carry_the_spin_couple(test, device):
+    """Two pads pinch a rod off its centre of mass; the pads' normal torques together hold its twist m g d.
+
+    The rod's weight twists it about the grasp axis. Steel holds that twist with contact-torsion spin rows, so
+    the images show it only if ``CONTACT_F`` carries the rows' couple.
+    """
+    mass, offset, grip, dt = 0.05, 0.02, 5.0, 1.0 / 240.0
+    cfg = newton.ModelBuilder.ShapeConfig(
+        density=0.0,
+        mu=0.5,
+        kh=1.0e9,
+        gap=0.002,
+        margin=0.0,
+        is_hydroelastic=True,
+        sdf_max_resolution=64,
+        sdf_narrow_band_range=(-0.01, 0.01),
+        sdf_padding=0.005,
+        friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL,
+    )
+    with wp.ScopedDevice(device):
+        b = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b)
+        pads = []
+        for side in (1.0, -1.0):
+            pose = wp.transform((side * 0.0151, 0.0, 0.0), wp.quat_identity())
+            link = b.add_link(xform=pose, mass=0.1, inertia=wp.mat33(np.eye(3) * 1.0e-5))
+            pads.append(
+                b.add_shape_box(
+                    link,
+                    hx=0.005,
+                    hy=0.015,
+                    hz=0.015,
+                    cfg=cfg,
+                    custom_attributes={"steel:min_torsional_patch_radius": 1.0e-4},
+                )
+            )
+            b.add_articulation([b.add_joint_prismatic(parent=-1, child=link, parent_xform=pose, axis=(1.0, 0.0, 0.0))])
+        # The rod lies along y: a 10 mm radius capsule with an 80 mm cylinder.
+        inertia = np.diag([mass * (3.0e-4 + 0.08**2) / 12.0, 0.5 * mass * 1.0e-4, mass * (3.0e-4 + 0.08**2) / 12.0])
+        rod = b.add_body(
+            xform=wp.transform((0.0, -offset, 0.0), wp.quat_identity()), mass=mass, inertia=wp.mat33(inertia)
+        )
+        b.add_shape_capsule(
+            rod,
+            xform=wp.transform((0.0, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -0.5 * math.pi)),
+            radius=0.01,
+            half_height=0.04,
+            cfg=cfg,
+            custom_attributes={"steel:min_torsional_patch_radius": 1.0e-4},
+        )
+        model = b.finalize()
+        pipeline = newton.CollisionPipeline(
+            model, sdf_hydroelastic_config=HydroelasticSDF.Config(output_pressure_faces=True)
+        )
+        contacts = pipeline.contacts()
+        solver = SolverSteel(
+            model,
+            contact_compliance=True,
+            friction_anchor_beta=0.0,
+            enable_restitution=False,
+            iterations=16,
+            contact_torsion_device=True,
+            articulation_constraint_max=1536,
+            free_body_constraint_max=1536,
+        )
+        turn_z = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * math.pi)
+        image = [(-0.005, 0.0, 0.0, *wp.quat_inverse(turn_z)), (0.005, 0.0, 0.0, *turn_z)]
+        sensor = SensorHydroelasticTactile(
+            model, pipeline, pads, image_xform=np.array(image, np.float32), resolution=(48, 48), extent=(0.03, 0.03)
+        )
+        observables = solver.observables(kinds=sensor.solver_observable_kinds, contacts=contacts)
+        s0, s1, control = model.state(), model.state(), model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
+        control.joint_f.assign(np.array([-grip, grip, 0, 0, 0, 0, 0, 0], np.float32))
+        torques = []
+        for step in range(240):
+            pipeline.collide(s0, contacts)
+            solver.step(s0, s1, control, contacts, dt, observables=observables)
+            sensor.update(s1, contacts, observables=observables)
+            s0, s1 = s1, s0
+            if step >= 180:
+                torques.append(np.abs(sensor.counterpart_normal_torque.numpy().sum(axis=1)).sum())
+        rod_z = float(s0.body_q.numpy()[rod, 2])
+    test.assertGreater(rod_z, -0.001, "The pads must hold the rod")
+    test.assertAlmostEqual(float(np.mean(torques)) / (mass * 9.81 * offset), 1.0, delta=0.05)
+
+
 def test_image_frame_is_the_collision_pose(test, device):
     """A pad sliding under a fixed sphere: the image uses the collision pose, whatever state update() gets."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -714,6 +801,12 @@ for _fn in (test_contact_torque_convention_of_a_second_solver, test_moving_body_
     add_function_test(
         TestSensorHydroelasticTactile, _fn.__name__, _fn, devices=devices, requires=("mujoco", "mujoco_warp")
     )
+add_function_test(
+    TestSensorHydroelasticTactile,
+    "test_pinch_images_carry_the_spin_couple",
+    test_pinch_images_carry_the_spin_couple,
+    devices=get_selected_cuda_test_devices(),
+)
 for _fn in (
     test_pressure_face_buffer_size,
     test_torque_of_a_pressure_spot_narrower_than_a_pixel,
