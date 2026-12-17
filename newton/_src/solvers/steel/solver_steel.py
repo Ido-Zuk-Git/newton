@@ -6898,7 +6898,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         finite = (np.abs(lower) < MAXVAL) | (np.abs(upper) < MAXVAL)
         limited = int(np.count_nonzero(limit_dof & finite))
         # A root DISTANCE joint holds its anchor-distance bounds on its first DOF, as the limit rows read them.
-        distance = np.flatnonzero((joint_type == int(JointType.DISTANCE)) & simulated & (model.joint_parent.numpy() < 0))
+        distance = np.flatnonzero(
+            (joint_type == int(JointType.DISTANCE)) & simulated & (model.joint_parent.numpy() < 0)
+        )
         distance = distance[distance == model.articulation_start.numpy()[joint_articulation[distance]]]
         first = dof_start[distance]
         bounded = ((lower[first] > 0.0) & (lower[first] < MAXVAL)) | ((upper[first] >= 0.0) & (upper[first] < MAXVAL))
@@ -7998,7 +8000,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._row_cursor,
                     ],
                     device=model.device,
-                    block_dim=self._serial_block_dim(self._n_arts_by_size[size]),
                 )
 
             self._reserve_rows(self._connect_world_index, self._slot_counter, launch_connect, ordered=True)
