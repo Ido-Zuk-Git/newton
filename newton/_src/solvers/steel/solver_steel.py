@@ -12836,6 +12836,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Run the stages of :meth:`step` after its input checks."""
         if self._vmm_closed:
             raise RuntimeError("Cannot step a closed SolverSteel.")
+        if contacts is not None and contacts._vmm_enabled:
+            if contacts._vmm_closed or contacts._vmm_tearing_down:
+                raise RuntimeError("Cannot step SolverSteel with a closed or tearing-down VMM Contacts buffer.")
+            if self._contact_torsion_enabled and not self._contact_torsion_device:
+                raise ValueError(
+                    "VMM Contacts buffers are not supported with host contact_torsion_device=False; "
+                    "enable contact_torsion_device=True or use dense Contacts."
+                )
         fp_vmm_enabled = self._friction_patches is not None and self._friction_patches._vmm_enabled
         fp_vmm_partial = fp_vmm_enabled and self._friction_patches._active_capacity < self._friction_patches.capacity
         capturing = (
