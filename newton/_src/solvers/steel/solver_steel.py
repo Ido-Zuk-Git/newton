@@ -3017,7 +3017,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``solver._L_by_size`` (positive Cholesky factors) and ``solver._v_hat`` may
                 be modified in prepare. Read ``solver._v_out`` in finish. All other solver,
                 state and augmented arrays are borrowed, read-only and valid only during
-                the call. Requires fresh dense factors and no loop closures,
+                the call. Requires fresh dense factors and no kinematic DOFs, loop closures,
                 pre-elimination or subsequent velocity passes. For sleeping, implement
                 ``mark_awake(solver, mask)`` to flag every articulation with an incoming
                 load in a cleared int32 array before island selection. Propagation
@@ -4689,6 +4689,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             if not all(callable(getattr(response_provider, name, None)) for name in ("prepare", "finish")):
                 raise TypeError("response_provider must implement prepare and finish")
             for condition, option in (
+                # Providers address raw joint velocities. Prescribed roots can be
+                # omitted from the factored response, invalidating that indexing.
+                (np.any(self._kinematic_dof_mask_host), "kinematic DOFs"),
                 (self._ivt_buffers is not None, "implicit velocity terms"),
                 (self._enable_bilateral_preelimination, "bilateral pre-elimination"),
                 (self._velocity_iterations, "velocity iterations"),

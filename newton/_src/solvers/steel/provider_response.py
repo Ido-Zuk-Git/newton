@@ -126,7 +126,7 @@ class ProviderPropagation:
     def __init__(self, solver):
         m = solver.model
         self.counts = wp.zeros(m.articulation_count, dtype=int, device=m.device)
-        self.W = wp.empty((m.body_count, 6, max(solver._size_groups)), dtype=float, device=m.device)
+        self.W = wp.empty((m.body_count, 6, max(solver._size_groups, default=1)), dtype=float, device=m.device)
         self.Y = wp.empty_like(self.W)
 
     def project(self, s, aug):

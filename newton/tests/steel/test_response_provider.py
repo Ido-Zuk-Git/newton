@@ -4,6 +4,7 @@
 """Synthetic response providers for generalized velocities."""
 
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 import warp as wp
@@ -84,6 +85,23 @@ class TestResponseProvider(unittest.TestCase):
         np.testing.assert_allclose(L @ L.T @ dv, [-0.30, 0.0], atol=2e-5)
         np.testing.assert_allclose(out.joint_qd.numpy(), [0.10, 0.15], atol=2e-5)
         self.assertEqual(provider.calls, ["prepare", "finish"])
+
+    def test_empty_propagation_workspace(self):
+        from newton._src.solvers.steel.provider_response import ProviderPropagation
+
+        model = newton.ModelBuilder().finalize(device=wp.get_device())
+        workspace = ProviderPropagation(SimpleNamespace(model=model, _size_groups={}))
+        self.assertEqual(workspace.W.shape, (0, 6, 1))
+        self.assertEqual(workspace.Y.shape, workspace.W.shape)
+
+    def test_kinematic_root_with_dynamic_neighbor(self):
+        builder = newton.ModelBuilder()
+        for prescribed in (True, False):
+            builder.add_shape_sphere(builder.add_body(is_kinematic=prescribed), radius=0.1)
+        model = builder.finalize(device=wp.get_device())
+        SolverSteel(model)
+        with self.assertRaisesRegex(ValueError, "kinematic DOFs"):
+            SolverSteel(model, response_provider=_Impulse(model))
 
     def test_incompatible_passes(self):
         b = newton.ModelBuilder()
