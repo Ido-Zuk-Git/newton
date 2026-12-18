@@ -1740,9 +1740,7 @@ def _ranges(adr: np.ndarray, num: np.ndarray, items: np.ndarray) -> tuple[np.nda
     return owner, first + np.arange(owner.size, dtype=np.int64)
 
 
-def spatial_tendon_body_mask(
-    model, body_articulation: np.ndarray, articulation_dof_count: np.ndarray
-) -> np.ndarray:
+def spatial_tendon_body_mask(model, body_articulation: np.ndarray, articulation_dof_count: np.ndarray) -> np.ndarray:
     """Mark the moving bodies of the spatial tendons Steel enforces.
 
     A tendon is enforced when its moving bodies (dynamic, in an articulation with DOFs) all belong to one
@@ -1776,6 +1774,7 @@ def spatial_tendon_body_mask(
     mark = moving & enforced[owner]
     mask[body[mark]] = True
     return mask
+
 
 class TendonPlan:
     """Static per-tendon tables for the tendon row family (host validation, device lookup arrays)."""

@@ -356,6 +356,7 @@ from .tendon import (
     TENDON_ROW_FRICTION,
     TendonPlan,
     accumulate_tendon_mass_terms_for_size,
+    allocate_tendon_free_root_velocity_limit_slots,
     allocate_tendon_slots,
     apply_tendon_mass_inverse_for_size,
     apply_tendon_mass_terms_for_size,
@@ -365,10 +366,9 @@ from .tendon import (
     gate_tendon_limit_rows,
     gather_tendon_forces,
     invert_tendon_mass_factor_for_size,
+    populate_tendon_free_root_velocity_limit_rows_for_size,
     populate_tendon_rows_for_size,
     project_tendon_link_impulses_for_size,
-    allocate_tendon_free_root_velocity_limit_slots,
-    populate_tendon_free_root_velocity_limit_rows_for_size,
     spatial_tendon_body_mask,
 )
 
