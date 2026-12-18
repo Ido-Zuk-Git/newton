@@ -36,9 +36,11 @@ from .differentiable_implicit import (
     _solve_transposed,
     _solve_transposed_tiled,
     pair_first_row,
+    pair_sticks,
     regularized_compliance,
     spin_bound,
     spin_slide_entry,
+    spin_sticks,
 )
 from .friction import friction_pair_candidate
 from .kernels import (
@@ -350,7 +352,16 @@ def mf_classify_and_compact(
                 t1 = lam[world, sib]
                 rho = wp.sqrt(t0 * t0 + t1 * t1)
                 if radius > 0.0 and load > 0.0:
-                    if rho < radius * (1.0 - slide_tolerance):
+                    if pair_sticks(
+                        t0,
+                        t1,
+                        w[world, i],
+                        w[world, sib],
+                        diag_raw[world, i],
+                        diag_raw[world, sib],
+                        radius,
+                        slide_tolerance,
+                    ):
                         row_class[world, i] = ROW_STICK
                         row_class[world, sib] = ROW_STICK
                     else:
@@ -366,7 +377,7 @@ def mf_classify_and_compact(
             bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
             tau = lam[world, i]
             if bound > 0.0 and diag_raw[world, i] > 0.0:
-                if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                if spin_sticks(tau, w[world, i], diag_raw[world, i], bound, slide_tolerance):
                     row_class[world, i] = ROW_SPIN_STICK
                 else:
                     row_class[world, i] = ROW_SPIN_SLIDE
@@ -374,7 +385,7 @@ def mf_classify_and_compact(
             bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
             tau = lam[world, i]
             if bound > 0.0 and diag_raw[world, i] > 0.0:
-                if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                if spin_sticks(tau, w[world, i], diag_raw[world, i], bound, slide_tolerance):
                     row_class[world, i] = ROW_SPIN_STICK
                 else:
                     row_class[world, i] = ROW_SPIN_SLIDE
@@ -458,7 +469,16 @@ def mf_classify_rows(
             t1 = lam[world, sib]
             rho = wp.sqrt(t0 * t0 + t1 * t1)
             if radius > 0.0 and load > 0.0:
-                if rho < radius * (1.0 - slide_tolerance):
+                if pair_sticks(
+                    t0,
+                    t1,
+                    w[world, first],
+                    w[world, sib],
+                    diag_raw[world, first],
+                    diag_raw[world, sib],
+                    radius,
+                    slide_tolerance,
+                ):
                     cls = ROW_STICK
                 else:
                     if i == first:
@@ -475,7 +495,7 @@ def mf_classify_rows(
         bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
         tau = lam[world, i]
         if bound > 0.0 and diag_raw[world, i] > 0.0:
-            if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+            if spin_sticks(tau, w[world, i], diag_raw[world, i], bound, slide_tolerance):
                 cls = ROW_SPIN_STICK
             else:
                 cls = ROW_SPIN_SLIDE
@@ -483,7 +503,7 @@ def mf_classify_rows(
         bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
         tau = lam[world, i]
         if bound > 0.0 and diag_raw[world, i] > 0.0:
-            if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+            if spin_sticks(tau, w[world, i], diag_raw[world, i], bound, slide_tolerance):
                 cls = ROW_SPIN_STICK
             else:
                 cls = ROW_SPIN_SLIDE

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import unittest
 import warnings
 
@@ -12,6 +13,7 @@ from newton.solvers import SolverSteel, steel
 from newton.tests.steel.test_differentiable import (
     _CONTACT_OPTIONS,
     _DT,
+    _PRODUCTION_PROFILE,
     _build_box_chain_on_plane,
     _build_chain,
     _build_slider_on_plane,
@@ -528,6 +530,114 @@ def test_patch_grasp_gradient_matches_finite_difference(test, device):
             test.assertTrue(np.all(cosines > floor), cosines)
 
 
+def _build_cable_on_ground(device, links):
+    """Capsule links on driven 3-axis angular D6 joints lying on the ground, the first held by a driven linear D6."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    SolverSteel.register_custom_attributes(builder)
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.6, restitution=0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.6, restitution=0.0, density=1500.0)
+    segment, radius = 0.05, 0.01
+    z = radius + 0.0003
+    z_to_x = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * np.pi)
+    axis = newton.ModelBuilder.JointDofConfig
+    bodies, joints = [], []
+    for i in range(links):
+        body = builder.add_link(xform=wp.transform(wp.vec3(i * segment, 0.0, z), wp.quat_identity()))
+        builder.add_shape_capsule(
+            body, xform=wp.transform(wp.vec3(), z_to_x), radius=radius, half_height=0.5 * segment - radius, cfg=cfg
+        )
+        if i == 0:
+            hold = [axis(axis=a, target_ke=2000.0, target_kd=80.0, armature=0.01) for a in (0, 1, 2)]
+            parent_xform = wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity())
+            joints.append(builder.add_joint_d6(-1, body, linear_axes=hold, parent_xform=parent_xform))
+        else:
+            bend = [axis(axis=a, target_ke=0.4, target_kd=0.004, armature=1.0e-4) for a in (0, 1, 2)]
+            joints.append(
+                builder.add_joint_d6(
+                    bodies[-1],
+                    body,
+                    angular_axes=bend,
+                    parent_xform=wp.transform(wp.vec3(0.5 * segment, 0.0, 0.0), wp.quat_identity()),
+                    child_xform=wp.transform(wp.vec3(-0.5 * segment, 0.0, 0.0), wp.quat_identity()),
+                )
+            )
+        bodies.append(body)
+    builder.add_articulation(joints)
+    return builder.finalize(device=device, requires_grad=True)
+
+
+def test_patch_cable_slip_gradient_matches_finite_difference(test, device):
+    """A cable dragged over the ground, its pooled patch loads still moving between rows after 128 sweeps.
+
+    A pair projected before its region's later normal row ends the sweep inside its disk while it slips.
+    """
+    links, settle, dt = 4, 24, 1.0 / 240.0
+    options = {
+        k: v
+        for k, v in _PRODUCTION_PROFILE.items()
+        if k not in ("free_rigid_rolling_friction", "free_rigid_torsional_friction")
+    }
+    options["iterations"] = 128
+
+    def rollout(model, solver, qd_offset=None, tape=None):
+        pipeline = newton.CollisionPipeline(
+            model,
+            rigid_contact_max=256,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            contact_matching="sticky",
+            reduce_contacts=False,
+        )
+        states = [model.state(requires_grad=model.requires_grad) for _ in range(settle + 2)]
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        settling, control = model.control(), model.control()
+        target = control.joint_target_q.numpy()
+        target[0] += 0.01
+        control.joint_target_q.assign(target)
+        for k in range(settle + 1):
+            if k == settle and qd_offset is not None:
+                states[k].joint_qd.assign(states[k].joint_qd.numpy() + qd_offset)
+                newton.eval_fk(model, states[k].joint_q, states[k].joint_qd, states[k])
+            contacts = pipeline.contacts()
+            pipeline.collide(states[k], contacts)
+            with tape if (tape is not None and k == settle) else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], control if k == settle else settling, contacts, dt)
+        return states
+
+    def make(model):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            # Refined: the damping alone moves this cable's normal-load gradient by more than the tolerance.
+            dopts = steel.DifferentiableOptions(implicit_refinement=2)
+            return SolverSteel(model, differentiable=True, differentiable_options=dopts, **options)
+
+    model = _build_cable_on_ground(device, links)
+    rng = np.random.default_rng(7)
+    wq = rng.normal(size=model.joint_coord_count)
+    wqd = rng.normal(size=model.joint_dof_count)
+    tape = wp.Tape()
+    states = rollout(model, make(model), tape=tape)
+    tape.backward(
+        grads={
+            states[-1].joint_q: wp.array(wq.astype(np.float32), dtype=float, device=device),
+            states[-1].joint_qd: wp.array(wqd.astype(np.float32), dtype=float, device=device),
+        }
+    )
+    gradient = states[settle].joint_qd.grad.numpy().astype(np.float64)
+
+    def loss(offset):
+        # Untaped, the differentiable solver runs the default step.
+        reference = _build_cable_on_ground(device, links)
+        final = rollout(reference, make(reference), qd_offset=offset.astype(np.float32))[-1]
+        return float(wq @ final.joint_q.numpy() + wqd @ final.joint_qd.numpy())
+
+    eps = 1.0e-4
+    for _ in range(2):
+        direction = rng.normal(size=gradient.shape[0])
+        direction /= np.linalg.norm(direction)
+        fd = (loss(eps * direction) - loss(-eps * direction)) / (2.0 * eps)
+        test.assertLess(abs(gradient @ direction - fd), 0.02 * max(abs(fd), 1.0), (gradient @ direction, fd))
+
+
 class TestSteelDifferentiableImplicit(unittest.TestCase):
     pass
 
@@ -544,6 +654,7 @@ for _device in get_test_devices():
         test_patch_friction_gradient_matches_finite_difference,
         test_patch_anchor_birth_gradient_matches_finite_difference,
         test_patch_grasp_gradient_matches_finite_difference,
+        test_patch_cable_slip_gradient_matches_finite_difference,
     ):
         add_function_test(TestSteelDifferentiableImplicit, _test.__name__, _test, devices=[_device])
 

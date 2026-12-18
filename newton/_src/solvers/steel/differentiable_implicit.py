@@ -139,6 +139,41 @@ def spin_slide_entry(
 
 
 @wp.func
+def pair_sticks(
+    t0: float, t1: float, w0: float, w1: float, c0: float, c1: float, radius: float, slide_tolerance: float
+) -> bool:
+    """Whether a friction pair's Jacobi trial ``lambda_t - w_t / C_tt`` stays inside its disc.
+
+    The trial, not ``|lambda_t|``, carries the slip of a pair whose load moved after its projection. A zero impulse
+    has no slip direction to linearize about and sticks.
+    """
+    if t0 == 0.0 and t1 == 0.0:
+        return True
+    x0 = t0
+    x1 = t1
+    if c0 > 0.0:
+        x0 -= w0 / c0
+    if c1 > 0.0:
+        x1 -= w1 / c1
+    return wp.sqrt(x0 * x0 + x1 * x1) < radius * (1.0 - slide_tolerance)
+
+
+@wp.func
+def spin_sticks(tau: float, w: float, c: float, bound: float, slide_tolerance: float) -> bool:
+    """Whether a spin or torsion row's Jacobi trial ``tau - w / C_ii`` stays inside its bound."""
+    return wp.abs(tau - w / c) < bound * (1.0 - slide_tolerance)
+
+
+@wp.func
+def _row_velocity(world: int, i: int, m: int, C: wp.array3d[float], rhs: wp.array2d[float], lam: wp.array2d[float]):
+    """``w_i = rhs_i + C_i lambda``."""
+    w = rhs[world, i]
+    for j in range(m):
+        w += C[world, i, j] * lam[world, j]
+    return w
+
+
+@wp.func
 def _immobile_held(row_class: int, mobility: float) -> bool:
     """A row the linearization holds at ``w = 0`` whose own mobility ``C_ii`` is zero."""
     held = row_class == ROW_ACTIVE or row_class == ROW_STICK or row_class == ROW_SPIN_STICK
@@ -335,10 +370,15 @@ def pgs_implicit_adjoint(
                 t0 = lam[world, i]
                 t1 = lam[world, sib]
                 rho = wp.sqrt(t0 * t0 + t1 * t1)
+                w0 = rhs[world, i]
+                w1 = rhs[world, sib]
+                for j in range(m):
+                    w0 += C[world, i, j] * lam[world, j]
+                    w1 += C[world, sib, j] * lam[world, j]
                 if radius <= 0.0 or load <= 0.0:
                     M[world, i, i] = 1.0
                     M[world, sib, sib] = 1.0
-                elif rho < radius * (1.0 - slide_tolerance):
+                elif pair_sticks(t0, t1, w0, w1, C[world, i, i], C[world, sib, sib], radius, slide_tolerance):
                     for j in range(m):
                         M[world, i, j] = C[world, i, j]
                         M[world, sib, j] = C[world, sib, j]
@@ -351,11 +391,6 @@ def pgs_implicit_adjoint(
                     d1 = t1 / rho
                     p0 = -d1
                     p1 = d0
-                    w0 = rhs[world, i]
-                    w1 = rhs[world, sib]
-                    for j in range(m):
-                        w0 += C[world, i, j] * lam[world, j]
-                        w1 += C[world, sib, j] * lam[world, j]
                     alpha = wp.max(-(d0 * w0 + d1 * w1), 0.0) / rho
                     alpha += regularization * 0.5 * (C[world, i, i] + C[world, sib, sib])
                     M[world, i, i] = d0
@@ -375,7 +410,7 @@ def pgs_implicit_adjoint(
             tau = lam[world, i]
             if bound <= 0.0 or C[world, i, i] <= 0.0:
                 M[world, i, i] = 1.0
-            elif wp.abs(tau) < bound * (1.0 - slide_tolerance):
+            elif spin_sticks(tau, _row_velocity(world, i, m, C, rhs, lam), C[world, i, i], bound, slide_tolerance):
                 for j in range(m):
                     M[world, i, j] = C[world, i, j]
                 M[world, i, i] = M[world, i, i] + regularization * C[world, i, i]
@@ -390,7 +425,7 @@ def pgs_implicit_adjoint(
             # A spin row without mobility (e.g. between two bodies whose relative spin no DOF moves) stays at zero.
             if bound <= 0.0 or C[world, i, i] <= 0.0:
                 M[world, i, i] = 1.0
-            elif wp.abs(tau) < bound * (1.0 - slide_tolerance):
+            elif spin_sticks(tau, _row_velocity(world, i, m, C, rhs, lam), C[world, i, i], bound, slide_tolerance):
                 for j in range(m):
                     M[world, i, j] = C[world, i, j]
                 M[world, i, i] = M[world, i, i] + regularization * C[world, i, i]
@@ -676,8 +711,15 @@ def pgs_implicit_adjoint_tiled(
                 t0 = lam[world, i]
                 t1 = lam[world, sib]
                 rho = wp.sqrt(t0 * t0 + t1 * t1)
+                part0 = float(0.0)
+                part1 = float(0.0)
+                for j in range(lane, m, LANES):
+                    part0 += C[world, i, j] * lam[world, j]
+                    part1 += C[world, sib, j] * lam[world, j]
+                w0 = rhs[world, i] + wp.tile_extract(wp.tile_sum(wp.tile(part0)), 0)
+                w1 = rhs[world, sib] + wp.tile_extract(wp.tile_sum(wp.tile(part1)), 0)
                 if radius > 0.0 and load > 0.0:
-                    if rho < radius * (1.0 - slide_tolerance):
+                    if pair_sticks(t0, t1, w0, w1, C[world, i, i], C[world, sib, sib], radius, slide_tolerance):
                         reg0 = regularization * C[world, i, i]
                         reg1 = regularization * C[world, sib, sib]
                         for j in range(lane, m, LANES):
@@ -691,13 +733,6 @@ def pgs_implicit_adjoint_tiled(
                         d1 = t1 / rho
                         p0 = -d1
                         p1 = d0
-                        part0 = float(0.0)
-                        part1 = float(0.0)
-                        for j in range(lane, m, LANES):
-                            part0 += C[world, i, j] * lam[world, j]
-                            part1 += C[world, sib, j] * lam[world, j]
-                        w0 = rhs[world, i] + wp.tile_extract(wp.tile_sum(wp.tile(part0)), 0)
-                        w1 = rhs[world, sib] + wp.tile_extract(wp.tile_sum(wp.tile(part1)), 0)
                         alpha = wp.max(-(d0 * w0 + d1 * w1), 0.0) / rho
                         alpha += regularization * 0.5 * (C[world, i, i] + C[world, sib, sib])
                         for j in range(lane, m, LANES):
@@ -718,8 +753,12 @@ def pgs_implicit_adjoint_tiled(
             parent = row_parent[world, i]
             bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
             tau = lam[world, i]
+            part = float(0.0)
+            for j in range(lane, m, LANES):
+                part += C[world, i, j] * lam[world, j]
+            w_i = rhs[world, i] + wp.tile_extract(wp.tile_sum(wp.tile(part)), 0)
             if bound > 0.0 and C[world, i, i] > 0.0:
-                if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                if spin_sticks(tau, w_i, C[world, i, i], bound, slide_tolerance):
                     reg = regularization * C[world, i, i]
                     for j in range(lane, m, LANES):
                         M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
@@ -734,8 +773,12 @@ def pgs_implicit_adjoint_tiled(
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
             tau = lam[world, i]
+            part = float(0.0)
+            for j in range(lane, m, LANES):
+                part += C[world, i, j] * lam[world, j]
+            w_i = rhs[world, i] + wp.tile_extract(wp.tile_sum(wp.tile(part)), 0)
             if bound > 0.0 and C[world, i, i] > 0.0:
-                if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                if spin_sticks(tau, w_i, C[world, i, i], bound, slide_tolerance):
                     reg = regularization * C[world, i, i]
                     for j in range(lane, m, LANES):
                         M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
