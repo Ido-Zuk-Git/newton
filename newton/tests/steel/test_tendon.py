@@ -1425,6 +1425,39 @@ def test_tendon_joint_notifications_are_capturable(test, device):
     test.assertTrue(np.isfinite(run.state_1.joint_q.numpy()).all())
 
 
+def test_tendon_friction_rows_stay_off_the_paired_factor_solve(test, device):
+    """A tendon friction-loss row keeps its box when the world pairs an 18-DOF arm with one free body.
+
+    With exactly one articulation of 17 to 26 DOFs and one free rigid body per world, Steel solves the rows in the
+    articulation's factor coordinates, whose sweep has no joint-friction box: the friction-loss row became a lock.
+    A 1 N m torque against 0.5 N m of tendon friction on the first hinge of an 18-hinge chain then moves the chain as
+    it does next to two free bodies, which the paired solve does not take.
+    """
+
+    def chain(n):
+        inner = ""
+        for i in reversed(range(2, n + 1)):
+            inner = _arm(f"h{i}", "0.5 0 0", inner)
+        return _arm("h1", "0 0 0", inner)
+
+    balls = (
+        '<body name="ball{i}" pos="{x} 3 0"><freejoint name="ball{i}"/>'
+        '<geom type="sphere" size="0.05" mass="0.5"/></body>'
+    )
+    results = []
+    for count in (1, 2):
+        free = "".join(balls.format(i=i, x=i) for i in range(count))
+        mjcf = f"""<mujoco>{_NO_GRAVITY}<worldbody>{_base(chain(18))}{free}</worldbody>
+          <tendon><fixed frictionloss="0.5"><joint joint="h1" coef="1"/></fixed></tendon></mujoco>"""
+        run = _Run(mjcf, device, gravity=0.0, joint_f={"h1": 1.0}, iterations=64)
+        test.assertEqual(run.solver._paired_response_primary_size, 18 if count == 1 else None)
+        run.step(1.0e-3, 50)
+        qd = run.state_0.joint_qd.numpy()
+        results.append(qd[[run.model.joint_qd_start.numpy()[run.joint(f"h{i}")] for i in range(1, 19)]])
+    test.assertGreater(abs(float(results[1][0])), 1.0e-2)
+    np.testing.assert_allclose(results[0], results[1], atol=1.0e-3)
+
+
 def test_tendon_host_side_notifications_refuse_capture(test, device):
     """Notifications that re-derive tendon tables on the host raise a named error under capture, before any change.
 
@@ -1514,6 +1547,12 @@ add_function_test(
     TestSteelTendon,
     "test_tendon_joint_notifications_are_capturable",
     test_tendon_joint_notifications_are_capturable,
+    devices=get_selected_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelTendon,
+    "test_tendon_friction_rows_stay_off_the_paired_factor_solve",
+    test_tendon_friction_rows_stay_off_the_paired_factor_solve,
     devices=get_selected_cuda_test_devices(),
 )
 add_function_test(

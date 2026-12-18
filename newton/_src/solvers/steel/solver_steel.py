@@ -9654,6 +9654,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._friction_mode == "fixed_normal"
             and not self._enable_joint_velocity_limits
             and not self._enable_joint_friction
+            # Nor the box projection of tendon friction-loss rows, which share the joint-friction row type.
+            and not self._tendon.has_friction_rows
             # The factor-coordinate solve owns no torsion rows.
             and not self._contact_torsion_enabled
             and not self._free_rigid_angular_rows
