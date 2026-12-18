@@ -304,10 +304,15 @@ class _SleepState:
             device=device,
         )
 
-    def begin(self, state, control, contacts):
+    def begin(self, state, control, contacts, *, contact_count=None, vmm_patch_veto=None):
         """Build conservative islands and propagate input wake events."""
         model = self.model
         device = model.device
+        cc = (
+            contact_count
+            if contact_count is not None
+            else (contacts.rigid_contact_count if contacts is not None else None)
+        )
         self.root_awake.zero_()
         self.root_veto.zero_()
         self.root_supported.zero_()
@@ -320,7 +325,7 @@ class _SleepState:
                 _join_contacts,
                 contacts.rigid_contact_max,
                 [
-                    contacts.rigid_contact_count,
+                    cc,
                     contacts.rigid_contact_shape0,
                     contacts.rigid_contact_shape1,
                     model.shape_body,
@@ -399,7 +404,7 @@ class _SleepState:
                 _contact_boundaries,
                 contacts.rigid_contact_max,
                 [
-                    contacts.rigid_contact_count,
+                    cc,
                     contacts.rigid_contact_shape0,
                     contacts.rigid_contact_shape1,
                     model.shape_body,
@@ -430,6 +435,7 @@ class _SleepState:
                 self.root_supported,
                 self.incomplete,
                 contacts._reduction_overflow if contacts is not None else self.incomplete,
+                vmm_patch_veto if vmm_patch_veto is not None else self.incomplete,
                 self.status_world,
                 self.solver.constraint_overflow,
                 self.root_veto,
@@ -530,13 +536,14 @@ class _SleepState:
         )
         return self.parent_wrench_history_active
 
-    def latch_contact_forces(self, contacts, contact_f, contact_stream):
+    def latch_contact_forces(self, contacts, contact_f, contact_stream, *, contact_count=None):
         """Report the last force of contacts whose rows sleeping skipped, then record this step's forces.
 
         A force carries only between consecutive solver steps that both request ``CONTACT_F``, on one buffer,
         through an unchanged contact set or matches to the preceding step's recorded one.
         """
         device = self.model.device
+        cc = contact_count if contact_count is not None else contacts.rigid_contact_count
         match_index = contacts.rigid_contact_match_index
         match_generation = contacts.rigid_contact_match_generation
         if match_index is None:
@@ -546,7 +553,7 @@ class _SleepState:
             _latch_contact_forces,
             contacts.rigid_contact_max,
             [
-                contacts.rigid_contact_count,
+                cc,
                 contacts.rigid_contact_max,
                 contacts.rigid_contact_shape0,
                 contacts.rigid_contact_shape1,
@@ -570,7 +577,7 @@ class _SleepState:
             _record_contact_forces,
             contacts.rigid_contact_max,
             [
-                contacts.rigid_contact_count,
+                cc,
                 contacts.rigid_contact_max,
                 contact_f,
                 contacts.contact_generation,
@@ -1384,6 +1391,7 @@ def _latch_contact_forces(
     """Write the previous step's force of each contact that got no rows because a sleeping island skipped them."""
     c = wp.tid()
     if c >= wp.min(contact_count[0], rigid_contact_max):
+        contact_f[c] = wp.spatial_vector(wp.vec3(0.0), wp.vec3(0.0))
         return
     a = -1
     b = -1
@@ -1433,6 +1441,8 @@ def _record_contact_forces(
         history_step[0] = step_stamp[0]
     if c < wp.min(contact_count[0], rigid_contact_max):
         history[c] = wp.spatial_top(contact_f[c])
+    else:
+        history[c] = wp.vec3(0.0)
 
 
 @wp.kernel(enable_backward=False)
@@ -1441,12 +1451,19 @@ def _veto_unsafe_islands(
     supported: wp.array[int],
     incomplete: wp.array[int],
     reduction_overflow: wp.array[int],
+    vmm_patch_veto: wp.array[int],
     world: wp.array[int],
     overflow: wp.array[wp.bool],
     veto: wp.array[int],
 ):
     i = wp.tid()
-    if supported[parent[i]] == 0 or incomplete[0] != 0 or reduction_overflow[0] != 0 or overflow[world[i]]:
+    if (
+        supported[parent[i]] == 0
+        or incomplete[0] != 0
+        or reduction_overflow[0] != 0
+        or vmm_patch_veto[0] != 0
+        or overflow[world[i]]
+    ):
         wp.atomic_max(veto, parent[i], 1)
 
 

@@ -143,6 +143,11 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the
     device's shared memory for its tiled triangular solve (157 DOFs at 99 KiB per block), the Cholesky
     mass solve takes one thread block per articulation instead.
+    Internal VMM tuning keys (used when ``virtual_memory_buffers=True``): ``virtual_memory_initial_rows``
+    (optional initial mapped rows per world), ``virtual_memory_row_block`` (row growth alignment, default ``32``),
+    ``virtual_memory_min_worlds`` (row-pool world-count gate, default ``2048``) and
+    ``virtual_memory_patch_min_worlds`` (friction-patch world-count gate, default ``0`` unless
+    ``virtual_memory_min_worlds`` is specified).
     """
     token = _KERNEL_OVERRIDES.set(dict(overrides))
     try:
