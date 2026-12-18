@@ -91,7 +91,7 @@ from .differentiable import (
     validate_differentiable_model,
     validate_differentiable_options,
 )
-from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
+from .friction import FRICTION_PAIR_CUDA, PATCH_ELLIPSOID_CUDA, coupled_contact_cuda
 from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
 from .immediate_block import ImmediateBlock
 from .immediate_coloring import ImmediateColoring, packed_responses, packed_restitution
@@ -2609,6 +2609,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     use_parallel_streams = _ConstructionOption()
     double_buffer = _ConstructionOption()
     friction_anchor_beta = _ConstructionOption()
+    friction_patch_limit_surface = _ConstructionOption()
     friction_history_compact = _ConstructionOption()
     friction_locations_max = _ConstructionOption()
     reuse_kinematics = _ConstructionOption()
@@ -2931,6 +2932,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         use_parallel_streams: bool = False,
         double_buffer: bool = False,
         friction_anchor_beta: float | None = None,
+        friction_patch_limit_surface: Literal["anchors", "ellipsoid"] = "anchors",
         friction_history_compact: bool = False,
         friction_locations_max: int | None = None,
         contact_regularization: float = 0.0,
@@ -3345,6 +3347,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 by body pair and geometry, independently of collision contact matching. A
                 one-anchor region has no torsional friction of its own. Call :meth:`reset`
                 after teleporting a body to discard its history.
+            friction_patch_limit_surface: Bound on a two-anchor region's friction. ``"anchors"`` bounds
+                each anchor by its own disk of its share of the region's Coulomb budget, so a flat face holds a
+                twist of ``mu N d``, ``d`` half the anchor span: 1.5 (disk) to 1.98 (10:1 bar) times the
+                uniform-pressure value. ``"ellipsoid"`` (experimental) bounds the region's force ``F`` at its
+                center of pressure and its moment ``tau`` about the normal together,
+                ``|F|^2 + (tau / r)^2 <= (mu N)^2``, with ``r`` the mean distance of a uniformly pressed rectangle
+                spanning the contacts, and solves the two anchors' rows together. The ellipsoid is within 7 % of
+                the exact surface of a uniformly pressed face, so static twist holds drop to about the
+                uniform-pressure value and sliding with spin follows maximum dissipation. It runs on the CPU solve
+                path and in the CUDA matrix-free Gauss-Seidel sweep, with ``friction_mode="fixed_normal"`` and the
+                serial immediate sweep.
             friction_history_compact: Carry the friction-anchor history as a packed table of the
                 live friction locations (the carried fields only, in key order) instead of
                 mirroring the whole contact frame. While no record is dropped the carried history,
@@ -4367,6 +4380,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._bilateral_preelimination_include_mimics = bool(bilateral_preelimination_include_mimics)
         self._friction_anchor_beta = _finite_non_negative("friction_anchor_beta", friction_anchor_beta)
         self._friction_anchors_enabled = self._friction_anchor_beta > 0.0
+        if friction_patch_limit_surface not in ("anchors", "ellipsoid"):
+            raise ValueError(
+                f"friction_patch_limit_surface must be 'anchors' or 'ellipsoid', got {friction_patch_limit_surface!r}"
+            )
+        self._friction_patch_ellipsoid = friction_patch_limit_surface == "ellipsoid" and self._friction_anchors_enabled
+        if friction_patch_limit_surface == "ellipsoid" and not self._friction_anchors_enabled:
+            warnings.warn(
+                'friction_patch_limit_surface="ellipsoid" bounds friction patches; with friction_anchor_beta=0 '
+                "the solver uses point friction and the option has no effect.",
+                NewtonWarning,
+                stacklevel=2,
+            )
         self._friction_history_compact = bool(friction_history_compact)
         self._friction_locations_max = None if friction_locations_max is None else int(friction_locations_max)
         if self._friction_locations_max is not None and not self._friction_history_compact:
@@ -10523,6 +10548,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             max_contacts,
             self._friction_anchors_enabled,
             wp.zeros(max_contacts if self._friction_anchors_enabled else 1, dtype=wp.vec2, device=device),
+            ellipsoid=self._friction_patch_ellipsoid,
             compact=self._friction_history_compact,
             history_max=self._friction_locations_max,
         )
@@ -10938,6 +10964,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 global_torsion_links=global_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
                 symmetric_momentum=self._symmetric_momentum,
+                patch_ellipsoid=self._friction_patch_ellipsoid,
                 stateless_velocity_limits=self._stateless_velocity_limits,
             )
             self._mf_gs_row_phases = row_phases
@@ -11013,6 +11040,27 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._articulated_rolling
         ):
             self._immediate_block = ImmediateBlock(self)
+        if self._friction_patch_ellipsoid:
+            self._check_patch_ellipsoid_routes()
+
+    def _check_patch_ellipsoid_routes(self) -> None:
+        """Reject the sweeps that do not solve a patch's two anchors together (``friction_patch_limit_surface``)."""
+        unsupported = {
+            "friction_mode other than 'fixed_normal'": self._friction_mode != "fixed_normal",
+            "articulated_contact_response='propagation'": bool(self._propagation_active),
+            "solve_mode='colored'": self._immediate_colors is not None,
+            "the contact unit sweep": self._contact_unit_sweep is not None,
+            "the sparse mass matrix": bool(self._sparse_mass_matrix_active),
+            "the sparse diagonal contact solve": bool(self._sparse_diagonal_contact_solve),
+            "the sparse direct loop-closure solve": bool(self._closure_ds_active),
+            "the paired factor solve": self._paired_factor_solve_kernel is not None,
+            "pinch blocks": self._immediate_block is not None,
+            "the latency-fused loop": bool(self._latency_fused),
+            "row_schedule='phased'": self._row_schedule == "phased",
+        }
+        names = [name for name, used in unsupported.items() if used]
+        if names:
+            raise NotImplementedError("friction_patch_limit_surface='ellipsoid' does not support " + ", ".join(names))
 
     def _propagation_branch(self, condition: wp.array, on_true, on_false) -> None:
         """Branch the propagation solve on a device flag: a conditional graph node under Warp's capture, a host read
@@ -11101,6 +11149,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "the articulation-local solve fast path or pinch blocks": self._mf_gs_world_mask,
             "articulated rolling friction": self._articulated_rolling,
             f"friction_mode={self._friction_mode!r}": self._friction_mode in ("bisection", "bisection_desaxce"),
+            'friction_patch_limit_surface="ellipsoid"': self._friction_patch_ellipsoid,
         }
         reasons = [name for name, on in blocked.items() if on]
         # Free-body rows need at least 8 lanes per world.
@@ -23684,6 +23733,7 @@ def _get_pgs_solve_mf_gs_kernel(
     patch_anchors: bool = False,
     split_phases_only: bool = False,
     symmetric_momentum: bool = False,
+    patch_ellipsoid: bool = False,
     stateless_velocity_limits: bool = False,
     skip_factored_rows: bool = False,
     world_rows: int | None = None,
@@ -23772,6 +23822,9 @@ def _get_pgs_solve_mf_gs_kernel(
         free_rigid_angular_friction: Solve the rolling pair and spin row that follow free-body
             contacts' sliding pairs (a shape mode with torsional or rolling friction); requires
             ``"fixed_normal"`` and no factor coordinates.
+        patch_ellipsoid: Solve the two anchors of a friction patch marked by a negative second-tangent
+            coefficient together, on the ellipsoid ``|F|^2 + (tau / r)^2 <= (mu N)^2``
+            (``PATCH_ELLIPSOID_CUDA``); requires ``"fixed_normal"`` and no factor coordinates.
         stateless_velocity_limits: Solve the velocity-limit rows as stateless clamps
             (``velocity_limit_mode="stateless"``): each visit stores and applies only the impulse
             that returns the current speed to the limit.
@@ -23788,6 +23841,8 @@ def _get_pgs_solve_mf_gs_kernel(
             update, contact torsion and the free-rigid angular rows; the row phases, factor coordinates, the articulation-local skip, the split
             phases and the bisection friction modes keep one world per warp.
     """
+    if patch_ellipsoid and (friction_mode != "fixed_normal" or factor_coordinates):
+        raise ValueError("the patch ellipsoid requires the fixed-normal pair solve")
     G = int(worlds_per_warp)
     if G not in _MFGS_WORLDS_PER_WARP_CHOICES:
         raise ValueError(f"worlds_per_warp must be one of {_MFGS_WORLDS_PER_WARP_CHOICES}, got {worlds_per_warp}")
@@ -23798,6 +23853,7 @@ def _get_pgs_solve_mf_gs_kernel(
             "skip_local_internal_worlds": skip_local_internal_worlds,
             "split_phases_only": split_phases_only,
             "articulated_rolling": articulated_rolling,
+            "patch_ellipsoid": patch_ellipsoid,
             # The dense block solve (lane 0) rounds differently once the compiler contracts its products into FMAs
             # differently in the packed kernel (bitwise with fuse_fp off), so it keeps one world per warp.
             f"friction_mode={friction_mode!r}": friction_mode in ("bisection", "bisection_desaxce"),
@@ -24322,6 +24378,77 @@ def _get_pgs_solve_mf_gs_kernel(
             .replace("The first tangent row solves both tangents", "The first rolling row solves both rolling rows")
         )
         assert dense_rolling_update.count("parent_idx + 4") == 1 and "parent_idx + 3" in dense_rolling_update
+
+    if patch_ellipsoid:
+        # A coupled anchor (negative second-tangent coefficient) finds the other anchor of its patch on the normal
+        # cycle; the lower one solves both anchors' four rows on the patch ellipsoid, the higher one skips.
+        radius_line = "                    float radius = fmaxf(s_mu_dense[i] * lambda_n, 0.0f);\n"
+        head, rest = dense_friction_update.split(radius_line)
+        cut = rest.rindex("                }")
+        # Streamed metadata reads row types from global memory (see the rewrite of s_meta_dense below).
+        next_row_type = (
+            f"(s_meta_dense[next_row] & {type_mask})"
+            if shared_metadata
+            else "world_row_type.data[off_dense + next_row]"
+        )
+        dense_joint = f"""                    int ell_partner = -1;
+                    if (s_mu_dense[sib] < 0.0f) {{
+                        for (int pr = ((s_meta_dense[parent_idx] >> {type_bits}) - 1); pr >= 0 && pr != parent_idx;
+                             pr = ((s_meta_dense[pr] >> {type_bits}) - 1)) {{
+                            const int next_row = pr + 1;
+                            if (pr + 2 < m_dense && {next_row_type} == {friction_type}
+                                && ((s_meta_dense[next_row] >> {type_bits}) - 1) == pr && s_mu_dense[pr + 2] < 0.0f) {{
+                                ell_partner = pr;
+                                break;
+                            }}
+                        }}
+                    }}
+                    if (ell_partner >= 0) {{
+                        if (ell_partner < parent_idx) {{
+                            new_impulse = old_impulse;
+                        }} else {{
+                            const int ell_rows[4] = {{i, sib, ell_partner + 1, ell_partner + 2}};
+                            float ell_A[10], ell_r[4], ell_x[4], ell_out[4];
+                            #pragma unroll
+                            for (int a = 0; a < 4; ++a) {{
+                                const int row_a = ell_rows[a];
+                                const long long ra = jy_world_base + (long long)row_a * {D};
+                                float part = 0.0f;
+                                for (int d = lane; d < {D}; d += 32) part += J_world.data[ra + d] * s_v[d];
+                                ell_r[a] = warp_sum(part) + s_rhs_dense[row_a];
+                                ell_x[a] = s_lam_dense[row_a];
+                                #pragma unroll
+                                for (int b = a; b < 4; ++b) {{
+                                    const long long rb = jy_world_base + (long long)ell_rows[b] * {D};
+                                    float cross_ab = 0.0f;
+                                    for (int d = lane; d < {D}; d += 32) cross_ab += J_world.data[ra + d] * Y_world.data[rb + d];
+                                    cross_ab = warp_sum(cross_ab);
+                                    ell_A[a * 4 + b - a * (a + 1) / 2] = cross_ab;
+                                }}
+                            }}
+                            const float mu_own = s_mu_dense[i];
+                            const float mu_total = mu_own + s_mu_dense[ell_partner + 1];
+                            const float share = mu_total > 0.0f ? mu_own / mu_total : 0.5f;
+                            patch_ellipsoid_solve(ell_A, ell_r, ell_x, share, 1.0f - share, -s_mu_dense[sib],
+                                fmaxf(mu_total * lambda_n, 0.0f), omega, ell_out);
+                            new_impulse = ell_out[0];
+                            #pragma unroll
+                            for (int a = 1; a < 4; ++a) {{
+                                const int row_a = ell_rows[a];
+                                const float ell_delta = ell_out[a] - s_lam_dense[row_a];
+                                __syncwarp();
+                                s_lam_dense[row_a] = ell_out[a];
+                                if (ell_delta != 0.0f) {{
+                                    iteration_changed = 1;
+                                    const long long ra = jy_world_base + (long long)ell_rows[a] * {D};
+                                    for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[ra + d] * ell_delta;
+                                }}
+                                __syncwarp();
+                            }}
+                        }}
+                    }} else {{
+"""
+        dense_friction_update = head + radius_line + dense_joint + rest[:cut] + "                    }\n" + rest[cut:]
     # Unified free-body lane registers hold one endpoint per lane (0..5 for A, 6..11 for B), so they require at
     # least 12 lanes per world; narrower packed warps (L = 8) keep separate A/B registers for _split_free_body_lanes.
     unified_mf_lanes = L >= _MFGS_FREE_BODY_ROW_LANES
@@ -24411,6 +24538,88 @@ def _get_pgs_solve_mf_gs_kernel(
                 // A zero disk with no carried impulse cannot change the velocity.
                 if (radius == 0.0f && s_lam_mf[i] == 0.0f && s_lam_mf[i + 1] == 0.0f) continue;
             }}"""
+
+        if patch_ellipsoid:
+            mf_joint = f"""                int ell_partner = -1;
+                if (mf_row_mu.data[off_mf + i + 1] < 0.0f) {{
+                    for (int pr = (mf_meta.data[off_meta + mf_par * 4 + 3] >> {MF_META_ROW_TYPE_BITS}); pr >= 0 && pr != mf_par;
+                         pr = (mf_meta.data[off_meta + pr * 4 + 3] >> {MF_META_ROW_TYPE_BITS})) {{
+                        if (pr + 2 < mf_main_end) {{
+                            const int next_w = mf_meta.data[off_meta + (pr + 1) * 4 + 3];
+                            if ((next_w & {MF_META_ROW_TYPE_MASK}) == {friction_type} && (next_w >> {MF_META_ROW_TYPE_BITS}) == pr
+                                && mf_row_mu.data[off_mf + pr + 2] < 0.0f) {{
+                                ell_partner = pr;
+                                break;
+                            }}
+                        }}
+                    }}
+                }}
+                if (ell_partner >= 0) {{
+                    if (ell_partner < mf_par) {{
+                        new_impulse = old_impulse;
+                    }} else {{
+                        const int ell_rows[4] = {{i, i + 1, ell_partner + 1, ell_partner + 2}};
+                        float ell_A[10], ell_r[4], ell_x[4], ell_out[4];
+                        #pragma unroll
+                        for (int a = 0; a < 4; ++a) {{
+                            const int row_a = ell_rows[a];
+                            const int ra = mf6_base + ell_rows[a] * 6;
+                            float part = 0.0f;
+                            if (lane < 6 && dof_a >= 0) part = mf_J_a.data[ra + lane] * s_v[dof_a + lane];
+                            if (lane >= 6 && lane < 12 && dof_b >= 0) part = mf_J_b.data[ra + lane - 6] * s_v[dof_b + lane - 6];
+                            ell_r[a] = warp_sum(part) + __int_as_float(mf_meta.data[off_meta + ell_rows[a] * 4 + 2]);
+                            ell_x[a] = s_lam_mf[row_a];
+                            #pragma unroll
+                            for (int b = a; b < 4; ++b) {{
+                                const int rb = mf6_base + ell_rows[b] * 6;
+                                float cross_ab = 0.0f;
+                                if (lane < 6 && dof_a >= 0) cross_ab = mf_J_a.data[ra + lane] * mf_MiJt_a.data[rb + lane];
+                                if (lane >= 6 && lane < 12 && dof_b >= 0)
+                                    cross_ab = mf_J_b.data[ra + lane - 6] * mf_MiJt_b.data[rb + lane - 6];
+                                cross_ab = warp_sum(cross_ab);
+                                ell_A[a * 4 + b - a * (a + 1) / 2] = cross_ab;
+                            }}
+                        }}
+                        const float mu_own = mf_row_mu.data[off_mf + i];
+                        const float mu_total = mu_own + mf_row_mu.data[off_mf + ell_partner + 1];
+                        const float share = mu_total > 0.0f ? mu_own / mu_total : 0.5f;
+                        patch_ellipsoid_solve(ell_A, ell_r, ell_x, share, 1.0f - share, -mf_row_mu.data[off_mf + i + 1],
+                            fmaxf(mu_total * patch_load, 0.0f), omega, ell_out);
+                        new_impulse = ell_out[0];
+                        #pragma unroll
+                        for (int a = 1; a < 4; ++a) {{
+                            const int row_a = ell_rows[a];
+                            const float ell_delta = ell_out[a] - s_lam_mf[row_a];
+                            __syncwarp();
+                            s_lam_mf[row_a] = ell_out[a];
+                            if (ell_delta != 0.0f) {{
+                                iteration_changed = 1;
+                                const int ra = mf6_base + ell_rows[a] * 6;
+                                if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += mf_MiJt_a.data[ra + lane] * ell_delta;
+                                if (lane >= 6 && lane < 12 && dof_b >= 0)
+                                    s_v[dof_b + lane - 6] += mf_MiJt_b.data[ra + lane - 6] * ell_delta;
+                            }}
+                            __syncwarp();
+                        }}
+                    }}
+                }} else {{
+"""
+            mf_friction_update = mf_joint + mf_friction_update + "\n                }"
+            mf_friction_radius = _replace_once(
+                mf_friction_radius,
+                "            float radius = 0.0f;\n",
+                "            float radius = 0.0f;\n            float patch_load = 0.0f;\n",
+            )
+            mf_friction_radius = _replace_once(
+                mf_friction_radius,
+                "                radius = fmaxf(mf_row_mu.data[off_mf + i] * lambda_n, 0.0f);",
+                "                patch_load = lambda_n;\n                radius = fmaxf(mf_row_mu.data[off_mf + i] * lambda_n, 0.0f);",
+            )
+            mf_friction_radius = _replace_once(
+                mf_friction_radius,
+                "if (radius == 0.0f && s_lam_mf[i] == 0.0f",
+                "if (radius == 0.0f && mf_row_mu.data[off_mf + i + 1] >= 0.0f && s_lam_mf[i] == 0.0f",
+            )
         dense_friction_denominator_guard = f" && row_type != {friction_type}"
         mf_friction_denominator_guard = f" && mf_rt != {friction_type}"
     else:
@@ -24770,6 +24979,9 @@ def _get_pgs_solve_mf_gs_kernel(
         if (inner_momentum and D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH)
         else ""
     )
+    if patch_ellipsoid:
+        # A coupled anchor (negative second-tangent coefficient) takes the legacy update, which solves the patch.
+        dense_first_sweep_scan_guard += " && s_mu_dense[i + 1] >= 0.0f"
     if pair_cache:
         dense_fused_pair_solve = f"""                    const int pair_slot = s_pair_slot[i];
                     float my_sum = 0.0f;
@@ -25321,6 +25533,7 @@ def _get_pgs_solve_mf_gs_kernel(
     else:
         helpers = (
             FRICTION_PAIR_CUDA
+            + (PATCH_ELLIPSOID_CUDA if patch_ellipsoid else "")
             + """
     // Each butterfly level adds the same pair as lane 0's down sweep, in either order, so every
     // lane ends with that sum and no broadcast is needed.
@@ -25362,6 +25575,8 @@ def _get_pgs_solve_mf_gs_kernel(
         name += "_split"
     if symmetric_momentum:
         name += "_sym"
+    if patch_ellipsoid:
+        name += "_ellipsoid"
     if stateless_velocity_limits:
         name += "_vstateless"
     if skip_factored_rows:
@@ -25519,7 +25734,12 @@ def _get_pgs_solve_mf_gs_kernel(
 
     pgs_solve_mf_gs.__name__ = name
     pgs_solve_mf_gs.__qualname__ = name
-    kernel = wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(pgs_solve_mf_gs)
+    kernel = wp.kernel(
+        enable_backward=False,
+        module="unique",
+        module_options=WARP_DETERMINISM_OFF,
+        **_patch_ellipsoid_register_cap(name),
+    )(pgs_solve_mf_gs)
     # The device function, for the fused latency loop.
     kernel.native = pgs_solve_mf_gs_native
     # A launch covers ceil(worlds / worlds_per_warp) one-warp blocks.
@@ -25986,6 +26206,18 @@ def _prefetch_streamed_dense_metadata(snippet: str, *, symmetric_momentum: bool 
     return snippet[:start] + declarations + sweep + snippet[end:]
 
 
+# Register cap of the patch-ellipsoid sweep kernels (0: none). The joint anchor solve raises the matrix-free
+# sweep from 111 to 129-139 registers on sm_89 (ground scene), which lowers occupancy once the worlds exceed one
+# wave (4,096 worlds: +36 % step time uncapped, +19 % capped). Kernels that need more than this spill.
+_PATCH_ELLIPSOID_MAX_REGISTERS = 112
+
+
+def _patch_ellipsoid_register_cap(name: str) -> dict:
+    """Return the ``wp.kernel`` register option of a patch-ellipsoid sweep kernel."""
+    cap = _PATCH_ELLIPSOID_MAX_REGISTERS
+    return {"cuda_max_registers": cap} if cap > 0 and "_ellipsoid" in name else {}
+
+
 def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
     """Wrap a matrix-free Gauss-Seidel snippet that skips locally owned worlds.
 
@@ -26142,9 +26374,12 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
 
     pgs_solve_mf_gs_local.__name__ = name
     pgs_solve_mf_gs_local.__qualname__ = name
-    kernel = wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
-        pgs_solve_mf_gs_local
-    )
+    kernel = wp.kernel(
+        enable_backward=False,
+        module="unique",
+        module_options=WARP_DETERMINISM_OFF,
+        **_patch_ellipsoid_register_cap(name),
+    )(pgs_solve_mf_gs_local)
     kernel.worlds_per_warp = 1
     return kernel
 

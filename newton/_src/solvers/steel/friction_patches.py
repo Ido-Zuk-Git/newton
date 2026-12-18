@@ -35,6 +35,17 @@ twist of all the load at the footprint's extremes: 1.5 (disk), 1.85 (square),
 shares hold 2 mu N d times the smaller share. Combined slide and twist is an
 ellipse along the span and a diamond across it.
 
+With ``friction_patch_limit_surface="ellipsoid"`` the two locations' four
+tangent rows are solved together on one bound. For one body pair they are two
+slide rows at the center of pressure, one twist row and one row without a
+response (the stretch between the locations), so the bound is the ellipsoid
+|F|^2 + (tau / r)^2 <= (mu N)^2 on the region's force F and moment tau about
+the normal, with r the mean distance of a uniformly pressed rectangle that
+spans the members. This ellipsoid is within 7 % of the exact surface of a
+uniformly pressed square, disk or bar (pressure-integrated Coulomb friction
+with maximum dissipation). The position correction of the locations is the
+same in both modes.
+
 In a region that touches, only members separated by at most ``_TOUCH_TOLERANCE``
 times the smaller body's radius are friction locations, so a separated member
 never carries the region's pooled load. A region that is only speculatively in
@@ -66,7 +77,7 @@ from ...core.reset import reset_world_selected
 from ...math.spatial import velocity_at_point
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, JointType, ShapeFrictionMode
 from ..solver import contact_friction_mode
-from .friction import contact_tangent_basis
+from .friction import contact_tangent_basis, patch_ellipsoid_measure
 
 # Steel orders its own order-dependent atomics; Warp's deterministic lowering would overflow on its loops.
 # Every Steel kernel module sets this option.
@@ -82,6 +93,10 @@ class FrictionPatches:
     weight: wp.array[float]
     # Share of the region's Coulomb budget per anchor: the lever rule at the region's center of pressure.
     share: wp.array[float]
+    # ``friction_patch_limit_surface="ellipsoid"``: 1 bounds a two-anchor region's force and twist jointly.
+    ellipsoid: int
+    # Per anchor with ``ellipsoid``: the anchor span over the footprint's uniform-pressure mean radius.
+    kappa: wp.array[float]
     next_contact: wp.array[int]
     point_a: wp.array[wp.vec3]
     point_b: wp.array[wp.vec3]
@@ -779,6 +794,58 @@ def _flood_regions(
     )
 
 
+@wp.func
+def _rectangle_mean_radius(a: float, b: float):
+    """Mean distance from the center of a uniformly pressed 2a x 2b rectangle [m]."""
+    a = wp.max(a, 1.0e-6 * b)
+    b = wp.max(b, 1.0e-6 * a)
+    if a <= 0.0:
+        return float(0.0)
+    d = wp.sqrt(a * a + b * b)
+    return (2.0 * a * b * d + a * a * a * wp.log((b + d) / a) + b * b * b * wp.log((a + d) / b)) / (6.0 * a * b)
+
+
+@wp.func
+def _span_over_mean_radius(
+    frame: _PatchFrame, member_start: int, member_stop: int, location0: wp.vec3, location1: wp.vec3, normal: wp.vec3
+):
+    """Return the anchor span over the footprint's uniform-pressure mean radius, or 0.
+
+    The footprint is the smaller of the rectangles that bound the eligible members along the span and turned by
+    45 degrees (a square's diagonal anchors take its own sides).
+    """
+    span = location1 - location0
+    span -= normal * wp.dot(span, normal)
+    length = wp.length(span)
+    if length <= 0.0:
+        return float(0.0)
+    axis = span / length
+    across = wp.normalize(wp.cross(normal, axis))
+    turned_p = (axis + across) * 0.7071067811865476
+    turned_m = (axis - across) * 0.7071067811865476
+    lo = wp.vec4(1.0e30)
+    hi = wp.vec4(-1.0e30)
+    for j in range(member_start, member_stop):
+        c = frame.members[j]
+        if frame.eligible[c] != 0:
+            relative = frame.center[c] - location0
+            p = wp.vec4(
+                wp.dot(relative, axis), wp.dot(relative, across), wp.dot(relative, turned_p), wp.dot(relative, turned_m)
+            )
+            lo = wp.min(lo, p)
+            hi = wp.max(hi, p)
+    side = 0.5 * (hi - lo)
+    a = side[0]
+    b = side[1]
+    if side[2] * side[3] < a * b:
+        a = side[2]
+        b = side[3]
+    radius = _rectangle_mean_radius(a, b)
+    if radius <= 0.0:
+        return float(0.0)
+    return length / radius
+
+
 # Capped at the register count of the single-path kernel: the device-flood branch
 # otherwise raises it from 96 to 120, and the lost occupancy costs more than the
 # branch saves when a batch of small worlds floods every pair here.
@@ -1135,6 +1202,9 @@ def _build(
                     if aside * aside > _SHARE_TOLERANCE * _SHARE_TOLERANCE * span_sq:
                         location0 = location0 + aside * across
                         location1 = location1 + aside * across
+        kappa = float(0.0)
+        if patches.ellipsoid != 0 and anchors == 2 and carry_only == 0:
+            kappa = _span_over_mean_radius(frame, member_start, member_stop, location0, location1, frame.normal[seed])
         for aidx in range(anchors):
             c = first
             if aidx == 1:
@@ -1296,6 +1366,8 @@ def _build(
             frame.tangent_impulse[c] = carried_impulse
             frame.valid[c] = 1
             patches.weight[c] = 1.0 / float(anchors)
+            if patches.ellipsoid != 0:
+                patches.kappa[c] = kappa
             patches.share[c] = share0
             if aidx == 1:
                 patches.share[c] = share1
@@ -1721,7 +1793,7 @@ def _copy_carried_history(
 class _FrictionPatchState:
     """Own preallocated patch frames; never read device counters on the host."""
 
-    def __init__(self, model, capacity, enabled, phi, compact=False, history_max=None):
+    def __init__(self, model, capacity, enabled, phi, ellipsoid=False, compact=False, history_max=None):
         self.view = FrictionPatches()
         self.view.enabled = int(enabled)
         self.view.phi = phi
@@ -1741,6 +1813,8 @@ class _FrictionPatchState:
         n = capacity if enabled else 0
         self.view.weight = wp.zeros(n, dtype=float, device=device)
         self.view.share = wp.zeros(n, dtype=float, device=device)
+        self.view.ellipsoid = int(bool(ellipsoid) and enabled)
+        self.view.kappa = wp.zeros(n if self.view.ellipsoid else 0, dtype=float, device=device)
         self.view.next_contact = wp.full(n, -1, dtype=int, device=device)
         self.view.point_a = wp.zeros(n, dtype=wp.vec3, device=device)
         self.view.point_b = wp.zeros(n, dtype=wp.vec3, device=device)
@@ -2202,6 +2276,9 @@ def link_patch_rows(
             share = patches.share[c]
         for t in range(1, 3):
             mu[world[c], slot[c] + t] *= share
+        if patches.ellipsoid != 0 and anchors == 2 and patches.kappa[c] > 0.0:
+            # A coupled anchor's second tangent row carries -kappa; the first keeps the share's coefficient.
+            mu[world[c], slot[c] + 2] = -patches.kappa[c]
 
 
 @wp.func
@@ -2211,6 +2288,21 @@ def warmstart_dt_scale(dt: float, history: wp.array[float]):
     if previous > 0.0:
         return dt / previous
     return 1.0
+
+
+@wp.func
+def coupled_patch_partner(parents: wp.array2d[int], mu: wp.array2d[float], world: int, normal: int):
+    """Return the normal row of the other anchor coupled with ``normal``'s by the ellipsoid bound, or -1."""
+    if normal + 2 >= mu.shape[1] or mu[world, normal + 2] >= 0.0:
+        return int(-1)
+    row = parents[world, normal]
+    steps = int(0)
+    while row >= 0 and row != normal and steps < parents.shape[1]:
+        steps += 1
+        if row + 2 < parents.shape[1] and parents[world, row + 1] == row and mu[world, row + 2] < 0.0:
+            return row
+        row = parents[world, row]
+    return int(-1)
 
 
 @wp.kernel(enable_backward=False)
@@ -2254,6 +2346,11 @@ def seed_patch_impulses(
         t0, t1 = contact_tangent_basis(n)
         value = wp.vec2(wp.dot(tangent, t0), wp.dot(tangent, t1))
     radius = wp.max(mu[w, s + 1] * patch_normal_load(parents, impulses, w, s), 0.0)
+    partner = coupled_patch_partner(parents, mu, w, s)
+    if partner >= 0:
+        # A coupled anchor carries up to (s_k + 1 / kappa) mu N; the sweep projects the pair on its ellipsoid.
+        total = mu[w, s + 1] + mu[w, partner + 1]
+        radius = wp.max((mu[w, s + 1] + total / -mu[w, s + 2]) * patch_normal_load(parents, impulses, w, s), 0.0)
     magnitude = wp.length(value)
     if magnitude > radius and magnitude > 0.0:
         value *= radius / magnitude
@@ -2344,6 +2441,21 @@ def finish_patch_impulses(
         stored = wp.transform_vector(wp.transform_inverse(q[a]), tangent)
     frame.tangent_impulse[c] = stored
     radius = wp.max(mu[w, s + 1] * load, 0.0)
+    saturated = radius > 0.0 and wp.length(tangent) >= (1.0 - _SLIP_SATURATION_TOLERANCE) * radius
+    partner = coupled_patch_partner(parents, mu, w, s)
+    if partner >= 0:
+        # Coupled anchors saturate on their region's ellipsoid, not on their own disk.
+        total = mu[w, s + 1] + mu[w, partner + 1]
+        share = float(0.5)
+        if total > 0.0:
+            share = mu[w, s + 1] / total
+        x = wp.vec4(impulses[w, s + 1], impulses[w, s + 2], impulses[w, partner + 1], impulses[w, partner + 2])
+        bound = wp.max(total * load, 0.0)
+        saturated = (
+            bound > 0.0
+            and patch_ellipsoid_measure(x, share, 1.0 - share, -mu[w, s + 2])
+            >= (1.0 - _SLIP_SATURATION_TOLERANCE) * bound
+        )
     speed = _point_velocity(q_out, qd_out, com, body_to_articulation, a, frame.anchor_a[c]) - _point_velocity(
         q_out, qd_out, com, body_to_articulation, b, frame.anchor_b[c]
     )
@@ -2353,6 +2465,6 @@ def finish_patch_impulses(
         else:
             speed += contact_surface_velocity[c]
     # Check opposing tangential motion to distinguish slipping from impending slip.
-    if radius > 0.0 and wp.length(tangent) >= (1.0 - _SLIP_SATURATION_TOLERANCE) * radius:
+    if saturated:
         if wp.dot(speed, tangent) < -radius * (1.0e-5 * frame.radius[c] / dt):
             frame.valid[c] = 0
