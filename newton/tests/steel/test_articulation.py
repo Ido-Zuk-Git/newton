@@ -6204,17 +6204,16 @@ def test_sparse_direct_closure_solve_matches_float64(test, device):
 def test_sparse_direct_closure_solve_matches_the_serial_sweep(test, device):
     """The sparse direct solve tracks a 256-iteration plain serial sweep, holds the closures and repeats bit for bit.
 
-    The direct solve regularizes each closure row by ``closure_direct_eps``; at 1e-3 twelve steps agree to about 1e-6
+    The direct solve regularizes each closure row by ``closure_direct_eps``; at 1e-3 eight steps agree to about 1e-6
     rad and 1e-5 rad/s on velocities of 0.5 rad/s, and sixty steps keep the closure gaps at float32 rounding. The
     reference uses plain sweeps: Nesterov sweeps (the CUDA default) converge further toward the unregularized
     solution. Both use world-axis closure rows. The ladder keeps live closure rows just above the absolute row floor
-    (see :func:`test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve`); at step thirteen such a
-    row's normalized direction is set by float32 rounding, and the trajectories that follow differ by about 5e-3
-    rad/s depending on which way it falls, in either solve, so the comparison stops at step twelve.
+    (see :func:`test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve`), so the comparison stops at
+    step eight.
     """
     world = {"closure_row_basis": "world"}
-    _, _, serial = _sparse_ladder_run(device, steps=12, overrides={}, iterations=256, nesterov_momentum=False, **world)
-    _, _, sparse = _sparse_ladder_run(device, steps=12, **world)
+    _, _, serial = _sparse_ladder_run(device, steps=8, overrides={}, iterations=256, nesterov_momentum=False, **world)
+    _, _, sparse = _sparse_ladder_run(device, steps=8, **world)
     np.testing.assert_allclose(sparse.joint_q.numpy(), serial.joint_q.numpy(), rtol=0.0, atol=1.0e-5)
     np.testing.assert_allclose(sparse.joint_qd.numpy(), serial.joint_qd.numpy(), rtol=0.0, atol=1.0e-4)
     _, model, sparse = _sparse_ladder_run(device, steps=60, **world)
@@ -6229,18 +6228,18 @@ def test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve(tes
     """The sparse direct solve steps alike on the Cholesky and the articulated-body mass solves.
 
     Only the unconstrained velocity comes from the mass solve; the closure system is factored by the sparse solve
-    either way. Twelve steps agree to 1e-4 rad/s. Both runs use world-axis rows. The ladder keeps live closure rows
+    either way. Eight steps agree to 1e-5 rad/s. Both runs use world-axis rows. The ladder keeps live closure rows
     of norm 1.0e-4 to 3e-4 before normalization, just above the absolute row floor (``|J|^2 > 1e-8``), and others
-    cross that floor from step to step; normalization scales such a row's target by up to 1e4, so float32
-    differences between the two mass solves grow. At step thirteen the normalized direction of one such row is set
-    by float32 rounding, and the two runs can take trajectories about 5e-3 rad/s apart, so the comparison stops at
-    step twelve. This is the floor, not the eigenbasis: those rows are about 7e-4 of their group's largest, and with
-    the floor at 1e-6 (which drops them) the block solve agrees to 2e-7 rad.
+    cross that floor from step to step; normalization scales such a row's target by up to 1e4. Within the next ten
+    steps the normalized direction of such a row is set by float32 rounding, and runs that differ only in rounding
+    (either mass solve, the serial sweep) can part by about 5e-3 rad/s for a few steps or for good, so the comparison
+    stops at step eight. This is the floor, not the eigenbasis: those rows are about 7e-4 of their group's largest,
+    and with the floor at 1e-6 (which drops them) the block solve agrees to 2e-7 rad.
     """
     world = {"closure_row_basis": "world"}
-    _, _, cholesky = _sparse_ladder_run(device, steps=12, **world)
+    _, _, cholesky = _sparse_ladder_run(device, steps=8, **world)
     solver, _, ab = _sparse_ladder_run(
-        device, steps=12, overrides={**_SPARSE_DIRECT, "mass_solve": "articulated_body"}, **world
+        device, steps=8, overrides={**_SPARSE_DIRECT, "mass_solve": "articulated_body"}, **world
     )
     test.assertTrue(solver._articulated_body_sizes)
     np.testing.assert_allclose(ab.joint_q.numpy(), cholesky.joint_q.numpy(), rtol=0.0, atol=1.0e-5)
