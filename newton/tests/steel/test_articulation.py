@@ -6105,8 +6105,9 @@ def test_closure_row_basis_rejects_unknown_values(test, device):
 _SPARSE_DIRECT = {"closure_direct_factor": "sparse", "closure_direct_eps": 1.0e-3}
 
 
-def _sparse_ladder_run(device, steps, overrides=None, units=4, iterations=2, capture=None, **solver_kwargs):
-    """Step the closure ladder (two worlds) from a random velocity; ``capture`` records one solve's system."""
+def _sparse_ladder_run(device, steps, overrides=None, units=4, iterations=2, capture=None, start=None, **solver_kwargs):
+    """Step the closure ladder (two worlds) from a random velocity, or from ``start = (joint_q, joint_qd)``;
+    ``capture`` records the last solve's system."""
     from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
 
     model = _build_closure_ladder(device, offsets=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], units=units)
@@ -6120,6 +6121,9 @@ def _sparse_ladder_run(device, steps, overrides=None, units=4, iterations=2, cap
         )
     state_0, state_1 = model.state(), model.state()
     state_0.joint_qd.assign(np.random.default_rng(3).uniform(-0.5, 0.5, model.joint_dof_count).astype(np.float32))
+    if start is not None:
+        state_0.joint_q.assign(start[0])
+        state_0.joint_qd.assign(start[1])
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
     control = model.control()
     original = closure_direct_sparse.launch_solve
@@ -6148,10 +6152,23 @@ def test_sparse_direct_closure_solve_matches_float64(test, device):
     """One sparse direct solve (factor, refinement, impulses) against a float64 dense solve of the same system.
 
     The reference assembles ``K = H + J^T W J`` densely from the solve's own rows, row weights and ancestor-layout
-    mass matrix and solves it with NumPy; the GPU result must match it to float32 accuracy in every world.
+    mass matrix and solves it with NumPy; the GPU result must match it to float32 accuracy in every world. Besides
+    the third step with the default rows, it checks the world-axis rows' solves at steps 13, 20 and 60, where the
+    comparisons of :func:`test_sparse_direct_closure_solve_matches_the_serial_sweep` have parted.
     """
+    for steps, kwargs in (
+        (3, {}),
+        (13, {"closure_row_basis": "world"}),
+        (20, {"closure_row_basis": "world"}),
+        (60, {"closure_row_basis": "world"}),
+    ):
+        with test.subTest(steps=steps, **kwargs):
+            _check_sparse_solve_against_float64(test, device, steps, **kwargs)
+
+
+def _check_sparse_solve_against_float64(test, device, steps, **solver_kwargs):
     cap = {}
-    solver, _, _ = _sparse_ladder_run(device, steps=3, capture=cap)
+    solver, _, _ = _sparse_ladder_run(device, steps=steps, capture=cap, **solver_kwargs)
     buf = solver._closure_direct_sparse
     plan = buf.plan
     # Several supernodes on several elimination-tree levels: the factor is not a single dense block.
@@ -6208,8 +6225,9 @@ def test_sparse_direct_closure_solve_matches_the_serial_sweep(test, device):
     rad and 1e-5 rad/s on velocities of 0.5 rad/s, and sixty steps keep the closure gaps at float32 rounding. The
     reference uses plain sweeps: Nesterov sweeps (the CUDA default) converge further toward the unregularized
     solution. Both use world-axis closure rows. The ladder keeps live closure rows just above the absolute row floor
-    (see :func:`test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve`), so the comparison stops at
-    step eight.
+    (see :func:`test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve`), and the two runs part
+    later (by 5e-2 rad/s at step sixty), so the comparison stops at step eight;
+    :func:`test_sparse_direct_closure_solve_steps_like_the_other_routes_from_late_states` checks the later states.
     """
     world = {"closure_row_basis": "world"}
     _, _, serial = _sparse_ladder_run(device, steps=8, overrides={}, iterations=256, nesterov_momentum=False, **world)
@@ -6231,10 +6249,11 @@ def test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve(tes
     either way. Eight steps agree to 1e-5 rad/s. Both runs use world-axis rows. The ladder keeps live closure rows
     of norm 1.0e-4 to 3e-4 before normalization, just above the absolute row floor (``|J|^2 > 1e-8``), and others
     cross that floor from step to step; normalization scales such a row's target by up to 1e4. Within the next ten
-    steps the normalized direction of such a row is set by float32 rounding, and runs that differ only in rounding
-    (either mass solve, the serial sweep) can part by about 5e-3 rad/s for a few steps or for good, so the comparison
-    stops at step eight. This is the floor, not the eigenbasis: those rows are about 7e-4 of their group's largest,
-    and with the floor at 1e-6 (which drops them) the block solve agrees to 2e-7 rad.
+    steps the runs part, by about 5e-3 rad/s and on the block solve by up to 6e-2 rad/s by step twenty, so the
+    comparison stops at step eight; from the same later states the two mass solves step alike
+    (:func:`test_sparse_direct_closure_solve_steps_like_the_other_routes_from_late_states`). The rows near the floor
+    are about 7e-4 of their group's largest, and with the floor at 1e-6 (which drops them) the block solve agrees to
+    2e-7 rad.
     """
     world = {"closure_row_basis": "world"}
     _, _, cholesky = _sparse_ladder_run(device, steps=8, **world)
@@ -6244,6 +6263,30 @@ def test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve(tes
     test.assertTrue(solver._articulated_body_sizes)
     np.testing.assert_allclose(ab.joint_q.numpy(), cholesky.joint_q.numpy(), rtol=0.0, atol=1.0e-5)
     np.testing.assert_allclose(ab.joint_qd.numpy(), cholesky.joint_qd.numpy(), rtol=0.0, atol=1.0e-4)
+
+
+def test_sparse_direct_closure_solve_steps_like_the_other_routes_from_late_states(test, device):
+    """From the same late ladder state, one step of each closure route gives the same velocities.
+
+    The ladder comparisons above stop at step eight because the runs part later. Here the states the Cholesky direct
+    solve reaches after 10, 13, 20 and 60 steps (world-axis rows) are stepped once more, each by a fresh solver: the
+    Cholesky and articulated-body direct solves and the 256-iteration plain serial sweep. They agree as closely as
+    on the first step, so the parted trajectories do not come from one route stepping a state differently.
+    """
+    world = {"closure_row_basis": "world"}
+    ab = {**_SPARSE_DIRECT, "mass_solve": "articulated_body"}
+    for steps in (10, 13, 20, 60):
+        _, _, state = _sparse_ladder_run(device, steps=steps, **world)
+        start = (state.joint_q.numpy(), state.joint_qd.numpy())
+        _, _, cholesky = _sparse_ladder_run(device, steps=1, start=start, **world)
+        for route, kwargs in (
+            ("articulated_body", {"overrides": ab}),
+            ("serial", {"overrides": {}, "iterations": 256, "nesterov_momentum": False}),
+        ):
+            with test.subTest(steps=steps, route=route):
+                _, _, other = _sparse_ladder_run(device, steps=1, start=start, **kwargs, **world)
+                np.testing.assert_allclose(other.joint_q.numpy(), cholesky.joint_q.numpy(), rtol=0.0, atol=1.0e-6)
+                np.testing.assert_allclose(other.joint_qd.numpy(), cholesky.joint_qd.numpy(), rtol=0.0, atol=1.0e-4)
 
 
 def test_sparse_direct_closure_solve_is_independent_of_block_size(test, device):
@@ -7979,7 +8022,7 @@ def test_sparse_direct_joint_rows_match_the_serial_sweep(test, device):
     closure instead, and ``nesterov_momentum=True`` accelerates the compact sweep. Against 256 plain serial
     iterations: trajectories within 5e-4 rad, limits held to float32 rounding,
     mimic rows as exact as the serial sweep's, the same linear momentum to 0.3% (the floating cases' only leak is the
-    implicit drives', which change it by up to 85% in both runs along each run's own trajectory). A limit pushing
+    implicit drives', which change it by 85% to 114% in both runs along each run's own trajectory). A limit pushing
     through the four-bar loads the closure; with ``closure_direct_eps = 1e-4`` its compliance in the regularized
     factor leaves the loop open by about 2e-5 m (serial: 2e-7 m), while the other cases keep it at float32 rounding.
     """
@@ -9639,6 +9682,7 @@ for _name in (
     "test_sparse_direct_closure_solve_matches_float64",
     "test_sparse_direct_closure_solve_matches_the_serial_sweep",
     "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
+    "test_sparse_direct_closure_solve_steps_like_the_other_routes_from_late_states",
     "test_sparse_direct_closure_solve_is_independent_of_block_size",
     "test_sparse_direct_closure_solve_refactors_a_flat_scissor",
     "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
@@ -9699,6 +9743,7 @@ for _name in (
     "test_sparse_direct_closure_solve_matches_float64",
     "test_sparse_direct_closure_solve_matches_the_serial_sweep",
     "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
+    "test_sparse_direct_closure_solve_steps_like_the_other_routes_from_late_states",
     "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
     "test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step",
