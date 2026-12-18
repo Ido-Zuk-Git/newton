@@ -2880,6 +2880,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self,
         model: Model,
         *,
+        response_provider=None,
         solve_mode: Literal["serial", "colored"] = "serial",
         iterations: int = 12,
         baumgarte: float = 0.2,
@@ -3003,6 +3004,12 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Args:
             model: Model to simulate.
+            response_provider: Optional solver extension. Its ``prepare(solver, state_in, state_aug,
+                control, contacts, dt)`` may update the free velocity and matching response factors
+                in place before constraint assembly. Its ``finish`` receives the same arguments
+                after the velocity solve, before implicit velocity terms and integration. The
+                provider owns its buffers, must support the selected solver configuration, and
+                must enqueue capture-safe operations on the current stream during graph capture.
             solve_mode: Gauss-Seidel sweep order of the matrix-free solve, which never assembles
                 the Delassus matrix: it recomputes ``J v`` every iteration and uses only the
                 diagonal for preconditioning. ``"serial"`` (default) sweeps each world's rows in
@@ -4146,6 +4153,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_compliance = bool(contact_compliance)
         self._compliance = None
         super().__init__(model)
+        self.response_provider = response_provider
         self._solve_mode = solve_mode
         if model.requires_grad:
             raise NotImplementedError("SolverSteel does not support gradients (model.requires_grad=True).")
@@ -12234,6 +12242,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stage 4: constraint rows, responses Y = H^-1 J^T, diagonals and right-hand sides.
         self._profile_stage("rows")
+        provider = self.response_provider
+        if provider is not None:
+            provider.prepare(self, state_in, state_aug, control, contacts, dt)
         self._stage4_build_rows(state_in, state_aug, control, contacts, dt)
         if body_parent_f is not None and self._preelim_active and self._connect_count:
             wp.launch(
@@ -12247,6 +12258,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
         self._profile_stage("solve")
         self._solve_matrix_free(state_in, state_aug, contacts, dt)
+        if provider is not None:
+            provider.finish(self, state_in, state_aug, control, contacts, dt)
         if self._ivt_buffers is not None:
             self._profile_stage("velocity_terms")
             self._apply_implicit_velocity_terms(state_in, state_aug, stage3_qd, dt)
