@@ -299,23 +299,26 @@ def _build_chain_and_ball(device, links):
 
 def test_rejects_wrong_gradient_configs_on_long_chains(test, device):
     """Options with wrong gradients on articulations of four or more links raise there, and are accepted below that."""
+    # SolverSteel's own defaults; this module's wrapper picks the unrolled adjoint, which accepts them all.
+    Steel = newton.solvers.SolverSteel
     barrier = steel.DifferentiableOptions(pgs_adjoint="barrier")
     short, long = _build_chain_and_ball(device, 3), _build_chain_and_ball(device, 4)
-    SolverSteel(long, differentiable=True, friction_anchor_beta=0.2)
-    SolverSteel(long, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.0)
-    SolverSteel(short, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
+    Steel(long, differentiable=True, friction_anchor_beta=0.2)
+    Steel(long, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.0)
+    Steel(short, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
     with test.assertRaisesRegex(ValueError, 'friction_anchor_beta=0 with pgs_adjoint="barrier"'):
-        SolverSteel(long, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
+        Steel(long, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
     if wp.get_device(device).is_cuda:
         # Free-body angular friction runs on CUDA only.
-        SolverSteel(short, differentiable=True, free_rigid_rolling_friction=0.001)
-        SolverSteel(long, differentiable=True, free_rigid_rolling_friction=0.0)
+        Steel(short, differentiable=True, free_rigid_rolling_friction=0.001)
+        Steel(long, differentiable=True, free_rigid_rolling_friction=0.0)
+        SolverSteel(long, differentiable=True, free_rigid_rolling_friction=0.001)
         with test.assertRaisesRegex(ValueError, "no free-body rolling friction"):
-            SolverSteel(long, differentiable=True, free_rigid_rolling_friction=0.001)
+            Steel(long, differentiable=True, free_rigid_rolling_friction=0.001)
         with test.assertRaisesRegex(ValueError, "no free-body rolling friction"):
-            SolverSteel(long, differentiable=True, differentiable_options=barrier, free_rigid_rolling_friction=0.001)
+            Steel(long, differentiable=True, differentiable_options=barrier, free_rigid_rolling_friction=0.001)
         with test.assertRaisesRegex(ValueError, "no contact torsion or free-body angular friction"):
-            SolverSteel(
+            Steel(
                 long,
                 differentiable=True,
                 differentiable_options=barrier,
