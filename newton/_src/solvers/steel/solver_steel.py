@@ -3848,6 +3848,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``DifferentiableOptions.deterministic_adjoint`` is False. Contact buffers take about nine times
                 the default step's memory per environment and step.
 
+                Known issue: when an articulation of four or more links is in contact, the implicit and
+                barrier adjoints can return wrong gradients, some with the wrong sign, with friction anchors
+                (``friction_anchor_beta > 0``, the default), contact torsion or free-body rolling friction,
+                while the forward residual is small and no diagnostics flag is set. On such scenes the mirrored
+                unrolled adjoint matched finite differences except with contact torsion. Check gradients on
+                such scenes against finite differences of the forward.
+
                 Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
                 particles, rod joints, loop-closing joints or DISTANCE joint limits, and the solver uses
                 ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``,
