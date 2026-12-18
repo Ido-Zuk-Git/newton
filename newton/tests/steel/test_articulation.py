@@ -5378,9 +5378,13 @@ def _first_step_closure_gaps(model, joint_q=None):
     return _first_step_closure_rows(model, joint_q)[:2]
 
 
-def _first_step_closure_rows(model, joint_q=None):
-    """Step once; return :func:`_first_step_closure_gaps` and each closure's three normalized point rows of ``J``."""
-    solver = SolverSteel(model, iterations=1)
+def _first_step_closure_rows(model, joint_q=None, overrides=None):
+    """Step once; return :func:`_first_step_closure_gaps` and each closure's three normalized point rows of ``J``.
+
+    ``overrides`` selects another closure solve; the sparse direct solve keeps no dense ``J``, so its rows are ``None``.
+    """
+    with kernel_overrides(overrides or {}):
+        solver = SolverSteel(model, iterations=1)
     state, out = model.state(), model.state()
     if joint_q is not None:
         state.joint_q.assign(np.asarray(joint_q, dtype=np.float32))
@@ -5390,6 +5394,8 @@ def _first_step_closure_rows(model, joint_q=None):
     inv_norm = solver._connect_row_inv_norm.numpy()[:, :3]
     phi = np.stack([solver._phi.numpy()[worlds[k], slots[k] : slots[k] + 3] for k in range(len(slots))])
     gaps = np.divide(phi, inv_norm, out=np.zeros_like(phi), where=inv_norm > 0.0)
+    if solver._closure_ds_active:
+        return gaps, inv_norm, None
     group_idx = solver._art_group_idx.numpy()
     rows = []
     for k, art in enumerate(solver._connect_art.numpy()):
@@ -5398,7 +5404,7 @@ def _first_step_closure_rows(model, joint_q=None):
     return gaps, inv_norm, np.stack(rows)
 
 
-def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
+def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device, overrides=None):
     """Closure rows keep offsets below float32 spacing at the articulation's world position.
 
     Each mechanism is built at the origin and far out, where its small offset is below the float32 spacing of the
@@ -5416,7 +5422,9 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
     - a kinematic parent of another articulation, both roots PRISMATIC at x = 4096 m translated by 2**-13 m: the
       parent's anchor takes its own articulation's relative pose.
 
-    Every mechanism's point rows must also match between the two placements.
+    Every mechanism's point rows must also match between the two placements. ``overrides`` selects the sparse direct
+    solve, which builds its own rows, takes one articulation per world (so it skips the kinematic parent of another
+    articulation) and keeps no dense ``J`` to compare.
     """
     inertia = wp.mat33(np.eye(3) * 0.01)
 
@@ -5511,9 +5519,11 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
         ("closure at a FREE child's COM", closure_at_a_free_child_com, 4096.0),
         ("kinematic parent of another articulation", kinematic_parent_of_another_articulation, 4096.0),
     ):
+        if overrides is not None and build is kinematic_parent_of_another_articulation:
+            continue
         active, rows = [], []
         for x in (0.0, far):
-            gaps, inv_norm, J = _first_step_closure_rows(*build(x))
+            gaps, inv_norm, J = _first_step_closure_rows(*build(x), overrides=overrides)
             active.append(inv_norm > 0.0)
             rows.append(J)
             with test.subTest(mechanism=name, x=x):
@@ -5525,7 +5535,8 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
                     np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-9)
         with test.subTest(mechanism=name):
             np.testing.assert_array_equal(active[1], active[0])
-            np.testing.assert_allclose(rows[1], rows[0], rtol=0.0, atol=1.0e-6)
+            if rows[0] is not None:
+                np.testing.assert_allclose(rows[1], rows[0], rtol=0.0, atol=1.0e-6)
 
 
 def test_closure_rows_follow_a_joint_listed_before_its_parent(test, device):
@@ -9764,6 +9775,13 @@ for _name, _func in (
         overrides=_SPARSE_DIRECT,
         iterations=2,
     )
+add_function_test(
+    TestSteelSparseDirectClosureSolve,
+    "test_sparse_direct_closure_rows_keep_sub_ulp_offsets_far_from_the_origin",
+    test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin,
+    devices=get_cuda_test_devices(),
+    overrides=_SPARSE_DIRECT,
+)
 
 # Planar double pendulum for velocity_terms_theta: hinges about -y (angles grow from +x toward +z), gravity -z.
 _DP_L1, _DP_LC1, _DP_LC2 = 0.3, 0.15, 0.12  # [m]
