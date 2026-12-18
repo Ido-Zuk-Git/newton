@@ -50,7 +50,9 @@ class TestResponseProvider(unittest.TestCase):
                 np.testing.assert_allclose(provider.result.numpy(), provider.velocity.numpy(), atol=1e-6)
                 np.testing.assert_allclose(out.joint_qd.numpy(), provider.result.numpy(), atol=1e-6)
                 self.assertAlmostEqual(float(out.joint_q.numpy()[0]), 0.0025, places=6)
-                solver.response_provider = None
+                with self.assertRaises(AttributeError):
+                    solver.response_provider = None
+                solver = SolverSteel(model)
                 solver.step(state, out, None, None, 0.01)
                 self.assertEqual(len(provider.calls), 2)
                 np.testing.assert_allclose(out.joint_qd.numpy(), 0.0, atol=1e-6)

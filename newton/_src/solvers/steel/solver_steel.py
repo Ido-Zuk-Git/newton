@@ -2560,6 +2560,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     )
 
     # Constructor options. Most are fixed at construction; the _StepOption ones are read at every step.
+    response_provider = _ConstructionOption()
     solve_mode = _ConstructionOption()
     iterations = _ConstructionOption()
     baumgarte = _StepOption(lambda name, value: float(value))
@@ -4153,7 +4154,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_compliance = bool(contact_compliance)
         self._compliance = None
         super().__init__(model)
-        self.response_provider = response_provider
+        self._response_provider = response_provider
         self._solve_mode = solve_mode
         if model.requires_grad:
             raise NotImplementedError("SolverSteel does not support gradients (model.requires_grad=True).")
@@ -12242,7 +12243,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stage 4: constraint rows, responses Y = H^-1 J^T, diagonals and right-hand sides.
         self._profile_stage("rows")
-        provider = self.response_provider
+        provider = self._response_provider
         if provider is not None:
             provider.prepare(self, state_in, state_aug, control, contacts, dt)
         self._stage4_build_rows(state_in, state_aug, control, contacts, dt)
