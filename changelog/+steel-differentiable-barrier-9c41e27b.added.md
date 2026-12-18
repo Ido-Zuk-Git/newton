@@ -1,1 +1,0 @@
-Add an experimental `pgs_adjoint="barrier"` backward to `SolverSteel(differentiable=True)`: the hard forward is kept and each world differentiates a log-barrier contact problem on the same rows, with Coulomb-cone friction, a softplus gap and per-world damped/fallback flags in `DifferentiableDiagnostics`.

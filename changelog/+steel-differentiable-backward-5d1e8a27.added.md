@@ -1,1 +1,0 @@
-Add experimental `newton.solvers.steel.DifferentiableOptions` for `SolverSteel(differentiable=True)`: truncated and implicit PGS adjoints (with corrections toward the undamped implicit solve and a per-world error estimate), and per-world backward diagnostics (`SolverSteel.differentiable_diagnostics`) with optional zeroing of non-finite world adjoints.
