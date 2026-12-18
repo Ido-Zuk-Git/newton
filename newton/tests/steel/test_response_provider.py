@@ -56,3 +56,45 @@ class TestResponseProvider(unittest.TestCase):
                 solver.step(state, out, None, None, 0.01)
                 self.assertEqual(len(provider.calls), 2)
                 np.testing.assert_allclose(out.joint_qd.numpy(), 0.0, atol=1e-6)
+
+    def test_coupled_velocity_limit(self):
+        # Uncoupled sibling sliders ordinarily qualify for diagonal response.
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        joints = []
+        for axis, limit in [(newton.Axis.X, 0.1), (newton.Axis.Y, 1.0)]:
+            body = b.add_link()
+            b.add_shape_sphere(body, radius=0.1)
+            joints.append(b.add_joint_prismatic(-1, body, axis=axis, velocity_limit=limit))
+        b.add_articulation(joints)
+        model = b.finalize(device=wp.get_device())
+
+        class Coupled(_Impulse):
+            def prepare(self, solver, *args):
+                super().prepare(solver, *args)
+                wp.copy(solver._L_by_size[2], self.factor)
+
+        provider = Coupled(model)
+        L = np.array([[2, 0], [1, 1]], dtype=np.float32)
+        provider.factor = wp.array(L[None], device=model.device)
+        solver = SolverSteel(model, response_provider=provider, enable_joint_velocity_limits=True)
+        state, out = model.state(), model.state()
+        solver.step(state, out, None, None, 0.01)
+        # H^-1 e_x = (0.5, -0.5). Limiting x transfers velocity to y.
+        dv = provider.result.numpy() - provider.velocity.numpy()
+        np.testing.assert_allclose(L @ L.T @ dv, [-0.30, 0.0], atol=2e-5)
+        np.testing.assert_allclose(out.joint_qd.numpy(), [0.10, 0.15], atol=2e-5)
+        self.assertEqual(provider.calls, ["prepare", "finish"])
+
+    def test_incompatible_passes(self):
+        b = newton.ModelBuilder()
+        b.add_shape_sphere(b.add_body(), radius=0.1)
+        model = b.finalize(device=wp.get_device())
+        for settings in (
+            {"velocity_terms_theta": 0.25},
+            {"velocity_iterations": 1},
+            {"update_mass_matrix_interval": 2},
+            {"enable_bilateral_preelimination": True},
+            {"enable_sleeping": True},
+        ):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                SolverSteel(model, response_provider=_Impulse(model), **settings)

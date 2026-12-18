@@ -1272,7 +1272,7 @@ class _SteelModelPlan:
     world_count: int
 
     @classmethod
-    def build(cls, model: Model, kinematic_dof_mask: np.ndarray) -> "_SteelModelPlan":
+    def build(cls, model: Model, kinematic_dof_mask: np.ndarray, *, dense_response: bool = False) -> "_SteelModelPlan":
         """Build the immutable response layout from physical model topology.
 
         Global articulations (world ``-1``) are solved in world 0. An articulation's tree
@@ -1340,6 +1340,10 @@ class _SteelModelPlan:
             single = np.flatnonzero(tree_count == 1)
             single_joint = first_joints[single]
             free_rigid = single[(joint_type[single_joint] == int(JointType.FREE)) & (joint_parent[single_joint] == -1)]
+            if dense_response:
+                # A provider can change every entry of L, including coupling
+                # between rotation and translation of a single free root.
+                free_rigid = free_rigid[:0]
             is_free_rigid[free_rigid] = 1
             free_rigid_body_indices = joint_child[first_joints[free_rigid]]
 
@@ -3005,10 +3009,15 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Args:
             model: Model to simulate.
-            response_provider: Optional solver extension. Its ``prepare(solver, state_in, state_aug,
+            response_provider: Internal extension point with a version-specific ABI. Its ``prepare(solver, state_in, state_aug,
                 control, contacts, dt)`` may update the free velocity and matching response factors
                 in place before constraint assembly. Its ``finish`` receives the same arguments
-                after the velocity solve, before implicit velocity terms and integration. The
+                after the velocity solve and before integration. Only the lower triangles of
+                ``solver._L_by_size`` (positive Cholesky factors) and ``solver._v_hat`` may
+                be modified in prepare. Read ``solver._v_out`` in finish. All other solver,
+                state and augmented arrays are borrowed, read-only and valid only during
+                the call. Requires fresh dense factors, immediate response, no sleeping,
+                loop closures, pre-elimination or subsequent velocity passes. The
                 provider owns its buffers, must support the selected solver configuration, and
                 must enqueue capture-safe operations on the current stream during graph capture.
             solve_mode: Gauss-Seidel sweep order of the matrix-free solve, which never assembles
@@ -4660,7 +4669,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._update_kinematic_state()
         # Fully kinematic free bodies are removed from the response mapping; their
         # prescribed motion enters the contact targets of the rows that touch them.
-        self._model_plan = _SteelModelPlan.build(model, self._kinematic_dof_mask_host)
+        self._model_plan = _SteelModelPlan.build(
+            model, self._kinematic_dof_mask_host, dense_response=response_provider is not None
+        )
+        if response_provider is not None:
+            if not all(callable(getattr(response_provider, name, None)) for name in ("prepare", "finish")):
+                raise TypeError("response_provider must implement prepare and finish")
+            for condition, option in (
+                (self._ivt_buffers is not None, "implicit velocity terms"),
+                (self._enable_bilateral_preelimination, "bilateral pre-elimination"),
+                (self._velocity_iterations, "velocity iterations"),
+                (self._articulated_contact_response != "immediate", "propagation"),
+                (self._enable_sleeping, "sleeping"),
+                (self._update_mass_matrix_interval != 1, "cached mass factors"),
+                (self._mass_solve != "cholesky", "articulated-body response"),
+                (np.any(self._model_plan.loop_joint_articulation >= 0), "loop joints"),
+            ):
+                if condition:
+                    raise ValueError(f"response_provider is incompatible with {option}")
         if self._color_immediate:
             # With one responding articulation per world, each contact conflicts
             # with every other contact in that world. Its colors are singletons
@@ -4848,6 +4874,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
         )
         self._articulation_constraint_max = self._requested_dense_max_constraints
+        if self._response_provider is not None and self._connect_count:
+            raise ValueError("response_provider is incompatible with loop closures")
         self._setup_diagonal_mass(model)
         self._setup_sparse_diagonal(model)
         self._setup_sparse_mass_matrix(model)
@@ -8808,7 +8836,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         the dense row and response storage.
         """
         self._diagonal_mass_sizes = frozenset()
-        if not self._kernel_overrides.get("diagonal_mass", True):
+        if self._response_provider is not None or not self._kernel_overrides.get("diagonal_mass", True):
             return
         # The propagation response builds its responses from dense factors.
         if self._articulated_contact_response != "immediate":
@@ -9501,7 +9529,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._sparse_topology_groups = ()
         self._sparse_topos_by_size = {}
         if (
-            not self._kernel_overrides.get("sparse_mass_matrix", True)
+            self._response_provider is not None
+            or not self._kernel_overrides.get("sparse_mass_matrix", True)
             or self._mass_solve == "articulated_body"
             or self._sparse_diagonal_contact_solve
         ):
