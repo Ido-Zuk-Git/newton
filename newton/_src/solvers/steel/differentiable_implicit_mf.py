@@ -382,7 +382,9 @@ def mf_classify_and_compact(
                 else:
                     row_class[world, i] = ROW_SPIN_SLIDE
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
-            bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
+            bound = spin_bound(
+                world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam, slide_tolerance
+            )
             tau = lam[world, i]
             if bound > 0.0 and diag_raw[world, i] > 0.0:
                 if spin_sticks(tau, w[world, i], diag_raw[world, i], bound, slide_tolerance):
@@ -500,7 +502,9 @@ def mf_classify_rows(
             else:
                 cls = ROW_SPIN_SLIDE
     elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
-        bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
+        bound = spin_bound(
+            world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam, slide_tolerance
+        )
         tau = lam[world, i]
         if bound > 0.0 and diag_raw[world, i] > 0.0:
             if spin_sticks(tau, w[world, i], diag_raw[world, i], bound, slide_tolerance):

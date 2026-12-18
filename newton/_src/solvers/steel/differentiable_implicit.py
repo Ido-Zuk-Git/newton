@@ -90,8 +90,12 @@ def spin_bound(
     torsion_group: wp.array2d[int],
     torsion_radius: wp.array2d[float],
     lam: wp.array2d[float],
+    slide_tolerance: float,
 ) -> float:
-    """Spin bound of _dense_torsion_sweep at ``lam``: ``r max(mu sum lambda_n - sum |lambda_t|, 0)`` over the group."""
+    """Spin bound of _dense_torsion_sweep at ``lam``: ``r max(mu sum lambda_n - sum |lambda_t|, 0)`` over the group.
+
+    Zero once the members' sliding uses all but ``slide_tolerance`` of the budget, as when every member pair slides.
+    """
     load = float(0.0)
     sliding = float(0.0)
     for n in range(m):
@@ -101,7 +105,10 @@ def spin_bound(
                 a = lam[world, n + 1]
                 b = lam[world, n + 2]
                 sliding += wp.sqrt(a * a + b * b)
-    return torsion_radius[world, spin] * wp.max(wp.max(row_mu[world, spin], 0.0) * load - sliding, 0.0)
+    budget = wp.max(row_mu[world, spin], 0.0) * load
+    if budget - sliding <= slide_tolerance * budget:
+        return 0.0
+    return torsion_radius[world, spin] * (budget - sliding)
 
 
 @wp.func
@@ -420,7 +427,9 @@ def pgs_implicit_adjoint(
                 M[world, i, parent] = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
                 row_class[world, i] = ROW_SPIN_SLIDE
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
-            bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
+            bound = spin_bound(
+                world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam, slide_tolerance
+            )
             tau = lam[world, i]
             # A spin row without mobility (e.g. between two bodies whose relative spin no DOF moves) stays at zero.
             if bound <= 0.0 or C[world, i, i] <= 0.0:
@@ -771,7 +780,9 @@ def pgs_implicit_adjoint_tiled(
                     if lane == 0:
                         row_class[world, i] = ROW_SPIN_SLIDE
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
-            bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
+            bound = spin_bound(
+                world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam, slide_tolerance
+            )
             tau = lam[world, i]
             part = float(0.0)
             for j in range(lane, m, LANES):

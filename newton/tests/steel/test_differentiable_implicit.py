@@ -10,6 +10,7 @@ import warp as wp
 
 import newton
 from newton.solvers import SolverSteel, steel
+from newton.tests.steel._fixtures import set_torsion_radius
 from newton.tests.steel.test_differentiable import (
     _CONTACT_OPTIONS,
     _DT,
@@ -571,13 +572,29 @@ def test_patch_cable_slip_gradient_matches_finite_difference(test, device):
 
     A pair projected before its region's later normal row ends the sweep inside its disk while it slips.
     """
+    _check_cable_slip_gradient(test, device, {})
+
+
+def test_torsion_cable_slip_gradient_matches_finite_difference(test, device):
+    """A cable dragged over the ground with contact torsion: every member pair slides, so no spin budget remains."""
+    _check_cable_slip_gradient(test, device, {"friction_anchor_beta": 0.0}, torsion_radius=0.005)
+
+
+def _check_cable_slip_gradient(test, device, overrides, torsion_radius=0.0):
+    """Compare a cable step's taped joint_qd gradient with central differences of the default step."""
     links, settle, dt = 4, 24, 1.0 / 240.0
     options = {
         k: v
         for k, v in _PRODUCTION_PROFILE.items()
         if k not in ("free_rigid_rolling_friction", "free_rigid_torsional_friction")
     }
-    options["iterations"] = 128
+    options.update(overrides, iterations=128)
+
+    def build():
+        model = _build_cable_on_ground(device, links)
+        if torsion_radius > 0.0:
+            set_torsion_radius(model, torsion_radius)
+        return model
 
     def rollout(model, solver, qd_offset=None, tape=None):
         pipeline = newton.CollisionPipeline(
@@ -610,7 +627,7 @@ def test_patch_cable_slip_gradient_matches_finite_difference(test, device):
             dopts = steel.DifferentiableOptions(implicit_refinement=2)
             return SolverSteel(model, differentiable=True, differentiable_options=dopts, **options)
 
-    model = _build_cable_on_ground(device, links)
+    model = build()
     rng = np.random.default_rng(7)
     wq = rng.normal(size=model.joint_coord_count)
     wqd = rng.normal(size=model.joint_dof_count)
@@ -626,7 +643,7 @@ def test_patch_cable_slip_gradient_matches_finite_difference(test, device):
 
     def loss(offset):
         # Untaped, the differentiable solver runs the default step.
-        reference = _build_cable_on_ground(device, links)
+        reference = build()
         final = rollout(reference, make(reference), qd_offset=offset.astype(np.float32))[-1]
         return float(wq @ final.joint_q.numpy() + wqd @ final.joint_qd.numpy())
 
@@ -656,6 +673,10 @@ for _device in get_test_devices():
         test_patch_grasp_gradient_matches_finite_difference,
         test_patch_cable_slip_gradient_matches_finite_difference,
     ):
+        add_function_test(TestSteelDifferentiableImplicit, _test.__name__, _test, devices=[_device])
+    # Contact torsion runs on CUDA only.
+    if _device.is_cuda:
+        _test = test_torsion_cable_slip_gradient_matches_finite_difference
         add_function_test(TestSteelDifferentiableImplicit, _test.__name__, _test, devices=[_device])
 
 

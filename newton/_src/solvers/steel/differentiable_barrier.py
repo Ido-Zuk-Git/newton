@@ -1104,7 +1104,9 @@ def pgs_barrier_adjoint(
                 unsupported += 1
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             # Sticking spin rows hold v = 0 like active limits, sliding ones their bound; a zero bound keeps tau = 0.
-            bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
+            bound = spin_bound(
+                world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam, slide_tolerance
+            )
             tau = lam[world, i]
             if bound > 0.0 and C[world, i, i] > 0.0:
                 if lane == 0:
