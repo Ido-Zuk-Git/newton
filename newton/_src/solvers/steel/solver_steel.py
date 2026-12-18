@@ -6070,6 +6070,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.CONSTRAINT_PROPERTIES
         )
         capturing = self.model.device.is_capturing
+        if capturing:
+            self._check_tendon_notification_capturable(flags)
         recount_coupling = bool(self._symmetric_momentum and flags & coupling_inputs and not capturing)
         if recount_coupling:
             # Before anything reads a replaced array.
@@ -7731,6 +7733,46 @@ class SolverSteel(SolverBase, CouplingInterface):
                             gap[k] = np.inf
             plan.configure_limit_gate(gap, model.device)
         return plan
+
+    def _check_tendon_notification_capturable(self, flags: ModelFlags | int) -> None:
+        """Raise before a notification under CUDA graph capture would re-derive tendon tables on the host.
+
+        Tendon and actuator notifications rebuild the tables; joint DOF and reference-pose notifications resolve the
+        rest length of a tendon spring with an automatic ``springlength`` again, and inertia notifications the
+        ``dampratio`` gains of tendon position actuators. All of these read the model on the host, which a capture
+        cannot record.
+        """
+        tendon = self._tendon
+        if not tendon.count:
+            return
+        dof_inertial = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+        reason = None
+        if flags & (ModelFlags.TENDON_PROPERTIES | ModelFlags.ACTUATOR_PROPERTIES):
+            reason = "tendon and actuator notifications rebuild the tendon tables on the host"
+        elif flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES) and (
+            tendon.auto_spring
+        ):
+            reason = (
+                f"the spring of tendon '{tendon.first_auto_spring_label}' has an automatic springlength, whose rest "
+                "length joint DOF and reference-pose notifications resolve again on the host; give it an explicit "
+                "springlength to notify under capture"
+            )
+        elif (
+            flags
+            & (
+                ModelFlags.JOINT_PROPERTIES
+                | dof_inertial
+                | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
+                | ModelFlags.BODY_INERTIAL_PROPERTIES
+            )
+            and tendon.biasprm is not None
+        ):
+            reason = "the dampratio gains of tendon position actuators are resolved again on the host"
+        if reason is not None:
+            raise RuntimeError(
+                f"SolverSteel.notify_model_changed() must run outside CUDA graph capture for these flags: {reason}. "
+                "Notify before capturing, then capture again."
+            )
 
     def _refresh_tendon_plan(self) -> None:
         """Re-read the tendon and tendon-actuator properties after a ``TENDON_PROPERTIES`` or ``ACTUATOR_PROPERTIES``

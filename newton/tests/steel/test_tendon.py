@@ -1397,6 +1397,37 @@ def test_tendon_joint_notifications_are_capturable(test, device):
     test.assertTrue(np.isfinite(run.state_1.joint_q.numpy()).all())
 
 
+def test_tendon_host_side_notifications_refuse_capture(test, device):
+    """Notifications that re-derive tendon tables on the host raise a named error under capture, before any change.
+
+    A fixed tendon spring without a springlength (MuJoCo's automatic rest length) resolves its rest length on the
+    host after joint DOF and reference-pose notifications; a tendon position actuator's dampratio after inertia
+    notifications; and tendon notifications rebuild the tables. Eager notifications still work, and the step still
+    captures and replays.
+    """
+    spring = f"""<mujoco>{_HEAD}<worldbody>{_frame(_slider("n", "0.5 0 1"))}</worldbody>
+      <tendon><fixed name="spring" stiffness="10"><joint joint="n" coef="1"/></fixed></tendon></mujoco>"""
+    servo = f"""<mujoco>{_HEAD}<worldbody>{_frame(_slider("n", "0.5 0 1"))}</worldbody>
+      <tendon><fixed name="t"><joint joint="n" coef="1"/></fixed></tendon>
+      <actuator><position tendon="t" kp="30" dampratio="1"/></actuator></mujoco>"""
+    joint_flags = newton.ModelFlags.JOINT_DOF_PROPERTIES | newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
+    for mjcf, flags, message in (
+        (spring, joint_flags, "tendon 'spring' has an automatic springlength"),
+        (servo, newton.ModelFlags.BODY_INERTIAL_PROPERTIES, "dampratio gains"),
+        (spring, newton.ModelFlags.TENDON_PROPERTIES, "rebuild the tendon tables"),
+    ):
+        with test.subTest(message=message):
+            run = _Run(mjcf, device, ctrl=[0.1] if mjcf is servo else None)
+            run.step(1.0e-3, 2)
+            with test.assertRaisesRegex(RuntimeError, message), wp.ScopedCapture(device):
+                run.solver.notify_model_changed(flags)
+            run.solver.notify_model_changed(flags)
+            with wp.ScopedCapture(device) as capture:
+                run.solver.step(run.state_0, run.state_1, run.control, None, 1.0e-3)
+            wp.capture_launch(capture.graph)
+            test.assertTrue(np.isfinite(run.state_1.joint_q.numpy()).all())
+
+
 class TestSteelTendon(unittest.TestCase):
     pass
 
@@ -1454,6 +1485,12 @@ add_function_test(
     TestSteelTendon,
     "test_tendon_joint_notifications_are_capturable",
     test_tendon_joint_notifications_are_capturable,
+    devices=get_selected_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelTendon,
+    "test_tendon_host_side_notifications_refuse_capture",
+    test_tendon_host_side_notifications_refuse_capture,
     devices=get_selected_cuda_test_devices(),
 )
 # The dropped rows print the device-side overflow warning, which the test captures itself.
