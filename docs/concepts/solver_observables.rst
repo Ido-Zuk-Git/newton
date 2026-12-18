@@ -334,8 +334,11 @@ Solver notes
 ^^^^^^^^^^^^
 
 :class:`~newton.solvers.SolverSteel` reports the linear part of each rigid contact force.
-The torque part is the couple of the rolling and spin friction rows of a free-body contact
-and zero for every other contact. Contacts whose rows were dropped for capacity
+The torque part is a pure couple: the couple of the rolling and spin friction rows of a free-body
+contact, and on the lead contact of a contact-torsion group of articulated contacts
+(``steel:min_torsional_patch_radius``) the couple of the group's spin row, about the axis that
+row turns about (the lead contact's normal, or for hydroelastic contacts the group's weighted
+mean normal). It is zero for every other contact. Contacts whose rows were dropped for capacity
 report zero. Contacts of sleeping islands whose rows are skipped report the force from the
 previous solver step on the same contacts buffer, when every step requests ``CONTACT_F``
 and each collision pass matches to the preceding step's recorded contact set; otherwise they
@@ -488,9 +491,7 @@ accelerations are expressed in the joint's parent frame.
 ``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing
 ``qacc_smooth``. RK4 evaluates it at an intermediate stage, and sleeping
 zeroes it for sleeping trees, so it is not supported with RK4 or
-``enable_sleeping=True`` either. Stepping with the deprecated
-``update_data_interval`` set to a value other than 1 raises
-:class:`ValueError` when it is requested.
+``enable_sleeping=True`` either.
 
 The constants are strings, so literal names work too:
 
@@ -776,9 +777,7 @@ forces are not frame-averaged forces; averaging or integration requires sampling
 the relevant substeps. Contact rows may change between collision updates.
 
 Selection controls observable writes and optional diagnostic work, not calculations
-needed by the dynamics or other requested fields. MuJoCo currently keeps its post-constraint RNE
-stage enabled after its first request, so omitting those observables does not
-necessarily avoid that internal computation on subsequent steps.
+needed by the dynamics or other requested fields.
 
 Adding solver observables
 -------------------------

@@ -7,7 +7,7 @@ import os
 import re
 import warnings
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import cache
 from typing import Literal
@@ -32,7 +32,13 @@ from ...sim import (
     State,
     StateFlags,
 )
-from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
+from ...sim.articulation import (
+    eval_articulation_body_inertia_about_root,
+    eval_articulation_motion_subspace,
+    eval_fk,
+    eval_jacobian,
+    eval_mass_matrix,
+)
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
@@ -78,7 +84,7 @@ from .contact_torsion import (
 )
 from .contact_unit_sweep import ContactUnitSweep
 from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu, reject_cpu_unsupported_features
-from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
+from .friction import FRICTION_PAIR_CUDA, PATCH_ELLIPSOID_CUDA, coupled_contact_cuda
 from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
 from .immediate_block import ImmediateBlock
 from .immediate_coloring import ImmediateColoring, packed_responses, packed_restitution
@@ -106,6 +112,10 @@ from .kernels import (
     MATERIAL_COMBINE_MULTIPLY,
     MF_META_ROW_TYPE_BITS,
     MF_META_ROW_TYPE_MASK,
+    MIMIC_COUPLED_ROWS,
+    MIMIC_COUPLING_SCALE,
+    MIMIC_DENSE_COUPLED_ROWS,
+    MIMIC_STAR_MIN_ROWS,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -153,6 +163,7 @@ from .kernels import (
     accumulate_row_watermarks,
     accumulate_sparse_diagonal_response_diag,
     accumulate_torsion_wrenches_from_impulses,
+    add_torsion_couples_to_contact_f,
     advance_world_contact_counters,
     allocate_connect_slots,
     allocate_joint_velocity_limit_slots,
@@ -189,6 +200,7 @@ from .kernels import (
     collect_propagation_units_ordered,
     collect_same_articulation_propagation_rows,
     compact_local_pair_candidates,
+    compare_mimic_coupling_inputs,
     compute_com_transforms,
     compute_compact_diagonal_inverse_mass,
     compute_composite_inertia,
@@ -214,7 +226,7 @@ from .kernels import (
     copy_unarticulated_body_state,
     count_propagation_joint_split,
     crba_fill_par_dof,
-    detect_active_mimic_stars,
+    detect_coupled_mimic_rows,
     diag_from_JY_par_art,
     diag_from_JY_world,
     eval_body_relative_poses,
@@ -252,11 +264,13 @@ from .kernels import (
     invalidate_propagation_connect_anchors,
     invert_lower_factor_grouped,
     local_solve_launch_gate,
+    map_contact_slots,
     map_propagation_contact_units,
     mark_propagation_bodies,
     mask_passive_spring_stiffness,
     max_propagation_articulation_activity,
     offset64,
+    place_propagation_ring_overflow,
     populate_connect_J_for_size,
     populate_joint_velocity_limit_J_for_size,
     populate_mimic_J_for_size,
@@ -312,6 +326,7 @@ from .kernels import (
     solve_diagonal_mass,
     solve_propagation_tree_dynamics,
     stash_body_velocities,
+    store_mimic_coupling_inputs,
     store_propagation_connect_impulses,
     subtract_arrays,
     trisolve_loop,
@@ -932,15 +947,19 @@ _RIGID_BODY_VLIM_RECONSTRUCT_ERROR = (
 
 
 @wp.kernel
-def _check_unexpected_rigid_body_velocity_limits(
+def _flag_unnotified_rigid_body_velocity_limits(
     free_bodies: wp.array[int],
+    body_flags: wp.array[wp.int32],
     max_linear: wp.array[float],
     max_angular: wp.array[float],
     flagged: wp.array[int],
 ):
-    """Flag when any free body has a finite positive velocity limit on a solver without velocity-limit slots."""
+    """Flag when any dynamic free body has a finite positive velocity limit on a solver without velocity-limit slots."""
     tid = wp.tid()
     body = free_bodies[tid]
+    # The row allocation skips kinematic bodies, so their limits are never enforced.
+    if (body_flags[body] & BodyFlags.KINEMATIC) != 0:
+        return
     lin = max_linear[body]
     ang = max_angular[body]
     if (wp.isfinite(lin) and lin > 0.0) or (wp.isfinite(ang) and ang > 0.0):
@@ -1671,25 +1690,35 @@ def _use_mfgs_torsion_links(
     pair_cache: bool,
     velocity_limit_units: bool = False,
     stream_mf_lambda: bool = False,
+    world_count: int = 0,
+    sm_count: int = 0,
 ) -> bool:
     """Keep the contact-torsion row lists in shared memory when they fit the static shared-memory bound.
 
-    Otherwise the lists live in global memory, with identical results.
+    With ``world_count`` and ``sm_count`` the lists also stay in global memory when they would keep worlds from
+    being resident together: the lists then make the worlds queue for SMs in a second wave, which costs far more
+    than their global loads. Otherwise the lists live in global memory, with identical results.
     """
+    shape = {
+        "shared_metadata": shared_metadata,
+        "has_drive_rows": has_drive_rows,
+        "drive_rows": drive_rows,
+        "fuse_vel_limits": fuse_vel_limits,
+        "pair_cache": pair_cache,
+        "velocity_limit_units": velocity_limit_units,
+        "stream_mf_lambda": stream_mf_lambda,
+    }
     block_bytes = _mfgs_block_shared_bytes(
-        max_constraints,
-        free_body_constraint_max,
-        max_world_dofs,
-        shared_metadata=shared_metadata,
-        has_drive_rows=has_drive_rows,
-        drive_rows=drive_rows,
-        fuse_vel_limits=fuse_vel_limits,
-        pair_cache=pair_cache,
-        torsion_links=True,
-        velocity_limit_units=velocity_limit_units,
-        stream_mf_lambda=stream_mf_lambda,
+        max_constraints, free_body_constraint_max, max_world_dofs, torsion_links=True, **shape
     )
-    return block_bytes <= min(max_shared_memory, _STATIC_SHARED_MEMORY_BYTES)
+    if block_bytes > min(max_shared_memory, _STATIC_SHARED_MEMORY_BYTES):
+        return False
+    if world_count <= 0 or sm_count <= 0:
+        return True
+    # Same estimate as the pair cache: blocks per SM from shared memory alone.
+    without_bytes = _mfgs_block_shared_bytes(max_constraints, free_body_constraint_max, max_world_dofs, **shape)
+    resident = sm_count * (max_shared_memory // block_bytes)
+    return resident >= min(world_count, sm_count * (max_shared_memory // without_bytes))
 
 
 def _mfgs_block_shared_bytes(
@@ -1921,6 +1950,158 @@ class _SteelExecutionPlan:
         return size in self.diagonal_mass_sizes
 
 
+# Articulated-body and loop-closure constructor options with their defaults. Each is also a key of the private
+# ``_testing.kernel_overrides`` test seam, which the solver reads; a key the seam gives keeps the seam's value.
+_KERNEL_OPTION_DEFAULTS: dict[str, object] = {
+    "mass_solve": "cholesky",
+    "parallel_tree_ab_factor_max_articulations": None,
+    "closure_direct_factor": None,
+    "closure_direct_eps": 1.0e-3,
+    "closure_direct_pivot_floor": None,
+    "closure_direct_pivot_shift": 1.0e-3,
+    "closure_direct_bias": "baumgarte",
+    "closure_direct_timeconst": 0.004,
+    "closure_direct_dampratio": 1.0,
+    "closure_direct_contacts": "off",
+    "closure_direct_contact_sweeps": 16,
+    "closure_direct_contact_refinements": 1,
+    "closure_direct_mimic": "sweep",
+    "closure_sweep_row_offset": False,
+    "closure_direct_dense_max_dofs": None,
+    "closure_dd_lanes": None,
+    "closure_dd_threads": None,
+    "closure_ds_threads": None,
+    "closure_ds_bc": 4,
+    "closure_ds_contact_warps": None,
+    "closure_ds_contact_rows_per_warp": None,
+    "closure_compact_worlds_per_warp": "auto",
+}
+# Options the constructor stores under other attributes or resolves later (the rest are stored as given).
+_KERNEL_OPTIONS_RESOLVED_LATER = frozenset(
+    {
+        "mass_solve",
+        "parallel_tree_ab_factor_max_articulations",
+        "closure_direct_factor",
+        "closure_direct_eps",
+        "closure_direct_pivot_floor",
+        "closure_direct_pivot_shift",
+        "closure_direct_bias",
+        "closure_direct_timeconst",
+        "closure_direct_dampratio",
+    }
+)
+
+
+def _is_integer(value) -> bool:
+    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+
+
+def _is_finite_real(value) -> bool:
+    return (_is_integer(value) or isinstance(value, (float, np.floating))) and math.isfinite(float(value))
+
+
+def _apply_kernel_options(options: dict[str, object], overrides: dict[str, object], parallel_tree: bool) -> None:
+    """Validate the articulated-body and loop-closure constructor options and add the set ones to ``overrides``.
+
+    An option at its default is not added, so the solver keeps its own choice; a key ``overrides`` already holds (the
+    test seam) keeps its value, and the option is then neither added nor checked against the others.
+
+    Raises:
+        ValueError: If an option has an invalid value, or is set without the options it acts with.
+    """
+    given = {}
+    for name, value in options.items():
+        default = _KERNEL_OPTION_DEFAULTS[name]
+        if value is default or (
+            value is not None
+            and default is not None
+            and isinstance(value, bool) == isinstance(default, bool)
+            and isinstance(value, str) == isinstance(default, str)
+            and value == default
+        ):
+            continue
+        given[name] = value
+
+    def require(name, ok, what):
+        if not ok:
+            raise ValueError(f"{name} must be {what}, got {given[name]!r}")
+
+    for name, value in given.items():
+        if name == "mass_solve":
+            require(name, value in ("cholesky", "articulated_body"), "'cholesky' or 'articulated_body'")
+        elif name == "closure_direct_factor":
+            require(name, value == "sparse", "None or 'sparse'")
+        elif name == "closure_direct_bias":
+            require(name, value in ("baumgarte", "implicit"), "'baumgarte' or 'implicit'")
+        elif name == "closure_direct_contacts":
+            require(name, value in ("off", "elim", "sweep"), "'off', 'elim' or 'sweep'")
+        elif name == "closure_direct_mimic":
+            require(name, value in ("sweep", "factor"), "'sweep' or 'factor'")
+        elif name == "closure_sweep_row_offset":
+            require(name, isinstance(value, (bool, np.bool_)), "True or False")
+        elif name in (
+            "closure_direct_eps",
+            "closure_direct_pivot_shift",
+            "closure_direct_timeconst",
+            "closure_direct_dampratio",
+        ):
+            require(name, _is_finite_real(value) and value > 0.0, "positive and finite")
+        elif name == "closure_direct_pivot_floor":
+            require(name, _is_finite_real(value) and value >= 0.0, "None or non-negative and finite")
+        elif name in ("parallel_tree_ab_factor_max_articulations", "closure_direct_dense_max_dofs"):
+            require(name, _is_integer(value) and value >= 0, "None or a non-negative integer")
+        elif name in ("closure_direct_contact_sweeps", "closure_direct_contact_refinements"):
+            require(name, _is_integer(value) and value >= 0, "a non-negative integer")
+        elif name in ("closure_dd_threads", "closure_ds_threads"):
+            require(
+                name,
+                _is_integer(value) and 32 <= value <= 1024 and value % 32 == 0,
+                "None or a multiple of 32 from 32 to 1024",
+            )
+        elif name == "closure_dd_lanes":
+            require(name, _is_integer(value) and value in (1, 2, 4, 8, 16, 32), "None or one of 1, 2, 4, 8, 16, 32")
+        elif name in ("closure_ds_bc", "closure_ds_contact_warps", "closure_ds_contact_rows_per_warp"):
+            require(name, _is_integer(value) and value >= 1, "a positive integer")
+        elif name == "closure_compact_worlds_per_warp":
+            require(
+                name,
+                _is_integer(value) and value in closure_direct_compact.WORLDS_PER_WARP_CHOICES,
+                f"'auto' or one of {closure_direct_compact.WORLDS_PER_WARP_CHOICES}",
+            )
+
+    def effective(name):
+        return overrides.get(name, options[name])
+
+    contacts = effective("closure_direct_contacts")
+    for name in given:
+        if name in overrides:
+            continue
+        if name == "parallel_tree_ab_factor_max_articulations":
+            if effective("mass_solve") != "articulated_body" or not parallel_tree:
+                raise ValueError(f"{name} requires mass_solve='articulated_body' and parallel_tree=True")
+        elif name.startswith("closure_") and name != "closure_direct_factor":
+            if effective("closure_direct_factor") != "sparse":
+                raise ValueError(f"{name} requires closure_direct_factor='sparse'")
+            if name in ("closure_direct_timeconst", "closure_direct_dampratio"):
+                if effective("closure_direct_bias") != "implicit":
+                    raise ValueError(f"{name} requires closure_direct_bias='implicit'")
+            elif name in (
+                "closure_direct_contact_sweeps",
+                "closure_direct_contact_refinements",
+                "closure_ds_contact_warps",
+            ):
+                if contacts not in ("elim", "sweep"):
+                    raise ValueError(f"{name} requires closure_direct_contacts='elim' or 'sweep'")
+            elif name in ("closure_ds_contact_rows_per_warp", "closure_compact_worlds_per_warp"):
+                if contacts != "elim":
+                    raise ValueError(f"{name} requires closure_direct_contacts='elim'")
+            elif name == "closure_sweep_row_offset":
+                if contacts != "sweep":
+                    raise ValueError(f"{name} requires closure_direct_contacts='sweep'")
+    for name, value in given.items():
+        overrides.setdefault(name, value)
+
+
 class _ConstructionOption:
     """Read-only view of a constructor option stored as ``_<name>``."""
 
@@ -2025,7 +2206,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     Supported features:
 
-    - Joints: PRISMATIC, REVOLUTE, BALL, FIXED, D6 and root FREE / DISTANCE joints.
+    - Joints: PRISMATIC, REVOLUTE, BALL, FIXED, D6, FREE and DISTANCE joints. A FREE or DISTANCE
+      joint can root its articulation, be a second root of it or sit below one of its bodies; only a
+      DISTANCE joint that roots its articulation enforces its distance limits (see joint limits).
     - Joint drives: :attr:`~newton.Model.joint_target_ke` and
       :attr:`~newton.Model.joint_target_kd` on PRISMATIC, REVOLUTE and D6 DOFs. By
       default (``drive_mode="augmented"``) they are integrated implicitly by folding
@@ -2308,11 +2491,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         :attr:`~newton.solvers.SolverBase.Observables.contact_f` is populated when
         :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F` is requested. Each live rigid
         contact row holds the force [N] on shape 0's body, in world frame, from the solved
-        normal and friction impulses of the step divided by ``dt``. The torque part [N·m] is the
-        couple of the contact's rolling and spin friction rows on that body (see
-        :attr:`~newton.Model.shape_material_friction_mode`), which only free-body contacts have; it is
-        zero for every other contact, and the torsional friction of articulated contacts
-        (``steel:min_torsional_patch_radius``) is not reported. Contacts whose rows were dropped for capacity
+        normal and friction impulses of the step divided by ``dt``. The torque part [N·m] is a pure
+        couple on that body. It holds the couple of the contact's rolling and spin friction rows (see
+        :attr:`~newton.Model.shape_material_friction_mode`), which only free-body contacts have, and the
+        couple of the spin row of a contact-torsion group of articulated contacts
+        (``steel:min_torsional_patch_radius``), reported on the group's lead contact about the axis the
+        row turns about (that contact's normal, or for hydroelastic contacts the group's weighted mean
+        normal). It is zero for every other contact. Contacts whose rows were dropped for capacity
         report zero, as do rows beyond the contact count or the rigid capacity and the
         soft-contact rows.
 
@@ -2409,6 +2594,9 @@ class SolverSteel(SolverBase, CouplingInterface):
     use_parallel_streams = _ConstructionOption()
     double_buffer = _ConstructionOption()
     friction_anchor_beta = _ConstructionOption()
+    friction_patch_limit_surface = _ConstructionOption()
+    friction_history_compact = _ConstructionOption()
+    friction_locations_max = _ConstructionOption()
     reuse_kinematics = _ConstructionOption()
     contact_regularization = _ConstructionOption()
     velocity_iterations = _ConstructionOption()
@@ -2450,6 +2638,28 @@ class SolverSteel(SolverBase, CouplingInterface):
     drive_stiffness_theta = _ConstructionOption()
     velocity_terms_theta = _ConstructionOption()
     closure_row_basis = _ConstructionOption()
+    mass_solve = _ConstructionOption()
+    parallel_tree_ab_factor_max_articulations = _ConstructionOption()
+    closure_direct_factor = _ConstructionOption()
+    closure_direct_eps = _ConstructionOption()
+    closure_direct_pivot_floor = _ConstructionOption()
+    closure_direct_pivot_shift = _ConstructionOption()
+    closure_direct_bias = _ConstructionOption()
+    closure_direct_timeconst = _ConstructionOption()
+    closure_direct_dampratio = _ConstructionOption()
+    closure_direct_contacts = _ConstructionOption()
+    closure_direct_contact_sweeps = _ConstructionOption()
+    closure_direct_contact_refinements = _ConstructionOption()
+    closure_direct_mimic = _ConstructionOption()
+    closure_sweep_row_offset = _ConstructionOption()
+    closure_direct_dense_max_dofs = _ConstructionOption()
+    closure_dd_lanes = _ConstructionOption()
+    closure_dd_threads = _ConstructionOption()
+    closure_ds_threads = _ConstructionOption()
+    closure_ds_bc = _ConstructionOption()
+    closure_ds_contact_warps = _ConstructionOption()
+    closure_ds_contact_rows_per_warp = _ConstructionOption()
+    closure_compact_worlds_per_warp = _ConstructionOption()
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -2466,11 +2676,11 @@ class SolverSteel(SolverBase, CouplingInterface):
           it nonnegative.
         - ``steel:rigid_body_max_linear_velocity`` [m/s] and ``steel:rigid_body_max_angular_velocity`` [rad/s]
           bound the velocity of free bodies (``physxRigidBody:maxLinearVelocity`` and
-          ``physxRigidBody:maxAngularVelocity``, default unbounded). The solver adds their rows only when
-          a free body has a finite limit at construction; notify ``BODY_PROPERTIES`` after editing them.
-          Writing a first finite limit onto a solver constructed without one without notification latches
-          a device flag reported by :meth:`check_constraint_capacity` (and
-          :meth:`snapshot_constraint_status`) until :meth:`reset`; discard affected step outputs.
+          ``physxRigidBody:maxAngularVelocity``, default unbounded; zero and negative values also leave
+          the velocity unbounded). The solver adds their rows only when a free body has a finite positive
+          limit at construction; notify ``BODY_PROPERTIES`` after editing them. A step that sees a finite
+          positive limit on a solver constructed without one, without that notification, latches a flag
+          that :meth:`check_constraint_capacity` reports until :meth:`reset`.
         - ``steel:rigid_body_max_depenetration_velocity`` [m/s] bounds the Baumgarte correction
           velocity of penetrating contacts on free bodies and articulation links
           (``physxRigidBody:maxDepenetrationVelocity``, default unbounded). A contact takes the
@@ -2705,6 +2915,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         use_parallel_streams: bool = False,
         double_buffer: bool = False,
         friction_anchor_beta: float | None = None,
+        friction_patch_limit_surface: Literal["anchors", "ellipsoid"] = "anchors",
+        friction_history_compact: bool = False,
+        friction_locations_max: int | None = None,
         contact_regularization: float = 0.0,
         velocity_iterations: int = 0,
         velocity_drive_mode: Literal["freeze", "active"] = "freeze",
@@ -2745,12 +2958,54 @@ class SolverSteel(SolverBase, CouplingInterface):
         drive_stiffness_theta: float = 1.0,
         velocity_terms_theta: float = 0.0,
         closure_row_basis: Literal["eig", "world"] = "eig",
+        mass_solve: Literal["cholesky", "articulated_body"] = "cholesky",
+        parallel_tree_ab_factor_max_articulations: int | None = None,
+        closure_direct_factor: Literal["sparse"] | None = None,
+        closure_direct_eps: float = 1.0e-3,
+        closure_direct_pivot_floor: float | None = None,
+        closure_direct_pivot_shift: float = 1.0e-3,
+        closure_direct_bias: Literal["baumgarte", "implicit"] = "baumgarte",
+        closure_direct_timeconst: float = 0.004,
+        closure_direct_dampratio: float = 1.0,
+        closure_direct_contacts: Literal["off", "elim", "sweep"] = "off",
+        closure_direct_contact_sweeps: int = 16,
+        closure_direct_contact_refinements: int = 1,
+        closure_direct_mimic: Literal["sweep", "factor"] = "sweep",
+        closure_sweep_row_offset: bool = False,
+        closure_direct_dense_max_dofs: int | None = None,
+        closure_dd_lanes: int | None = None,
+        closure_dd_threads: int | None = None,
+        closure_ds_threads: int | None = None,
+        closure_ds_bc: int = 4,
+        closure_ds_contact_warps: int | None = None,
+        closure_ds_contact_rows_per_warp: int | None = None,
+        closure_compact_worlds_per_warp: int | Literal["auto"] = "auto",
     ):
         """Create a Steel solver for a finalized model.
 
         The options below configure this solver instance at runtime; they are not model or USD
         attributes. Per-body physical parameters are model attributes, see
         :meth:`register_custom_attributes`.
+
+        The options from ``mass_solve`` to ``closure_compact_worlds_per_warp`` select how
+        articulations and loop closures are solved; their defaults keep the solver's own choices.
+        Newton's internal test helper ``newton._src.solvers.steel._testing.kernel_overrides`` can pin
+        the same keys; where it gives a key, its value replaces the constructor argument. That
+        helper exists for Newton's own tests and is not a supported interface.
+
+        Reading these options back from the solver gives the setting it resolved for
+        ``mass_solve``, ``parallel_tree_ab_factor_max_articulations``, ``closure_direct_factor``,
+        ``closure_direct_eps``, ``closure_direct_pivot_floor``, ``closure_direct_pivot_shift``,
+        ``closure_direct_bias``, ``closure_direct_timeconst`` and ``closure_direct_dampratio``
+        (``closure_direct_pivot_floor`` is ``1e-4`` at the defaults, for example). The others return
+        the argument as given, so an option left at ``None`` or ``"auto"`` reads back as ``None`` or
+        ``"auto"`` even though the solver picks a value of its own.
+
+        The launch-shape options (``closure_dd_lanes``, ``closure_dd_threads``, ``closure_ds_threads``,
+        ``closure_ds_bc``, ``closure_ds_contact_warps``, ``closure_ds_contact_rows_per_warp``,
+        ``closure_compact_worlds_per_warp`` and ``parallel_tree_ab_factor_max_articulations``),
+        ``closure_sweep_row_offset`` and ``closure_direct_pivot_shift`` are expected to be chosen
+        automatically in a future release; they may change or be removed.
 
         Args:
             model: Model to simulate.
@@ -2826,13 +3081,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                 of PRISMATIC, REVOLUTE and D6 DOFs with one row pair per limited DOF, after
                 scaling articulation velocities that already exceed a limit. A DOF at the builder's
                 default limit (``1e6``) or above has no rows. The free-body limits of
-                :meth:`register_custom_attributes` are enforced whenever those attributes are
-                registered, independently of this option.
+                :meth:`register_custom_attributes` are independent of this option. Their rows exist
+                only when a free body has a finite positive limit at construction; such a solver
+                applies later in-place edits of any free body's limits on the next step in which the
+                body is awake (a body asleep under ``enable_sleeping`` is frozen at rest). An eager
+                step reads a replaced array; a captured graph keeps the array it was captured with,
+                so recapture after replacing it. On a solver constructed without one, notifying
+                ``BODY_PROPERTIES`` after adding such a limit raises :class:`ValueError`; construct
+                a new solver to enforce it. With ``velocity_limit_activation_fraction=inf`` the
+                limits are off and the notification does not raise.
             velocity_limit_activation_fraction: Create the velocity-limit rows of a DOF only
                 when ``|qd| >= velocity_limit_activation_fraction * limit``. ``0`` creates
                 them for every limited DOF each step; ``inf`` never creates them. The gate
                 samples the velocity before the solve, so a DOF that crosses the threshold
-                during a step is clamped one step later. Must be in ``[0, 1]`` or ``inf``.
+                during a step is clamped one step later. The free-body velocity limits use the same
+                gate per axis. Must be in ``[0, 1]`` or ``inf``.
             velocity_limit_mode: How the joint and free-body velocity-limit rows are solved.
                 ``"releasable"`` gives each row an accumulated impulse ``lambda >= 0``, projected like
                 the contact and joint-limit rows: an impulse applied while a DOF overshot its limit
@@ -2955,7 +3218,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 follows the PhysX articulation force-drive update in every iteration, so
                 drives are solved together with contacts and limits instead of before them.
                 Without contacts or limits and below the effort limit, the converged row
-                reproduces the implicit drive of ``"augmented"``. Under effort saturation
+                reproduces the implicit drive of ``"augmented"`` at the default ``drive_stiffness_theta``. Under effort saturation
                 the two differ: ``"augmented"`` clamps the explicit drive force before the
                 implicit solve, while the row clamps its accumulated impulse at
                 ``joint_effort_limit * dt``. Drive rows are allocated first in each world, count against
@@ -2997,8 +3260,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 parallel (forward kinematics and dynamics, the inverse-dynamics backward pass,
                 the drive pass, the composite-inertia reduction, the root-relative poses of loop
                 closures and state publication, plus the articulated-body factor and solve, which
-                run only with ``mass_solve="articulated_body"`` set through the internal
-                ``kernel_overrides`` test seam), with up
+                run only with ``mass_solve="articulated_body"``), with up
                 to 32 threads per articulation instead of one. Forward kinematics and inverse
                 dynamics match the serial traversal up to floating-point summation order; the
                 other passes match it bit for bit. Articulations closed by loop joints traverse
@@ -3027,8 +3289,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             reuse_kinematics: Opt in to carrying the kinematics and inverse-dynamics terms the solver
                 forms when it publishes a step's body state into the next step, instead of re-deriving
                 them from the joint coordinates. The carry runs on CUDA only and stays off with
-                gradients, joint velocity limits, sleeping or the parallel tree; the attribute of the
-                same name reports whether it runs. Off by default: every step then re-derives the kinematics
+                gradients, joint velocity limits, sleeping, the parallel tree, a joint whose parent is a
+                body of another articulation (world-parented joints still carry), or a joint listed
+                before its parent body's joint; the attribute of
+                the same name reports whether it runs. Off by default: every step then re-derives the kinematics
                 from its input state and publishes through :func:`newton.eval_fk`, as before. With the
                 carry on,
                 the terms belong to the state object they were published into: :meth:`reset` drops
@@ -3062,6 +3326,30 @@ class SolverSteel(SolverBase, CouplingInterface):
                 by body pair and geometry, independently of collision contact matching. A
                 one-anchor region has no torsional friction of its own. Call :meth:`reset`
                 after teleporting a body to discard its history.
+            friction_patch_limit_surface: Bound on a two-anchor region's friction. ``"anchors"`` bounds
+                each anchor by its own disk of its share of the region's Coulomb budget, so a flat face holds a
+                twist of ``mu N d``, ``d`` half the anchor span: 1.5 (disk) to 1.98 (10:1 bar) times the
+                uniform-pressure value. ``"ellipsoid"`` (experimental) bounds the region's force ``F`` at its
+                center of pressure and its moment ``tau`` about the normal together,
+                ``|F|^2 + (tau / r)^2 <= (mu N)^2``, with ``r`` the mean distance of a uniformly pressed rectangle
+                spanning the contacts, and solves the two anchors' rows together. The ellipsoid is within 7 % of
+                the exact surface of a uniformly pressed face, so static twist holds drop to about the
+                uniform-pressure value and sliding with spin follows maximum dissipation. It runs on the CPU solve
+                path and in the CUDA matrix-free Gauss-Seidel sweep, with ``friction_mode="fixed_normal"`` and the
+                serial immediate sweep.
+            friction_history_compact: Carry the friction-anchor history as a packed table of the
+                live friction locations (the carried fields only, in key order) instead of
+                mirroring the whole contact frame. While no record is dropped the carried history,
+                and so the solve, is unchanged; the history costs less memory and the per-step store
+                touches only the live records. Not supported with ``enable_sleeping``.
+            friction_locations_max: Size of that table in records (total over all worlds). ``None``
+                keeps one record per contact slot, so no live friction location is ever dropped; a
+                smaller budget shrinks the table, and records past it are dropped and counted (see
+                :meth:`friction_history_status`). Records are packed in key order and a pair's key
+                orders by its body indices, which are laid out world by world, so an overflowing
+                table drops the highest keys first: the last worlds lose their history before the
+                first, and the budget is global rather than per world. Requires
+                ``friction_history_compact``.
             contact_regularization: Dimensionless regularization ``g`` of penetrating
                 contact rows (``friction_mode="fixed_normal"`` only).
                 Each iteration moves a row's impulse toward the rigid solution
@@ -3216,9 +3504,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 an effective footprint, not derived from the geometry: for uniform pressure on
                 a disk of radius ``R`` it is ``2 * R / 3``. Rows are rebuilt every step and
                 carry no spin history; free-body contacts get none. Supported geometry is
-                sphere, box, capsule, cylinder, cone, ellipsoid, plane and convex mesh.
+                sphere, box, capsule, cylinder, cone, ellipsoid, plane and convex mesh, and any
+                hydroelastic shape (a mesh pad, for example), whose other contacts get no torsion.
                 A warm-started solve starts each torsion row cold (only contact and friction rows
-                carry history); contacts with hydroelastic stiffness are rejected. Dense torsion rows count against ``articulation_constraint_max`` after
+                carry history). Hydroelastic contacts (positive contact stiffness) measure their
+                footprint instead: with point friction the hydroelastic contacts of one shape
+                pair, touching or separated, form one group whatever their normals (a patch region
+                stays one group). The row turns about their mean normal weighted by stiffness times
+                penetration (each touching contact weighs 1 when none penetrates), and the radius is
+                their weighted mean distance from the weighted centroid, but not less than the
+                shapes' radius; their geometry needs no supported type. On a small patch the tangent rows hold
+                twist only through lever arms of the patch size, which the sweep converges
+                slowly, so such a grasp turns without this row. Dense torsion rows count against ``articulation_constraint_max`` after
                 the world's other dense rows. A world whose groups do not all fit keeps the rows
                 that fit, and a world that dropped dense rows gets no dense torsion rows; both set
                 the world's :attr:`constraint_overflow` entry and warn when
@@ -3228,7 +3525,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the contacts back every step and cannot be captured in a CUDA graph. The
                 device preparation builds the same groups and rows with preallocated
                 buffers and supports CUDA graph capture of :meth:`step`. Invalid torsion
-                input (contact-buffer overflow, hydroelastic contacts, or a friction-patch load
+                input (contact-buffer overflow, or a friction-patch load
                 ring that does not match its group) makes an eager step raise before it applies
                 torsion rows. In a captured step the error is deferred: the failing step
                 restores its output motion arrays
@@ -3307,7 +3604,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 skipped islands are left out of the coloring, the colored sweep and the
                 propagation trees, and, where CUDA conditional graph nodes are supported, a
                 captured step in which every articulation that can sleep sleeps skips the
-                propagation solve. :meth:`step` raises :class:`ValueError` for a nonpositive or
+                contact solve (for both ``"immediate"`` and ``"propagation"`` responses).
+                :meth:`step` raises :class:`ValueError` for a nonpositive or
                 nonfinite ``dt`` and when ``state_in`` and ``state_out`` share arrays. The
                 sleeping options are runtime solver settings with no USD schema.
             sleep_linear_threshold: Body center-of-mass speed below which a body is quiet
@@ -3458,12 +3756,22 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``BODY_PARENT_F`` sums contact wrenches with atomics, so it is outside this guarantee.
                 Steel's kernel modules always opt out of Warp's ``deterministic`` module option, so a
                 process-wide ``wp.config.deterministic`` only selects this mode.
-            nesterov_momentum: Accelerate the matrix-free Gauss-Seidel sweep by extrapolating its impulses
-                and their velocity response. An opposing projected correction restarts momentum (the
-                O'Donoghue-Candes gradient restart). The squared cosine between the correction and the
-                preceding lookahead scales extrapolation. A friction patch carrying traction into the solve
-                contributes its initial tangential impulse to both directions. Patch torsion limits angular extrapolation
-                to the magnitude of the projected angular correction.
+            nesterov_momentum: Accelerate the matrix-free Gauss-Seidel sweep with Nesterov momentum and
+                O'Donoghue-Candes gradient restart, as in MuJoCo's PGS solver. Each sweep extrapolates the
+                impulses and their velocity response together; momentum restarts when a sweep's projected
+                correction opposes the extrapolation or the velocity stops changing. The squared cosine between
+                the correction and the preceding extrapolation scales the step. A friction patch carrying
+                traction into the solve contributes its initial tangential impulse to both directions, and
+                contact torsion limits angular extrapolation to the projected angular correction. A world with
+                a strongly coupled mimic or joint-equality row alternates forward and backward sweeps over its
+                non-contact rows and extrapolates once per pair. A row counts itself plus the other rows of its articulation, weighted
+                by their cosine in the inverse mass metric at the model's ``joint_q``. A row is strongly coupled
+                when it counts two or more (it is not diagonally dominant), however the tree is authored, unless
+                its two strongest couplings cannot come from rows that mimic one leader, as along a chain of joint
+                equalities; such a row is strongly coupled from six. An eager notification of joint, DOF, body,
+                inertial or constraint properties recounts the rows; a captured one keeps the counts. Since an
+                edit can pair any world, every articulation with three or more such rows runs kernels compiled for
+                both schedules, and its unpaired worlds pay a small per-step cost for that.
                 Can converge in fewer iterations on stacks, mass ratios and long chains; gains appear above a
                 few iterations. The position and velocity passes each start fresh history. On CUDA this
                 preserves the selected mass factorization, row ownership, scheduling and propagation fusion.
@@ -3474,22 +3782,28 @@ class SolverSteel(SolverBase, CouplingInterface):
                 task's budget). ``True`` enables both on rod models, ``False`` neither. CPU uses plain sweeps, so at a fixed iteration count the
                 device defaults can produce different trajectories. Pass ``False`` for plain Gauss-Seidel
                 sweeps on CUDA. With the experimental sparse direct closure solve's contact rows
-                (kernel overrides ``closure_direct_factor="sparse"`` and ``closure_direct_contacts="elim"``)
-                it defaults to disabled; ``True`` applies it to their compact sweep. Construction-only.
+                (``closure_direct_factor="sparse"`` with ``closure_direct_contacts="elim"`` or ``"sweep"``)
+                it defaults to disabled; ``True`` applies it to their sweep. Construction-only.
             drive_stiffness_theta: Weight ``theta`` in ``[0, 1]`` of the end-of-step position in the
                 spring force of ``drive_mode="augmented"`` drives,
                 ``-ke * (q + theta * dt * qd_next - target)``; damping stays implicit. For an
-                undamped drive-loaded mode of angular frequency ``w`` [rad/s], let
-                ``c = 1 + theta * (w * dt)^2``. ``1`` (the default) is backward Euler: every step
-                removes exactly the fraction ``1 - 1 / c`` of the mode's energy, so a mechanism that
-                flexes on impact and springs back loses rebound energy in proportion to ``dt``. For
-                other values the loss in a single step depends on the state; while the mode
-                oscillates, its amplitude envelope decays by ``c^(-1/2)`` per step. ``0`` is
-                symplectic Euler, as MuJoCo integrates position actuators, and conserves a modified
-                energy in its stable range. Values of at least ``0.5`` are unconditionally stable;
-                below ``0.5`` the step needs ``w * dt < 2 / sqrt(1 - 2 * theta)``, which is
-                ``w * dt < 2`` at ``0``. Values other than ``1`` require ``drive_mode="augmented"``;
-                other values raise :class:`ValueError`. Construction-only.
+                undamped drive-loaded mode of angular frequency ``w`` [rad/s] whose drive force stays
+                below ``joint_effort_limit``, let ``c = 1 + theta * (w * dt)^2``. ``1`` (the default)
+                is backward Euler: every step removes exactly the fraction ``1 - 1 / c`` of the mode's
+                energy, so a mechanism that flexes on impact and springs back loses rebound energy in
+                proportion to ``dt``. For other values the loss in a single step depends on the state;
+                while ``w * dt < 2 / (1 - theta)`` the step's eigenvalues are complex and the
+                amplitude envelope decays by ``c^(-1/2)`` per step; above that two real eigenvalues set
+                the response, which decays more slowly inside the stability bound below and grows outside
+                it. ``0`` is symplectic Euler, as MuJoCo integrates
+                position actuators, and conserves a modified energy in its stable range. Values of at
+                least ``0.5`` are unconditionally stable; below ``0.5`` the step needs
+                ``w * dt < 2 / sqrt(1 - 2 * theta)``, which is ``w * dt < 2`` at ``0``. A drive whose
+                diagonal ``theta * ke * dt^2 + kd * dt`` plus its passive damping term is zero (``theta = 0``
+                with no damping) or negative (a negative ``kd``) adds nothing to the mass matrix, and its
+                force acts explicitly.
+                Values other than ``1`` require ``drive_mode="augmented"``; other values raise
+                :class:`ValueError`. Construction-only.
             velocity_terms_theta: Weight ``theta`` in ``[0, 0.5]`` of the end-of-step velocity in the
                 velocity-product forces of the inverse dynamics (Coriolis, centrifugal, gyroscopic), in
                 first-order form: each step measures ``-theta * dt * H^-1 D (qd - qd_0)``, with ``D`` the
@@ -3530,6 +3844,214 @@ class SolverSteel(SolverBase, CouplingInterface):
                 closure rows, and the closure forces in
                 :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` use each row's direction. Other values
                 raise :class:`ValueError`. Construction-only.
+            mass_solve: How each articulation's joint-space mass matrix ``H`` is inverted, both for its
+                unconstrained joint velocities and for the responses ``H^-1 J^T`` of its contact and joint
+                rows. ``"cholesky"`` (the default) assembles ``H`` and factors it densely, at a cost that
+                grows with the cube of the DOF count. ``"articulated_body"`` never assembles ``H``:
+                Featherstone's articulated-body recursions pass from the leaves to the root and back, at a
+                cost linear in the DOF count. Because it never rounds ``H`` to float32, it also stays more
+                accurate on badly conditioned mechanisms such as long scissor linkages. The two solves agree to
+                float32 rounding, not bit for bit. Consider it for articulations of more than a few tens of
+                DOFs and for large looped mechanisms with ``closure_direct_factor="sparse"``, where the dense
+                factor otherwise dominates the step. On our benchmarks (one world, RTX PRO 6000 Blackwell) it
+                steps a 187-DOF cable in 1.4 ms per frame instead of 37 ms and a 360-DOF Hoberman flower in
+                2.4 ms instead of 199 ms; on a 37-DOF cable the two are within 4%, and on small mechanisms in
+                large batches the dense factor can be faster. Measure the full step before switching.
+                Articulation groups that hold a free rigid body or use the diagonal or sparse mass matrix keep
+                the dense factor, and ``"articulated_body"`` turns off the automatic choice of sparse mass
+                matrices. It requires every tree joint to follow its parent joint in index order and raises
+                :class:`NotImplementedError` otherwise. With ``parallel_tree=True`` its factor and solve
+                traverse independent branches in parallel. Construction-only.
+            parallel_tree_ab_factor_max_articulations: With ``mass_solve="articulated_body"`` and
+                ``parallel_tree=True``, the largest number of articulations of one DOF count whose
+                articulated-body factor still traverses their trees in parallel, with up to 32 threads per
+                articulation. Larger groups take the serial factor, one thread per articulation, whose fuller
+                warps are faster once the articulations alone fill the device. ``None`` (the default) sets no
+                cap. Both factors give the same result bit for bit, and the solve that follows keeps the
+                parallel traversal, so the cap changes only speed; our benchmark presets that set it use 4,096.
+                A non-negative integer; setting it without both of those options raises :class:`ValueError`.
+                Construction-only. May change or be removed in a future release (see above).
+            closure_direct_factor: How loop-closure rows are solved. ``None`` (the default) keeps them as
+                bilateral rows of the matrix-free Gauss-Seidel sweep, beside the contact and joint rows, so a
+                loop closes only as far as ``iterations`` converge it; long or stiff loops then need many
+                iterations or ``enable_bilateral_preelimination``. ``"sparse"`` (experimental) solves the
+                closures directly every substep. Each closure row becomes a stiff spring of compliance set by
+                ``closure_direct_eps``, and the solver factors ``K = H + J^T W J`` (``J`` the closure rows,
+                ``W`` their spring weights) with a sparse Cholesky factorization whose ordering and fill
+                pattern follow once from the joint tree and the closures. One solve then closes every loop to
+                that compliance, however many loops there are, and ``iterations`` counts that solve plus
+                ``iterations - 1`` refinements (one is enough on our benchmarks, where every looped preset
+                uses this solve). The factor runs one of two kernels, chosen per mechanism (see
+                ``closure_direct_dense_max_dofs``). It requires a CUDA device and one loop-closed articulation
+                per world, identical across worlds, in world order, with no other articulation of its DOF count
+                (a free rigid body counts as six). Contacts, joint limits and mimic rows need
+                ``closure_direct_contacts`` (or ``closure_direct_mimic="factor"``); free rigid bodies, contact
+                warm start, PGS drive rows, distance limits and ``velocity_iterations`` need
+                ``closure_direct_contacts="sweep"``; rod joints, bilateral pre-elimination and
+                ``articulated_contact_response="propagation"`` are unsupported. Unsupported combinations raise
+                :class:`NotImplementedError` at construction, or at the first step for contacts without
+                ``closure_direct_contacts``. Construction-only.
+            closure_direct_eps: Compliance of the closure rows in the sparse direct solve, relative to each
+                row's effective mass (dimensionless). Each row is weighted ``w = 1 / (eps * sum_d J_d^2 / H_dd)``,
+                ``eps`` times a diagonal estimate of the row's inverse effective mass; the regularization also
+                keeps ``K`` positive definite when closures are redundant. Smaller values hold loops closer
+                under load: from the same resting state, one step of a landing four-bar with unrefined contact
+                responses opens its closure about 5 um at ``1e-3`` and 0.5 um at ``1e-4``. They also bring
+                ``K`` closer to singular, which float32 resolves less well near singular poses such as a flat
+                scissor. Default ``1e-3``. Our benchmark presets use ``1e-4`` on most looped mechanisms,
+                ``1e-5`` to ``3e-5`` where the closure-gap tolerance is tight (a Strandbeest walker, a
+                Robotiq gripper), and ``3e-3`` to ``5e-3`` where the extra compliance let a parallel platform
+                run one fewer substep. Sets the default ``closure_direct_pivot_floor``. Positive and finite;
+                setting it without ``closure_direct_factor="sparse"`` raises :class:`ValueError`.
+                Construction-only.
+            closure_direct_pivot_floor: Threshold of the sparse direct solve's safeguard for nearly singular
+                closure systems. A world whose factorization meets a pivot at or below this fraction of its
+                diagonal entry of ``K`` (a direction float32 can no longer resolve, as at the flat pose of a
+                scissor linkage) is factored again with ``closure_direct_pivot_shift`` times ``diag(K)``
+                added. ``None`` (the default) uses ``1e-4 * min(1, closure_direct_eps / 1e-3)``, which flags
+                only pivots float32 has lost. ``0`` refactors only a world whose pivot is not positive: one of
+                our parallel-platform presets uses it because there the default floor fired every step and the
+                shifted solve cost accuracy. Non-negative and below
+                ``closure_direct_pivot_shift``. Construction-only.
+            closure_direct_pivot_shift: Diagonal shift, as a fraction of ``diag(K)``, of a world refactored
+                by the pivot safeguard; the refinements' proximal term uses the same shift. Default ``1e-3``.
+                The shift trades accuracy along the nearly singular direction for a finite factor: on a flat
+                scissor's opening mode the shifted solve's velocities differ from the unshifted solution by
+                tens of percent, while worlds that never meet the floor run the unshifted arithmetic. Where
+                that mode matters, use the iterative closure sweep. Positive and finite. Construction-only. May change
+                or be removed in a future release (see above).
+            closure_direct_bias: How the sparse direct solve removes a closure's position error (its gap).
+                ``"baumgarte"`` (the default) asks each row to remove ``baumgarte`` times its gap per step, as
+                Steel's other rows do. ``"implicit"`` makes each row a spring-damper of time constant
+                ``closure_direct_timeconst`` and damping ratio ``closure_direct_dampratio``, as MuJoCo's
+                ``solref``, integrated implicitly over the step and softening the row's compliance by the same
+                factor. On our engine benchmarks the implicit bias left 3 to 15 times larger closure gaps than
+                the Baumgarte bias at the same cost. Construction-only.
+            closure_direct_timeconst: Time constant [s] of the ``"implicit"`` closure bias: per unit effective
+                mass the spring stiffness is ``1 / (timeconst^2 * dampratio^2)`` and the damping
+                ``2 / timeconst``. Default 0.004 s. Positive and finite; setting it without
+                ``closure_direct_bias="implicit"`` raises :class:`ValueError`. Construction-only.
+            closure_direct_dampratio: Damping ratio of the ``"implicit"`` closure bias (1, the default, is
+                critical damping). Positive and finite; setting it without ``closure_direct_bias="implicit"``
+                raises :class:`ValueError`. Construction-only.
+            closure_direct_contacts: How the other rows of a looped mechanism's world are solved alongside
+                the sparse direct closure solve. ``"off"`` (the default) takes none: contacts, joint limits
+                and swept mimic rows raise :class:`NotImplementedError`. ``"elim"`` builds contact, joint-limit
+                and mimic rows in a compact per-world layout and forms each row's response ``K^-1 J^T``
+                through the closure factor, so a contact moves the mechanism only along motions its loops
+                allow; ``closure_direct_contact_sweeps`` Gauss-Seidel sweeps then solve those rows after the
+                closure solve. It does not support contact torsion, contact compliance, adhesion, joint
+                friction, joint velocity limits, mesh recovery contacts or a ``friction_mode`` other than
+                ``"fixed_normal"``. ``"sweep"`` keeps every other row (contacts with their friction, torsion,
+                compliance and adhesion, joint limits and friction, mimic rows, PGS drive rows, joint velocity
+                limits, distance limits, on any articulation or free rigid body of the world) on Steel's
+                regular row builders and sweeps them with the regular matrix-free kernel after the closure
+                solve; only the mechanism's part of each response comes from the closure factor. It accepts
+                contact warm start, ``nesterov_momentum=True`` and ``velocity_iterations``, and refuses
+                ``row_schedule`` other than ``"interleaved"``, bilateral pre-elimination, rod joints and
+                ``solve_mode="colored"``. Most of our benchmark presets with contacts use ``"elim"``; on a
+                walker among free blocks ``"sweep"`` was faster, so measure both where both apply. Either mode
+                reserves its rows in deterministic order and, unless ``nesterov_momentum`` is given, sweeps them
+                without momentum. Requires ``closure_direct_factor="sparse"``; other values raise :class:`ValueError`.
+                Construction-only.
+            closure_direct_contact_sweeps: Gauss-Seidel sweeps over the contact, joint-limit and mimic rows
+                after each closure solve, with ``closure_direct_contacts``; for those rows they take the place
+                of ``iterations``. More sweeps reduce residual penetration and slip where a mechanism rests on
+                many contacts or holds an object; fewer save time. Default 16. Our tuned benchmark presets use 2 to
+                60: 2 on a suspension, 8 on most walking mechanisms, up to 32 on legged robots, and 60 on a
+                Robotiq gripper grasp. A non-negative
+                integer; setting it without ``closure_direct_contacts`` raises :class:`ValueError`.
+                Construction-only.
+            closure_direct_contact_refinements: Refinements of each swept row's response through the closure
+                factor, with ``closure_direct_contacts``. The first response ``y_0 = K^-1 J^T`` lets each
+                closure give like a spring of compliance about ``closure_direct_eps`` while the contacts push
+                on it; each refinement ``(K + S) y_k = (H + S) y_(k-1)`` (``S`` the pivot shift, when it fires)
+                moves the response toward one that keeps the closures exactly shut. The default 1 brings the
+                per-step closure opening of a landing four-bar from about 5 um to the iterative sweep's
+                0.01 um. Its cost depends on the mechanism: on our benchmarks it ranged from about 1% of a frame on
+                a gripper, through 20 to 30% on walking mechanisms, to about two thirds on a dropped Hoberman
+                sphere with many contacts and closures; more refinements cost more
+                and are not more accurate. ``0`` uses ``y_0``: many of our tuned presets use it where the
+                closure gap stays within tolerance without the refinement, whether with a small
+                ``closure_direct_eps`` or at the default. A non-negative integer; setting it
+                without ``closure_direct_contacts`` raises :class:`ValueError`. Construction-only.
+            closure_direct_mimic: Where the sparse direct solve puts mimic rows (joint mimics and joint
+                equalities). ``"sweep"`` (the default) solves them with the contact rows, which needs
+                ``closure_direct_contacts``. ``"factor"`` adds each mimic row to the factor's static pattern
+                as a one-row closure, so it holds as exactly as the loops and needs no contact mode, at the
+                cost of a larger factor. Our benchmark presets use ``"factor"`` on a parallel neck mechanism
+                and ``"sweep"`` on a grasping gripper. Setting it without
+                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only.
+            closure_sweep_row_offset: With ``closure_direct_contacts="sweep"``, store no regular Jacobian or
+                response row for each world's leading factored rows, which the direct solve handles itself.
+                This saves memory in proportion to those rows times the world's DOFs and gives the same
+                results bit for bit; consider it when memory limits the batch size. It raises
+                :class:`NotImplementedError` with ``drive_mode="rows"`` and :class:`ValueError` when the
+                factored rows leave no slot of ``articulation_constraint_max``, or when it is set without
+                ``closure_direct_contacts="sweep"``. Construction-only. May change or be removed in a future release
+                (see above).
+            closure_direct_dense_max_dofs: Which kernel factors the sparse direct solve. The block kernel runs
+                one thread block per world with the sparse factor in shared memory and handles mechanisms of
+                any size. The dense kernel gives each world a few threads that each hold the factor's nonzero
+                entries in registers; it keeps more worlds resident per multiprocessor, so it is faster for
+                small mechanisms in large batches, but it is generated for each mechanism and compiled on its
+                first step (about 10 s up to 600 entries, minutes beyond). ``None`` (the default) chooses from
+                the mechanism's DOF count (at most 64), its factor's entries and the world count: up to 300
+                entries, 600 from 4,096 worlds and 1,024 from 16,384 worlds. An integer gives the dense
+                kernel every mechanism of at most that many DOFs, and ``0`` keeps the block kernel everywhere.
+                The kernels agree to float32 rounding, not bit for bit, so a world can follow a slightly
+                different trajectory in batches of different sizes; set this option to keep a small rerun on
+                the kernel of a large batch. Our benchmark presets set 64 to 96 so that their mechanisms take
+                the dense kernel at every batch size. A non-negative integer; setting it without
+                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only.
+            closure_dd_lanes: Threads per world of the dense kernel (see ``closure_direct_dense_max_dofs``):
+                each holds the world's whole factor, and they split its contact rows. ``None`` (the default)
+                uses 4, or 2 for factors of at least 100 entries from 16,384 worlds. Fewer lanes keep more
+                worlds resident; on our benchmarks 2 lanes were up to 35% faster at 16,384 worlds and more,
+                and 1 to 2% faster on some small platforms. One of 1, 2, 4, 8, 16 and 32; setting it without
+                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only. May change or be
+                removed in a future release (see above).
+            closure_dd_threads: Threads per block of the dense kernel. ``None`` (the default) uses 64. It
+                changes only how worlds are grouped into blocks: on our benchmarks 32 to 256 threads were
+                within about 1% of each other. A multiple of 32 from 32 to 1024; setting it without
+                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only. May change or be
+                removed in a future release (see above).
+            closure_ds_threads: Threads per world of the block kernel (see ``closure_direct_dense_max_dofs``).
+                ``None`` (the default) rounds the DOF count up to a power of two from 32 to 512. A small tree
+                has little parallel work per level, and one block per world caps the worlds resident per
+                multiprocessor, so a narrower block can raise throughput at scale: on our 155-DOF Hoberman sphere
+                benchmark 192 was fastest, and on a walker of 129 to 256 DOFs 128 threads with
+                ``closure_ds_contact_rows_per_warp=4`` cut the step from 1,046 to 770 ms at 16,384 worlds. A block too wide for the device's resources
+                may fail to launch. A multiple of 32 from 32 to 1024; setting it without
+                ``closure_direct_factor="sparse"`` raises :class:`ValueError`. Construction-only. May change or be
+                removed in a future release (see above).
+            closure_ds_bc: Columns that the block kernel's supernodal factorization updates per pass. More
+                columns reuse each load of the factor more often but need more shared memory; the solver lowers
+                the value to what fits. Default 4; on our Hoberman flower benchmark 8 was under 1% faster. A
+                positive integer; setting it without ``closure_direct_factor="sparse"`` raises
+                :class:`ValueError`. Construction-only. May change or be removed in a future release (see above).
+            closure_ds_contact_warps: With ``closure_direct_contacts``, warps of the block kernel that form
+                the swept rows' responses in parallel, each keeping its vector in shared memory. ``None`` (the
+                default) uses every warp of the block whose vector fits; fewer than 2 makes the whole block
+                solve one row at a time. A positive integer; setting it without ``closure_direct_contacts``
+                raises :class:`ValueError`. Construction-only. May change or be removed in a future release (see above).
+            closure_ds_contact_rows_per_warp: With ``closure_direct_contacts="elim"``, contact rows that each
+                warp of the block kernel solves per pass over the factor. ``None`` (the default) uses 3 when the
+                factor lives in global memory, else 2, as long as at least 8 warps keep their vectors in shared
+                memory, and 1 otherwise. On our benchmarks those 2 and 3 rows cut the response phase by 31% and
+                53% against one row, and a walker of 129 to 256 DOFs gained further with 4 rows (see
+                ``closure_ds_threads``). A positive integer;
+                setting it without ``closure_direct_contacts="elim"`` raises :class:`ValueError`.
+                Construction-only. May change or be removed in a future release (see above).
+            closure_compact_worlds_per_warp: With ``closure_direct_contacts="elim"``, worlds packed into each
+                warp of the contact sweep, each on ``32 / G`` lanes: 1, 2, 4, 8, 16 or 32. Packing fills the
+                lanes a small mechanism leaves idle. ``"auto"`` (the default) keeps one world per warp until the
+                warps no longer fit on the device at once, then packs up to 8, capped by the mechanism's size
+                and contact-row capacity. Results agree to float32 rounding, and bit for bit when ``32 / G``
+                lanes cover the longest DOF path. On our Robotiq gripper benchmark 8 was the fastest. A ``G`` whose shared
+                memory does not fit raises :class:`ValueError` at construction, as does setting it without
+                ``closure_direct_contacts="elim"``. Construction-only. May change or be removed in a future release (see
+                above).
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
@@ -3550,6 +4072,34 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stacklevel=2,
             )
         self._kernel_overrides = current_kernel_overrides()
+        kernel_options = {
+            "mass_solve": mass_solve,
+            "parallel_tree_ab_factor_max_articulations": parallel_tree_ab_factor_max_articulations,
+            "closure_direct_factor": closure_direct_factor,
+            "closure_direct_eps": closure_direct_eps,
+            "closure_direct_pivot_floor": closure_direct_pivot_floor,
+            "closure_direct_pivot_shift": closure_direct_pivot_shift,
+            "closure_direct_bias": closure_direct_bias,
+            "closure_direct_timeconst": closure_direct_timeconst,
+            "closure_direct_dampratio": closure_direct_dampratio,
+            "closure_direct_contacts": closure_direct_contacts,
+            "closure_direct_contact_sweeps": closure_direct_contact_sweeps,
+            "closure_direct_contact_refinements": closure_direct_contact_refinements,
+            "closure_direct_mimic": closure_direct_mimic,
+            "closure_sweep_row_offset": closure_sweep_row_offset,
+            "closure_direct_dense_max_dofs": closure_direct_dense_max_dofs,
+            "closure_dd_lanes": closure_dd_lanes,
+            "closure_dd_threads": closure_dd_threads,
+            "closure_ds_threads": closure_ds_threads,
+            "closure_ds_bc": closure_ds_bc,
+            "closure_ds_contact_warps": closure_ds_contact_warps,
+            "closure_ds_contact_rows_per_warp": closure_ds_contact_rows_per_warp,
+            "closure_compact_worlds_per_warp": closure_compact_worlds_per_warp,
+        }
+        _apply_kernel_options(kernel_options, self._kernel_overrides, bool(parallel_tree))
+        for name, value in kernel_options.items():
+            if name not in _KERNEL_OPTIONS_RESOLVED_LATER:
+                setattr(self, f"_{name}", self._kernel_overrides.get(name, value))
         if contact_compliance:
             # Reject unsupported combinations before any allocation.
             _contact_compliance.validate_configuration(
@@ -3638,7 +4188,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._enable_joint_friction = bool(enable_joint_friction)
         self._velocity_limit_activation_fraction = float(velocity_limit_activation_fraction)
         frac = self._velocity_limit_activation_fraction
-        if np.isnan(frac) or not (0.0 <= frac <= 1.0 or np.isinf(frac)):
+        if np.isnan(frac) or not (0.0 <= frac <= 1.0 or frac == np.inf):
             # Finite values above 1 would leave speeds in (limit, fraction * limit)
             # permanently unclamped: the row only allocates at |qd| >= fraction * limit.
             raise ValueError("velocity_limit_activation_fraction must be in [0, 1] or inf")
@@ -3725,6 +4275,26 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._bilateral_preelimination_include_mimics = bool(bilateral_preelimination_include_mimics)
         self._friction_anchor_beta = _finite_non_negative("friction_anchor_beta", friction_anchor_beta)
         self._friction_anchors_enabled = self._friction_anchor_beta > 0.0
+        if friction_patch_limit_surface not in ("anchors", "ellipsoid"):
+            raise ValueError(
+                f"friction_patch_limit_surface must be 'anchors' or 'ellipsoid', got {friction_patch_limit_surface!r}"
+            )
+        self._friction_patch_ellipsoid = friction_patch_limit_surface == "ellipsoid" and self._friction_anchors_enabled
+        if friction_patch_limit_surface == "ellipsoid" and not self._friction_anchors_enabled:
+            warnings.warn(
+                'friction_patch_limit_surface="ellipsoid" bounds friction patches; with friction_anchor_beta=0 '
+                "the solver uses point friction and the option has no effect.",
+                NewtonWarning,
+                stacklevel=2,
+            )
+        self._friction_history_compact = bool(friction_history_compact)
+        self._friction_locations_max = None if friction_locations_max is None else int(friction_locations_max)
+        if self._friction_locations_max is not None and not self._friction_history_compact:
+            raise ValueError("friction_locations_max needs friction_history_compact=True")
+        if self._friction_history_compact and enable_sleeping and self._friction_anchors_enabled:
+            raise NotImplementedError(
+                "friction_history_compact does not support enable_sleeping with friction anchors yet"
+            )
         self._contact_regularization = _finite_non_negative("contact_regularization", contact_regularization)
         if self._contact_regularization > _MAX_CONTACT_REGULARIZATION:
             raise ValueError(
@@ -3939,7 +4509,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 name
                 for name, requested in (
                     ("contact_compliance=True", self._contact_compliance and not colored),
-                    # Contact torsion rejects hydroelastic contacts, and every compliant contact is one.
+                    # The colored sweep solves no torsion row of a compliant contact.
                     (
                         "contact torsion with contact_compliance=True",
                         self._contact_torsion_enabled and self._contact_compliance and colored,
@@ -4523,12 +5093,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._torsion_row_radius = wp.zeros(
             self._row_parent.shape if self._contact_torsion_enabled else (1, 1), dtype=wp.float32, device=model.device
         )
+        # Axis of each torsion row: the spin turns body A by +axis. Reported couples use it, as the row's Jacobian does.
+        self._torsion_row_axis = wp.zeros(
+            self._row_parent.shape if self._contact_torsion_enabled else (1, 1), dtype=wp.vec3, device=model.device
+        )
         propagation_torsion_shape = (
             (self._world_count, self._propagation_max_constraints) if self._propagation_torsion_rows else (1, 1)
         )
         self._propagation_torsion_row_radius = wp.zeros(
             propagation_torsion_shape, dtype=wp.float32, device=model.device
         )
+        self._propagation_torsion_row_axis = wp.zeros(propagation_torsion_shape, dtype=wp.vec3, device=model.device)
         # Per-world lists the plain sweep walks in contact order: the torsion rows from the world's head and each
         # torsion row's member normal rows from its first member, both linked through _propagation_torsion_next.
         self._propagation_torsion_head = wp.full(propagation_torsion_shape[0], -1, dtype=wp.int32, device=model.device)
@@ -4702,7 +5277,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._composite_articulation_count and model.device.is_cuda and model._fk_joint_order is None
             else None
         )
-        # With a tree plan the global reduction walks the tree levels instead.
+        # With a tree plan the composite reduction walks the tree levels instead.
         self._tree_composite_launches = self._tree_plan_rows(composite_articulations)
         self._dummy_is_free_rigid = wp.zeros((1,), dtype=wp.int32, device=model.device)
         self._dummy_mf_slot_counter = wp.zeros((self._world_count,), dtype=wp.int32, device=model.device)
@@ -4809,6 +5384,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         # Carry the end-of-step kinematics and inverse-dynamics terms into the next step's first stage.
         reuse_requested = bool(reuse_kinematics)
+        # The carried publication takes a parent's twist from the solver's per-body buffer, which only the parent's
+        # own articulation writes; eval_fk reads the parent's body_qd. A model with a joint of any type whose
+        # parent body belongs to another articulation keeps publishing through eval_fk. A parent that no
+        # articulation places stays at rest in that buffer, as both publications treat it.
+        # The carried publication also places bodies in joint index order, while eval_fk places a parent's joint
+        # first, so a model with a joint listed before its parent body's joint keeps publishing through eval_fk.
+        outside_parent_joint = False
+        child_first_joint = False
+        if reuse_requested and model.joint_count and model.joint_articulation is not None:
+            joint_articulation = model.joint_articulation.numpy()
+            joint_parent = model.joint_parent.numpy()
+            body_articulation = np.full(max(model.body_count, 1), -1, dtype=np.int64)
+            placed = joint_articulation >= 0
+            body_articulation[model.joint_child.numpy()[placed]] = joint_articulation[placed]
+            parent_articulation = np.where(joint_parent >= 0, body_articulation[np.maximum(joint_parent, 0)], -1)
+            outside = (parent_articulation >= 0) & (parent_articulation != joint_articulation)
+            outside_parent_joint = bool(np.any(placed & outside))
+            child_first_joint = bool(np.any(placed & (model.joint_ancestor.numpy() > np.arange(model.joint_count))))
         self._reuse_kinematics_enabled = bool(
             reuse_requested
             and model.device.is_cuda
@@ -4818,6 +5411,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._enable_joint_velocity_limits
             and self._tree_plan is None
             and self._sleeping is None
+            and not outside_parent_joint
+            and not child_first_joint
         )
         # The public attribute reports whether the carry runs, as ``deterministic`` reports the mode in effect.
         self._reuse_kinematics = self._reuse_kinematics_enabled
@@ -4842,8 +5437,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._fk_id_next_state_token = 1
         # Worlds whose step read invalid joint friction; allocated after the step's buffers to keep their layout.
         self._joint_friction_invalid = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
-        # Nonzero when a step saw a finite rigid-body velocity limit on a solver built without limit slots.
-        self._unexpected_rigid_body_vlim = wp.zeros(1, dtype=wp.int32, device=model.device)
+        # Latched by a step that reads a finite rigid-body velocity limit the solver was built without.
+        self._unnotified_rigid_body_velocity_limit = wp.zeros(1, dtype=wp.int32, device=model.device)
         # Kinds of loss latched with constraint_overflow; check_constraint_capacity() names their capacities.
         self._overflow_causes = wp.zeros(
             (int(model.world_count) + 1, _OVERFLOW_CAUSE_COUNT), dtype=wp.int32, device=model.device
@@ -5235,8 +5830,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._has_body_prescribed = has_prescribed
         self._body_prescribed.assign(prescribed)
 
-    def _update_effective_armature(self) -> None:
-        """Rebuild the effective joint armature and its size-grouped copies on the device."""
+    def _compute_effective_armature(self) -> None:
+        """Compute the solve armature, also needed before the size groups exist."""
         model = self.model
         if model.joint_dof_count:
             wp.launch(
@@ -5246,6 +5841,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._joint_armature_device],
                 device=model.device,
             )
+
+    def _update_effective_armature(self) -> None:
+        """Rebuild the effective joint armature and its size-grouped copies on the device."""
+        model = self.model
+        self._compute_effective_armature()
         for size in self._dense_row_sizes:
             sparse_topos = self._sparse_topos_by_size.get(size, ())
             if not sparse_topos or any(topo["R"] is self._R_by_size[size] for topo in sparse_topos):
@@ -5292,11 +5892,20 @@ class SolverSteel(SolverBase, CouplingInterface):
         carried bias wrench one step later unless ``MODEL_PROPERTIES`` is notified. A kinematic free
         body that was removed from the response at construction cannot become dynamic
         again; reconstruct the solver in that case. Body notifications re-read the rigid-body velocity
-        limits on the host and raise :class:`ValueError` when a free body gains a finite limit on a solver
-        constructed without one. Constraint changes re-check the MuJoCo
+        limits on the host and raise :class:`ValueError` when a free body gains a finite positive limit on a
+        solver constructed without one. Constraint changes re-check the MuJoCo
         equality rows: enabling one that the solver does not enforce raises
         :class:`NotImplementedError`. Capacity status in
         :attr:`constraint_overflow` is not cleared, see :meth:`reset`.
+
+        With ``nesterov_momentum``, an eager joint, joint DOF, DOF inertial, body, body inertial or constraint
+        notification compares the mimic row coupling's inputs that those flags cover on the device, in every world
+        whatever ``world_mask`` selects, and recounts on the host only the articulations whose inputs changed; a
+        captured one keeps the counts. The flags cover joint coordinates, frames and axes (joint), armature (joint
+        DOF, DOF inertial), kinematic DOFs (body), body mass, inertia and COM (body inertial) and the coefficients
+        (constraint). The flags only choose what triggers a recount: a recounted articulation reads all of its
+        current inputs. Before applying anything, such an eager notification raises :class:`ValueError` when one of
+        the model arrays the coupling reads was replaced by an array of another shape, dtype or device.
 
         Body, inertial, joint DOF, DOF inertial and shape changes discard the warm-start
         impulses of the worlds selected by ``world_mask``. With friction patches, shape changes
@@ -5337,9 +5946,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 discards the warm-start impulses of every world.
         """
         world_mask = self._normalize_reset_world_mask(world_mask)
+        dof_inertial = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+        coupling_inputs = (
+            ModelFlags.JOINT_PROPERTIES
+            | dof_inertial
+            | ModelFlags.BODY_PROPERTIES
+            | ModelFlags.BODY_INERTIAL_PROPERTIES
+            | ModelFlags.CONSTRAINT_PROPERTIES
+        )
+        capturing = self.model.device.is_capturing
+        recount_coupling = bool(self._symmetric_momentum and flags & coupling_inputs and not capturing)
+        if recount_coupling:
+            # Before anything reads a replaced array.
+            self._check_mimic_coupling_sources()
         if (
             flags & ModelFlags.BODY_PROPERTIES
             and not self._has_rigid_body_velocity_limits
+            and not np.isinf(self._velocity_limit_activation_fraction)
             and self._free_rigid_bodies_have_velocity_limits()
         ):
             raise ValueError(_RIGID_BODY_VLIM_RECONSTRUCT_ERROR)
@@ -5349,11 +5972,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # The mimic rows read these every step; follow arrays replaced on the model.
                 self._equality_enabled = self.model.mujoco.equality_constraint_enabled
                 self._equality_polycoef = self.model.mujoco.equality_constraint_polycoef
+            if self._mimic_count and self.model.joint_mimic_coeffs is not None:
+                self._joint_mimic_coeffs = self.model.joint_mimic_coeffs
         self._coupling_history_snapshot_pending = False
         self._coupling_history_restore_pending = False
         if self._sleeping is not None:
             self._sleeping.notify(flags)
-        dof_inertial = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
         if flags & (
             ModelFlags.JOINT_PROPERTIES
             | dof_inertial
@@ -5424,7 +6048,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.SHAPE_PROPERTIES
         ):
             self._clear_warmstart_history(world_mask)
-        capturing = self.model.device.is_capturing
+        if recount_coupling:
+            self._update_mimic_coupling(int(flags))
         if self._enable_joint_friction and flags & dof_force and not capturing:
             self._validate_joint_friction()
         joint_inputs = ModelFlags.JOINT_PROPERTIES | dof_force | dof_inertial
@@ -5725,7 +6350,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         world 0's rows, so selecting the global
         entry also discards world 0's warm-start impulses while a dynamic global
         articulation exists. Any reset, whatever its mask, also clears the solver-wide contact
-        torsion input error; it clears the disabled-tree-joint, invalid-joint-friction and
+        torsion input error and unnotified rigid-body velocity-limit flag (a limit that is still
+        there latches it again on the next step); it clears the disabled-tree-joint, invalid-joint-friction and
         rejected-shape-friction status of the selected worlds, keeping the last while a shape of the
         world still has a coefficient that is not finite. The reset is launched on the device
         without host synchronization and can be captured in a CUDA graph. A full reset
@@ -5767,7 +6393,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._device_torsion is not None:
             # The torsion status is solver-wide; a cause that persists latches again on the next step.
             self._device_torsion.clear_status()
-        self._unexpected_rigid_body_vlim.zero_()
+        self._unnotified_rigid_body_velocity_limit.zero_()
         world_mask = self._normalize_reset_world_mask(world_mask)
         if self._rod_material is not None:
             self._rod_material.reset(self.model, world_mask)
@@ -6461,7 +7087,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mimic_art_start_np = None
         self._mimic_sizes = frozenset()
         self._mimic_slot = None
-        self._mimic_dof_degree = None
+        self._mimic_row_coupling = None
         self._world_symmetric_momentum = wp.zeros(max(self._world_count, 1), dtype=wp.int32, device=model.device)
         if not model.articulation_count or not model.joint_count:
             return
@@ -6554,14 +7180,23 @@ class SolverSteel(SolverBase, CouplingInterface):
         n = len(dof0)
         if n == 0:
             return
-        dof_counts = np.bincount(np.concatenate((dof0, dof1)))
-        self._has_mimic_star = bool(np.any(dof_counts >= 3))
         row_art_np = np.asarray(row_art, dtype=np.int32)
         row_world_np = articulation_world[row_art_np]
+        dof0_np, dof1_np = np.asarray(dof0), np.asarray(dof1)
         order = np.argsort(row_art_np, kind="stable").astype(np.int32)
         counts = np.bincount(row_art_np, minlength=model.articulation_count)
         art_start = np.zeros(model.articulation_count + 1, dtype=np.int32)
         art_start[1:] = np.cumsum(counts)
+        # Only Nesterov momentum reads the coupling, which is evaluated for articulations with enough rows.
+        coupling_arts = []
+        if self._nesterov_momentum:
+            coupling_arts = [
+                (art, order[art_start[art] : art_start[art + 1]])
+                for art in np.flatnonzero(counts >= MIMIC_STAR_MIN_ROWS).tolist()
+            ]
+        # Worlds can switch schedules when inertia, armature, configuration or coefficients change, so the paired
+        # schedule is available wherever a row can reach its count.
+        self._has_mimic_star = any(rows.shape[0] >= MIMIC_COUPLED_ROWS for _, rows in coupling_arts)
 
         device = model.device
         self._mimic_art_start_np = art_start
@@ -6576,15 +7211,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mimic_equality = wp.array(equality, dtype=wp.int32, device=device)
         self._mimic_owner = wp.array(owner, dtype=wp.int32, device=device)
         self._mimic_reads_equality = bool(equality_rows.size)
-        if self._has_mimic_star:
-            if self._mimic_reads_equality:
-                self._mimic_dof_degree = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.int32, device=device)
-            else:
-                star_worlds = np.zeros(max(self._world_count, 1), dtype=np.int32)
-                for w_idx, d0_v, d1_v in zip(row_world_np.tolist(), dof0, dof1, strict=True):
-                    if dof_counts[d0_v] >= 3 or dof_counts[d1_v] >= 3:
-                        star_worlds[w_idx] = 1
-                self._world_symmetric_momentum = wp.array(star_worlds, dtype=wp.int32, device=device)
         if self._mimic_reads_equality:
             self._equality_enabled = model.mujoco.equality_constraint_enabled
             self._equality_polycoef = model.mujoco.equality_constraint_polycoef
@@ -6598,6 +7224,316 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._mimic_slot = wp.full((n,), -1, dtype=wp.int32, device=device)
         self._mimic_count = n
+        if self._has_mimic_star:
+            self._mimic_coupling_arts = coupling_arts
+            self._mimic_dof0_np, self._mimic_dof1_np = dof0_np, dof1_np
+            self._mimic_row_world_np = row_world_np
+            self._mimic_equality_np, self._mimic_owner_np = np.asarray(equality), np.asarray(owner)
+            self._mimic_row_coupling_np = np.zeros(n, dtype=np.int64)
+            self._mimic_row_witness_np = np.full((n, 2), -1, dtype=np.int32)
+            self._build_mimic_coupling_compare(model, row_art_np, joint_articulation)
+            if self._mimic_reads_equality:
+                # Equality rows switch on and off at runtime, so each step sums the pairs of its active rows.
+                pairs = [rows[np.stack(np.triu_indices(rows.shape[0], 1))] for _, rows in coupling_arts]
+                self._mimic_pair_start = np.cumsum([0, *(pair.shape[1] for pair in pairs)])
+                pairs = np.concatenate(pairs, axis=1)
+                self._mimic_pair_row0 = wp.array(pairs[0], dtype=wp.int32, device=device)
+                self._mimic_pair_row1 = wp.array(pairs[1], dtype=wp.int32, device=device)
+                self._mimic_pair_weight = wp.zeros(pairs.shape[1], dtype=wp.int32, device=device)
+                self._mimic_pair_weight_np = np.zeros(pairs.shape[1], dtype=np.int32)
+                self._mimic_row_witness = wp.full((n, 2), -1, dtype=wp.int32, device=device)
+                self._mimic_row_coupling = wp.zeros(n, dtype=wp.int32, device=device)
+            self._update_mimic_coupling()
+
+    def _build_mimic_coupling_compare(self, model, row_art: np.ndarray, joint_articulation: np.ndarray) -> None:
+        """Index the 32-bit words of the model entries the coupling reads, per notification flag and articulation."""
+        device = model.device
+        member_count = len(self._mimic_coupling_arts)
+        art_member = np.full(model.articulation_count + 1, -1, dtype=np.int64)
+        art_member[[art for art, _ in self._mimic_coupling_arts]] = np.arange(member_count)
+        # Owned joints are the tree prefix of their articulation; loop-closing joints are unowned.
+        joint_member = art_member[joint_articulation]
+        dof_member = np.repeat(joint_member, np.diff(model.joint_qd_start.numpy()))
+        coord_member = np.repeat(joint_member, np.diff(model.joint_q_start.numpy()))
+        tree_joint = np.flatnonzero(joint_member >= 0)
+        tree_body = model.joint_child.numpy()[tree_joint]
+        row_member = art_member[row_art]
+        equality_rows = np.flatnonzero((self._mimic_equality_np >= 0) & (row_member >= 0))
+        owner_rows = np.flatnonzero((self._mimic_owner_np >= 0) & (row_member >= 0))
+        joint_flags = ModelFlags.JOINT_PROPERTIES
+        armature_flags = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+        inertial_flags = ModelFlags.BODY_INERTIAL_PROPERTIES
+        constraint_flags = ModelFlags.CONSTRAINT_PROPERTIES
+        dofs = np.flatnonzero(dof_member >= 0)
+        # (flags, source, element index into the source, its articulation member, component of a 2-D source row)
+        entries = [
+            (joint_flags, "joint_q", np.flatnonzero(coord_member >= 0), coord_member[coord_member >= 0], None),
+            (joint_flags, "joint_X_p", tree_joint, joint_member[tree_joint], None),
+            (joint_flags, "joint_X_c", tree_joint, joint_member[tree_joint], None),
+            (joint_flags, "joint_axis", dofs, dof_member[dofs], None),
+            (armature_flags, "joint_armature", dofs, dof_member[dofs], None),
+            (ModelFlags.BODY_PROPERTIES, "kinematic_dof_mask", dofs, dof_member[dofs], None),
+            (inertial_flags, "body_mass", tree_body, joint_member[tree_joint], None),
+            (inertial_flags, "body_inertia", tree_body, joint_member[tree_joint], None),
+            (inertial_flags, "body_com", tree_body, joint_member[tree_joint], None),
+            (constraint_flags, "joint_mimic_coeffs", self._mimic_owner_np[owner_rows], row_member[owner_rows], 1),
+            (constraint_flags, "polycoef", self._mimic_equality_np[equality_rows], row_member[equality_rows], 1),
+        ]
+        self._mimic_coupling_compare = []
+        for flags, name, element, member, component in entries:
+            if element.size == 0:
+                continue
+            source = self._mimic_coupling_source(name)
+            words = wp.types.type_size_in_bytes(source.dtype) // 4
+            if component is None:
+                element_words = np.arange(words)
+            else:
+                # The coupling reads one column (the linear coefficient) of each row of a 2-D source.
+                words *= source.shape[1] if source.ndim == 2 else 1
+                element_words = np.array([component])
+            word = (element[:, None] * words + element_words[None, :]).reshape(-1)
+            word_member = np.repeat(member, element_words.shape[0])
+            self._mimic_coupling_compare.append(
+                (
+                    int(flags),
+                    name,
+                    wp.array(word, dtype=int, device=device),
+                    wp.array(word_member, dtype=int, device=device),
+                    wp.zeros(word.shape[0], dtype=wp.int32, device=device),
+                    (source.shape, source.dtype),
+                )
+            )
+        self._mimic_coupling_changed = wp.zeros(max(member_count, 1), dtype=int, device=device)
+
+    def _mimic_coupling_source(self, name: str) -> wp.array:
+        """Return the current array an input of the mimic row coupling is read from."""
+        if name == "kinematic_dof_mask":
+            return self._kinematic_dof_mask
+        if name == "polycoef":
+            return self.model.mujoco.equality_constraint_polycoef
+        return getattr(self.model, name)
+
+    def _check_mimic_coupling_sources(self) -> None:
+        """Raise :class:`ValueError` when an input of the mimic row coupling no longer has its construction layout."""
+        for _, name, _, _, _, (shape, dtype) in self._mimic_coupling_compare:
+            source = self._mimic_coupling_source(name)
+            if source.shape != shape or source.dtype != dtype or source.device != self.model.device:
+                raise ValueError(
+                    f"SolverSteel: model {name} changed shape, dtype or device since construction; reconstruct the solver"
+                )
+
+    def _mimic_coupling_words(self, name: str) -> tuple[wp.array, wp.array]:
+        """Return an input of the mimic row coupling as contiguous 32-bit words, and the array that owns them."""
+        source = self._mimic_coupling_source(name)
+        if not source.is_contiguous:
+            contiguous = wp.empty(source.shape, dtype=source.dtype, device=source.device)
+            wp.copy(contiguous, source)
+            source = contiguous
+        return _int32_words(source), source
+
+    def _update_mimic_coupling(self, flags: int | None = None) -> None:
+        """Recount the coupling of the articulations whose inputs of ``D`` changed, and rewrite the world flags.
+
+        ``flags`` selects the notified inputs to compare on the device; ``None`` recounts every articulation.
+        """
+        model = self.model
+        member_count = len(self._mimic_coupling_arts)
+        changed = self._mimic_coupling_changed
+        if flags is None:
+            members = np.arange(member_count)
+        else:
+            changed.zero_()
+            sources = []
+            for input_flags, name, word, member, previous, _ in self._mimic_coupling_compare:
+                if flags & input_flags:
+                    sources.append(self._mimic_coupling_words(name))
+                    wp.launch(
+                        compare_mimic_coupling_inputs,
+                        word.shape[0],
+                        inputs=[sources[-1][0], word, member, previous],
+                        outputs=[changed],
+                        device=model.device,
+                    )
+            members = np.flatnonzero(changed.numpy()[:member_count])
+            if members.size == 0:
+                return
+        equality, owner = self._mimic_equality_np, self._mimic_owner_np
+        coefficient = np.zeros(equality.shape[0], dtype=np.float64)
+        if np.any(equality >= 0):
+            coefficient[equality >= 0] = model.mujoco.equality_constraint_polycoef.numpy()[equality[equality >= 0], 1]
+        if model.joint_mimic_coeffs is not None:
+            coefficient[owner >= 0] = model.joint_mimic_coeffs.numpy()[owner[owner >= 0], 1]
+        row_coupling, row_witness = self._mimic_row_coupling_np, self._mimic_row_witness_np
+        recounted = np.concatenate([self._mimic_coupling_arts[member][1] for member in members])
+        row_coupling[recounted] = 0
+        row_witness[recounted] = -1
+        for chunk, weight in self._mimic_coupling_weights(model, coefficient, members):
+            member_rows = np.stack([self._mimic_coupling_arts[member][1] for member in chunk])
+            row0, row1 = np.triu_indices(member_rows.shape[1], 1)
+            np.add.at(row_coupling, member_rows[:, row0], weight)
+            np.add.at(row_coupling, member_rows[:, row1], weight)
+            witness = _mimic_row_witnesses(weight, member_rows.shape[1])
+            exempt = witness[..., 0] >= 0
+            row_witness[member_rows[exempt]] = np.take_along_axis(member_rows[:, None, :], witness, axis=2)[exempt]
+            if self._mimic_reads_equality:
+                self._mimic_pair_weight_np[self._mimic_pair_start[chunk][:, None] + np.arange(row0.shape[0])] = weight
+        if self._mimic_reads_equality:
+            self._mimic_pair_weight.assign(self._mimic_pair_weight_np)
+            self._mimic_row_witness.assign(row_witness)
+        else:
+            coupled_count = np.where(row_witness[:, 0] >= 0, MIMIC_DENSE_COUPLED_ROWS, MIMIC_COUPLED_ROWS)
+            # A row's own weight is left out of the sums, so each threshold is one row below its count.
+            coupled = row_coupling >= (coupled_count - 1) * MIMIC_COUPLING_SCALE
+            star_worlds = np.zeros(max(self._world_count, 1), dtype=np.int32)
+            star_worlds[self._mimic_row_world_np[coupled]] = 1
+            self._world_symmetric_momentum.assign(star_worlds)
+        # The recount read every current input of these articulations, notified or not; compare against those next.
+        recounted = np.zeros(member_count, dtype=np.int32)
+        recounted[members] = 1
+        changed.assign(recounted)
+        sources = [self._mimic_coupling_words(name) for _, name, _, _, _, _ in self._mimic_coupling_compare]
+        for (_, _, word, member, previous, _), (words, _) in zip(self._mimic_coupling_compare, sources, strict=True):
+            wp.launch(
+                store_mimic_coupling_inputs,
+                word.shape[0],
+                inputs=[words, word, member, changed],
+                outputs=[previous],
+                device=model.device,
+            )
+        wp.synchronize_device(model.device)
+
+    def _mimic_coupling_weights(
+        self, model, coefficient: np.ndarray, members: np.ndarray
+    ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """Yield chunks of the ``members`` of ``_mimic_coupling_arts`` and the weights of their row pairs.
+
+        A pair's weight is ``|D_ij| / sqrt(D_ii D_jj)`` for ``D = J H^-1 J^T`` at ``joint_q``, in units of
+        ``1 / MIMIC_COUPLING_SCALE``, over ``np.triu_indices`` of the rows. Rows whose ``H`` is singular count as fully
+        coupled.
+        """
+        device = model.device
+        mask = np.zeros(model.articulation_count, dtype=bool)
+        mask[[self._mimic_coupling_arts[member][0] for member in members]] = True
+        mask_device = wp.array(mask, dtype=wp.bool, device=device)
+        state = model.state()
+        eval_fk(model, model.joint_q, model.joint_qd, state, mask=mask_device)
+        # H = sum over bodies of J_b^T I_b J_b, from per-DOF motion subspaces and per-body inertias about the root.
+        joint_S_s = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.spatial_vector, device=device)
+        body_I = wp.zeros((max(model.body_count, 1), 6, 6), dtype=float, device=device)
+        wp.launch(
+            eval_articulation_motion_subspace,
+            dim=model.joint_count,
+            inputs=[
+                model.joint_articulation,
+                mask_device,
+                model.joint_type,
+                model.joint_parent,
+                model.joint_child,
+                model.joint_q_start,
+                model.joint_qd_start,
+                model.joint_X_p,
+                model.joint_axis,
+                model.joint_q,
+                model.joint_dof_dim,
+                state.body_q,
+                model.body_com,
+            ],
+            outputs=[joint_S_s],
+            device=device,
+        )
+        wp.launch(
+            eval_articulation_body_inertia_about_root,
+            dim=(model.joint_count, 6),
+            inputs=[
+                model.joint_articulation,
+                model.articulation_start,
+                mask_device,
+                model.joint_child,
+                model.body_inertia,
+                model.body_mass,
+                model.body_com,
+                state.body_q,
+            ],
+            outputs=[body_I],
+            device=device,
+        )
+        motion = joint_S_s.numpy()
+        body_inertia = body_I.numpy()
+        body_q = state.body_q.numpy()
+        # The solve's armature, which construction fills in only after the first count.
+        self._compute_effective_armature()
+        armature = self._joint_armature_device.numpy().astype(np.float64)
+        articulation_start = model.articulation_start.numpy()
+        joint_qd_start = model.joint_qd_start.numpy()
+        joint_child = model.joint_child.numpy()
+        joint_ancestor = model.joint_ancestor.numpy()
+        tree_end = self._model_plan.articulation_joint_end
+        # Articulations with the same tree, rows and coefficients are evaluated together.
+        groups: dict[bytes, list[int]] = {}
+        for member in members.tolist():
+            art, rows = self._mimic_coupling_arts[member]
+            joint_start, joint_end = int(articulation_start[art]), int(tree_end[art])
+            dof_start = int(joint_qd_start[joint_start])
+            ancestors = joint_ancestor[joint_start:joint_end]
+            ancestors = np.where(ancestors < 0, -1, ancestors - joint_start)
+            offsets = joint_qd_start[joint_start : joint_end + 1] - dof_start
+            local0, local1 = self._mimic_dof0_np[rows] - dof_start, self._mimic_dof1_np[rows] - dof_start
+            key = b"|".join(a.tobytes() for a in (ancestors, offsets, local0, local1, coefficient[rows]))
+            groups.setdefault(key, []).append(member)
+        for members in map(np.asarray, groups.values()):
+            art0, rows0 = self._mimic_coupling_arts[members[0]]
+            joint_start, joint_end = int(articulation_start[art0]), int(tree_end[art0])
+            joint_count = joint_end - joint_start
+            dof_start = int(joint_qd_start[joint_start])
+            dof_count = int(joint_qd_start[joint_end]) - dof_start
+            count = rows0.shape[0]
+            # path[k, d]: DOF d moves the child body of tree joint k.
+            path = np.zeros((joint_count, dof_count))
+            for k in range(joint_count):
+                a = joint_start + k
+                while a >= joint_start:
+                    path[k, joint_qd_start[a] - dof_start : joint_qd_start[a + 1] - dof_start] = 1.0
+                    a = int(joint_ancestor[a])
+            jacobian = np.zeros((count, dof_count))
+            jacobian[np.arange(count), self._mimic_dof0_np[rows0] - dof_start] = 1.0
+            jacobian[np.arange(count), self._mimic_dof1_np[rows0] - dof_start] -= coefficient[rows0]
+            row0, row1 = np.triu_indices(count, 1)
+            member_joint_start = articulation_start[[self._mimic_coupling_arts[m][0] for m in members]]
+            # Chunks bound the host memory of the per-body Jacobians.
+            chunk = max(1, (1 << 20) // (joint_count * 6 * dof_count))
+            for first_member in range(0, len(members), chunk):
+                batch = np.arange(first_member, min(first_member + chunk, len(members)))
+                weight = np.full((batch.shape[0], row0.shape[0]), MIMIC_COUPLING_SCALE, dtype=np.int32)
+                batch_dofs = joint_qd_start[member_joint_start[batch]][:, None] + np.arange(dof_count)
+                # Motion subspaces about the root body origin, as the composite rigid body algorithm takes them.
+                origin = body_q[joint_child[member_joint_start[batch]], :3].astype(np.float64)
+                subspace = motion[batch_dofs].astype(np.float64)
+                subspace[..., :3] += np.cross(subspace[..., 3:], origin[:, None, :])
+                children = joint_child[member_joint_start[batch][:, None] + np.arange(joint_count)]
+                jacobian_bodies = path[None, :, None, :] * np.swapaxes(subspace, 1, 2)[:, None, :, :]
+                momentum = body_inertia[children].astype(np.float64) @ jacobian_bodies
+                flat = (batch.shape[0], joint_count * 6, dof_count)
+                h = np.swapaxes(jacobian_bodies.reshape(flat), 1, 2) @ momentum.reshape(flat)
+                h[:, np.arange(dof_count), np.arange(dof_count)] += armature[batch_dofs]
+                try:
+                    factor, factored = np.linalg.cholesky(h), np.arange(batch.shape[0])
+                except np.linalg.LinAlgError:
+                    factors, factored = [], []
+                    for local, h_member in enumerate(h):
+                        try:
+                            factors.append(np.linalg.cholesky(h_member))
+                            factored.append(local)
+                        except np.linalg.LinAlgError:
+                            pass
+                    factor = np.stack(factors) if factors else None
+                if factor is not None:
+                    response = np.linalg.solve(factor, np.broadcast_to(jacobian.T, (len(factored), dof_count, count)))
+                    delassus = np.swapaxes(response, 1, 2) @ response
+                    scale = np.sqrt(np.diagonal(delassus, axis1=1, axis2=2))
+                    norm = scale[:, row0] * scale[:, row1]
+                    cosine = np.divide(np.abs(delassus[:, row0, row1]), norm, out=np.ones_like(norm), where=norm > 0.0)
+                    weight[factored] = np.rint(np.minimum(cosine, 1.0) * MIMIC_COUPLING_SCALE)
+                yield members[batch], weight
 
     def _build_joint_limit_gap(self, model) -> None:
         """Build the per-DOF limit-row activation gap.
@@ -6654,8 +7590,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         joint_articulation = model.joint_articulation.numpy()
         joints = np.flatnonzero((model.joint_type.numpy() == int(JointType.DISTANCE)) & (joint_articulation >= 0))
-        # The rows and the projection are written and tested only for a DISTANCE joint that roots its
-        # articulation; descendant DISTANCE joints are not covered yet.
+        # The anchor-distance rows act on the DOFs of a world-parented first joint only.
         root = (joints == model.articulation_start.numpy()[joint_articulation[joints]]) & (
             model.joint_parent.numpy()[joints] < 0
         )
@@ -7132,12 +8067,19 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._reserve_rows(self._mimic_world_index, self._slot_counter, launch_mimic, ordered=True)
         if self._symmetric_momentum and self._mimic_reads_equality:
             self._world_symmetric_momentum.zero_()
-            self._mimic_dof_degree.zero_()
+            self._mimic_row_coupling.zero_()
             wp.launch(
-                detect_active_mimic_stars,
-                dim=self._mimic_count,
-                inputs=[self._mimic_slot, self._mimic_dof0, self._mimic_dof1, self._mimic_world],
-                outputs=[self._mimic_dof_degree, self._world_symmetric_momentum],
+                detect_coupled_mimic_rows,
+                dim=self._mimic_pair_row0.shape[0],
+                inputs=[
+                    self._mimic_slot,
+                    self._mimic_pair_row0,
+                    self._mimic_pair_row1,
+                    self._mimic_pair_weight,
+                    self._mimic_row_witness,
+                    self._mimic_world,
+                ],
+                outputs=[self._mimic_row_coupling, self._world_symmetric_momentum],
                 device=model.device,
             )
         for size in self._size_groups:
@@ -9040,12 +9982,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._refresh_free_root_anchors()
 
     def _free_rigid_bodies_have_velocity_limits(self) -> bool:
-        """Return whether a free rigid body has a finite positive linear or angular velocity limit (host read)."""
+        """Return whether a dynamic free rigid body has a finite positive linear or angular velocity limit (host read)."""
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
         if not self._has_free_rigid_bodies or linear is None or angular is None:
             return False
         bodies = self._free_rigid_body_indices.numpy()
+        bodies = bodies[(self.model.body_flags.numpy()[bodies] & int(BodyFlags.KINEMATIC)) == 0]
         limits = np.concatenate((linear.numpy()[bodies], angular.numpy()[bodies]))
         return bool(np.any(np.isfinite(limits) & (limits > 0.0)))
 
@@ -9470,6 +10413,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             max_contacts,
             self._friction_anchors_enabled,
             wp.zeros(max_contacts if self._friction_anchors_enabled else 1, dtype=wp.vec2, device=device),
+            ellipsoid=self._friction_patch_ellipsoid,
+            compact=self._friction_history_compact,
+            history_max=self._friction_locations_max,
         )
         if self._contact_warmstart:
             # Previous step's first row of each (sorted) contact per row family, and its normal.
@@ -9839,7 +10785,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             mfgs_residency = {"world_count": self._world_count, "sm_count": int(getattr(model.device, "sm_count", 0))}
             # Shared lists come first; the pair cache is added only if every world stays resident beside them.
             self._mfgs_torsion_links = self._contact_torsion_enabled and _use_mfgs_torsion_links(
-                *mfgs_shape, **mfgs_metadata, pair_cache=False
+                *mfgs_shape, **mfgs_metadata, **mfgs_residency, pair_cache=False
             )
             global_torsion_links = self._contact_torsion_enabled and not self._mfgs_torsion_links
             if global_torsion_links and model.device.is_cuda:
@@ -9883,6 +10829,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 global_torsion_links=global_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
                 symmetric_momentum=self._symmetric_momentum,
+                patch_ellipsoid=self._friction_patch_ellipsoid,
                 stateless_velocity_limits=self._stateless_velocity_limits,
                 skip_sleeping_dofs=bool(self._enable_sleeping and not self._propagation_active),
             )
@@ -9989,6 +10936,27 @@ class SolverSteel(SolverBase, CouplingInterface):
                         pinch_free_members=bool(self._immediate_block.attach_free),
                         pinch_shg=pinch_shg,
                     )
+        if self._friction_patch_ellipsoid:
+            self._check_patch_ellipsoid_routes()
+
+    def _check_patch_ellipsoid_routes(self) -> None:
+        """Reject the sweeps that do not solve a patch's two anchors together (``friction_patch_limit_surface``)."""
+        unsupported = {
+            "friction_mode other than 'fixed_normal'": self._friction_mode != "fixed_normal",
+            "articulated_contact_response='propagation'": bool(self._propagation_active),
+            "solve_mode='colored'": self._immediate_colors is not None,
+            "the contact unit sweep": self._contact_unit_sweep is not None,
+            "the sparse mass matrix": bool(self._sparse_mass_matrix_active),
+            "the sparse diagonal contact solve": bool(self._sparse_diagonal_contact_solve),
+            "the sparse direct loop-closure solve": bool(self._closure_ds_active),
+            "the paired factor solve": self._paired_factor_solve_kernel is not None,
+            "pinch blocks": self._immediate_block is not None,
+            "the latency-fused loop": bool(self._latency_fused),
+            "row_schedule='phased'": self._row_schedule == "phased",
+        }
+        names = [name for name, used in unsupported.items() if used]
+        if names:
+            raise NotImplementedError("friction_patch_limit_surface='ellipsoid' does not support " + ", ".join(names))
 
     def _propagation_branch(self, condition: wp.array, on_true, on_false) -> None:
         """Branch the propagation solve on a device flag: a conditional graph node under Warp's capture, a host read
@@ -10077,6 +11045,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "the articulation-local solve fast path or pinch blocks": self._mf_gs_world_mask,
             "articulated rolling friction": self._articulated_rolling,
             f"friction_mode={self._friction_mode!r}": self._friction_mode in ("bisection", "bisection_desaxce"),
+            'friction_patch_limit_surface="ellipsoid"': self._friction_patch_ellipsoid,
         }
         reasons = [name for name, on in blocked.items() if on]
         # Free-body rows need at least 8 lanes per world.
@@ -11096,6 +12065,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             if self._free_rigid_angular_rows and inv_dt > 0.0:
                 report_free_rigid_angular_contact_torques(self, contacts, inv_dt, observables.contact_f)
+            if inv_dt > 0.0:
+                self._report_torsion_couples(contacts, inv_dt, observables.contact_f)
             if self._sleeping is not None and self._sleeping.contact_force_history is not None:
                 self._sleeping.latch_contact_forces(contacts, observables.contact_f, self._contact_stream(contacts))
         if observables is not None and observables.is_requested(self.ObservableKind.BODY_AWAKE):
@@ -11104,17 +12075,21 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _check_rigid_body_velocity_limit_slots(self) -> None:
         """Latch a device flag if a finite rigid-body velocity limit appears on a solver without limit slots."""
-        if not self._has_free_rigid_bodies or self._has_rigid_body_velocity_limits:
+        if (
+            not self._has_free_rigid_bodies
+            or self._has_rigid_body_velocity_limits
+            or np.isinf(self._velocity_limit_activation_fraction)
+        ):
             return
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
         if linear is None or angular is None:
             return
         wp.launch(
-            _check_unexpected_rigid_body_velocity_limits,
+            _flag_unnotified_rigid_body_velocity_limits,
             dim=self._free_rigid_body_count,
-            inputs=[self._free_rigid_body_indices, linear, angular],
-            outputs=[self._unexpected_rigid_body_vlim],
+            inputs=[self._free_rigid_body_indices, self.model.body_flags, linear, angular],
+            outputs=[self._unnotified_rigid_body_velocity_limit],
             device=self.model.device,
         )
 
@@ -11736,7 +12711,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             spin_families = []
             if self._contact_torsion_enabled:
                 spin_families.append(
-                    (0, self._constraint_count, self._row_type, self._row_parent, self._impulses, dense_slot_contact)
+                    (
+                        0,
+                        self._constraint_count,
+                        self._row_type,
+                        self._row_parent,
+                        self._impulses,
+                        self._torsion_row_axis,
+                        dense_slot_contact,
+                    )
                 )
             if self._propagation_torsion_rows:
                 spin_families.append(
@@ -11746,10 +12729,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._propagation_row_type,
                         self._propagation_row_parent,
                         self._propagation_impulses,
+                        self._propagation_torsion_row_axis,
                         propagation_slot_contact,
                     )
                 )
-            for path, count, row_type, row_parent, impulses, slot_contact in spin_families:
+            for path, count, row_type, row_parent, impulses, row_axis, slot_contact in spin_families:
                 wp.launch(
                     accumulate_torsion_wrenches_from_impulses,
                     dim=slot_contact.shape,
@@ -11758,6 +12742,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         row_type,
                         row_parent,
                         impulses,
+                        row_axis,
                         slot_contact,
                         path,
                         contacts.rigid_contact_count,
@@ -11765,7 +12750,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._contact_world,
                         self._contact_slot,
                         self._contact_path,
-                        contacts.rigid_contact_normal,
                         contacts.rigid_contact_shape0,
                         contacts.rigid_contact_shape1,
                         model.shape_body,
@@ -12325,17 +13309,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._propagation_active:
                 self._propagation_setup(state_in, state_aug, dt)
             _contact_compliance.prepare_rows(self, contacts, dt)
-        if self._immediate_colors is not None:
-            self._immediate_colors.prepare(self, contacts)
-        if self._immediate_block is not None:
-            self._immediate_block.prepare(self, contacts, regularize=True)
-        if not self._closure_ds_active or self._closure_ds_sweep:
-            # The sparse direct solve has no free-body rows and never reads the packed metadata.
-            self._pack_mf_meta(self._mf_rhs)
         friction_start = self._friction_start_iteration(self._iterations)
         if self._propagation_active:
 
             def solve_propagation():
+                if not self._closure_ds_active or self._closure_ds_sweep:
+                    self._pack_mf_meta(self._mf_rhs)
                 if not self._contact_compliance:
                     self._propagation_setup(state_in, state_aug, dt)
                 if self._contact_warmstart:
@@ -12371,18 +13350,43 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                 )
         else:
-            self._launch_pgs_solve(
-                self._rhs,
-                self._iterations,
-                regularize=self._regularization_enabled,
-                friction_start_iteration=friction_start,
-            )
+
+            def solve_immediate():
+                if self._immediate_colors is not None:
+                    self._immediate_colors.prepare(self, contacts)
+                if self._immediate_block is not None:
+                    self._immediate_block.prepare(self, contacts, regularize=True)
+                if not self._closure_ds_active or self._closure_ds_sweep:
+                    # The sparse direct solve has no free-body rows and never reads the packed metadata.
+                    self._pack_mf_meta(self._mf_rhs)
+                self._launch_pgs_solve(
+                    self._rhs,
+                    self._iterations,
+                    regularize=self._regularization_enabled,
+                    friction_start_iteration=friction_start,
+                )
+
+            def clear_immediate():
+                if self._immediate_colors is not None:
+                    self._immediate_colors.count.zero_()
+
+            self._run_if_any_awake(solve_immediate, on_all_asleep=clear_immediate)
 
     def _friction_start_iteration(self, iterations: int) -> int:
         """Return the first of ``iterations`` position iterations that solves friction rows."""
         if self._contact_friction_position_iterations < 0:
             return 0
         return iterations - min(self._contact_friction_position_iterations, iterations)
+
+    def friction_history_status(self) -> dict[str, int]:
+        """Return the compact friction-history table size, its record high-water mark and the record-stores
+        dropped past it since construction; empty unless ``friction_history_compact`` is on with anchors.
+
+        Reads the counters back from the device, so it synchronizes; do not call it inside a captured step."""
+        patches = getattr(self, "_friction_patches", None)
+        if patches is None or not patches.view.enabled or not patches.compact:
+            return {}
+        return patches.history_status()
 
     def constraint_row_watermarks(self) -> dict[str, int]:
         """Return the row high-water marks accumulated since construction (``row_watermark`` only).
@@ -12488,11 +13492,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         input, while a failing eager step raised from :meth:`step`. Torsion rows dropped for
         capacity are a capacity loss of their worlds. With ``contact_compliance``,
         also raises if a captured step rejected its compliant contacts since the last :meth:`reset`;
-        discard the output of the replays since the last check. Also raises if any eager or captured
-        step since the last :meth:`reset` saw a finite positive ``steel:rigid_body_max_linear_velocity``
-        or ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit slots;
-        discard the output of affected steps and reconstruct the solver with a finite limit (or restore
-        unbounded limits and :meth:`reset`).
+        discard the output of the replays since the last check. Also raises if a step since the last
+        :meth:`reset` read a finite positive ``steel:rigid_body_max_linear_velocity`` or
+        ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit rows
+        (an edit made without notifying ``BODY_PROPERTIES``, which would have raised); those steps
+        ignored the limit, so discard their output and reconstruct the solver, or restore unbounded
+        limits and :meth:`reset`.
 
         Reads the status on the host, so call it outside CUDA graph capture, for example at
         an observation boundary. Kernels can read :attr:`constraint_overflow` directly without
@@ -12537,7 +13542,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 _contact_compliance.validate(arrays["compliance"], clear=False)
             except (RuntimeError, ValueError) as error:
                 raise RuntimeError(f"Steel contact compliance rejected its input: {error}") from error
-        if int(arrays["unexpected_rigid_body_vlim"].numpy()[0]) != 0:
+        if int(arrays["unnotified_rigid_body_velocity_limit"].numpy()[0]) != 0:
             raise RuntimeError(f"Steel: {_RIGID_BODY_VLIM_RECONSTRUCT_ERROR}")
         disabled = np.flatnonzero(arrays["disabled_tree_joint"].numpy())
         if disabled.size:
@@ -12648,7 +13653,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         sources = {
             "disabled_tree_joint": self._disabled_tree_joint,
             "joint_friction_invalid": self._joint_friction_invalid,
-            "unexpected_rigid_body_vlim": self._unexpected_rigid_body_vlim,
+            "unnotified_rigid_body_velocity_limit": self._unnotified_rigid_body_velocity_limit,
             "shape_friction_invalid": self._shape_mu_invalid,
             "shape_friction_rejected": self._shape_friction_rejected,
             "angular_friction_invalid": self._angular_mu_invalid,
@@ -12660,6 +13665,74 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._compliance is not None:
             sources["compliance"] = self._compliance.status
         return sources
+
+    def _report_torsion_couples(self, contacts: Contacts, inv_dt: float, contact_f: wp.array) -> None:
+        """Add the solved couple of each contact-torsion spin row to its lead contact's ``CONTACT_F`` torque."""
+        if contacts is None or not contacts.rigid_contact_max or self._parent_wrench_scratch is None:
+            return
+        rigid_contact_max = min(contacts.rigid_contact_max, self._max_contacts_alloc)
+        _, _, _, dense_slot_contact, propagation_slot_contact = self._parent_wrench_scratch
+        families = []
+        if self._contact_torsion_enabled:
+            families.append(
+                (
+                    0,
+                    self._constraint_count,
+                    self._row_type,
+                    self._row_parent,
+                    self._impulses,
+                    self._torsion_row_axis,
+                    dense_slot_contact,
+                )
+            )
+        if self._propagation_torsion_rows:
+            families.append(
+                (
+                    2,
+                    self._propagation_constraint_count,
+                    self._propagation_row_type,
+                    self._propagation_row_parent,
+                    self._propagation_impulses,
+                    self._propagation_torsion_row_axis,
+                    propagation_slot_contact,
+                )
+            )
+        for path, count, row_type, row_parent, impulses, row_axis, slot_contact in families:
+            wp.launch(
+                map_contact_slots,
+                dim=rigid_contact_max,
+                inputs=[
+                    contacts.rigid_contact_count,
+                    rigid_contact_max,
+                    self._contact_world,
+                    self._contact_slot,
+                    self._contact_path,
+                    path,
+                ],
+                outputs=[slot_contact],
+                device=self.model.device,
+            )
+            wp.launch(
+                add_torsion_couples_to_contact_f,
+                dim=slot_contact.shape,
+                inputs=[
+                    count,
+                    row_type,
+                    row_parent,
+                    impulses,
+                    row_axis,
+                    slot_contact,
+                    path,
+                    contacts.rigid_contact_count,
+                    rigid_contact_max,
+                    self._contact_world,
+                    self._contact_slot,
+                    self._contact_path,
+                    inv_dt,
+                ],
+                outputs=[contact_f],
+                device=self.model.device,
+            )
 
     def _contact_force_inputs(self, contacts: Contacts, inv_dt: float) -> list:
         """Return the inputs shared by the contact-force kernels."""
@@ -16749,7 +17822,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_ring_overflow = wp.zeros(
             (worlds * rows if self._friction_anchors_enabled else 1,), dtype=wp.int32, device=device
         )
-        self._color_ring_overflow_cursor = wp.zeros((worlds,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_count = wp.zeros((units,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_offset = wp.zeros((units,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_units = wp.full((1,), units, dtype=wp.int32, device=device)
+        self._color_ring_overflow_total = wp.zeros((1,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_scratch = wp.zeros(_scan_scratch_size(units, device), dtype=wp.int64, device=device)
         self._color_unit_friction_setup = wp.zeros(
             (units * PROPAGATION_UNIT_FRICTION_SETUP,), dtype=wp.float32, device=device
         )
@@ -18039,7 +19116,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-    def _run_propagation(self, solve) -> None:
+    def _run_if_any_awake(self, solve, *, on_all_asleep=None) -> None:
         """Run ``solve``; a step captured with sleeping runs it only while an articulation that can sleep is awake.
 
         A step whose articulations all sleep keeps their frozen state, so skipping ``solve`` there
@@ -18052,7 +19129,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not (self._sleep_skips_dynamics and warp_capture and wp.is_conditional_graph_supported()):
             solve()
             return
-        wp.capture_if(self._propagation_dynamics_active, on_true=solve)
+        if on_all_asleep is None:
+            wp.capture_if(self._propagation_dynamics_active, on_true=solve)
+        else:
+            wp.capture_if(self._propagation_dynamics_active, on_true=solve, on_false=on_all_asleep)
+
+    def _run_propagation(self, solve) -> None:
+        """Run ``solve`` while any sleepable articulation is awake under conditional graph capture."""
+        self._run_if_any_awake(solve)
 
     def _propagation_refresh_twists(self, *, force: bool, first: bool = True) -> None:
         """Recompute the propagation body twists from ``v_out``.
@@ -19404,7 +20488,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         rows = self._propagation_max_constraints
         units = self._propagation_unit_max
         entries = PROPAGATION_COLOR_TAIL + 2
-        self._color_ring_overflow_cursor.zero_()
         wp.launch(
             gather_propagation_unit_meta,
             dim=self._world_count * units,
@@ -19420,15 +20503,36 @@ class SolverSteel(SolverBase, CouplingInterface):
                 body_b,
                 self._propagation_body_local_slot,
                 self._propagation_constraint_count,
-                self._color_ring_overflow_cursor,
                 int(self._colored_straight_line),
                 self._propagation_row_contact,
                 self._contact_units,
                 self._contact_unit_response,
             ],
-            outputs=[self._color_unit_meta, self._color_ring_overflow],
+            outputs=[self._color_unit_meta, self._color_ring_overflow_count],
             device=device,
         )
+        if self._friction_anchors_enabled:
+            # Overflow offsets come from a scan in unit order, so every replay lays the lists out identically.
+            scan_with_total(
+                self._color_ring_overflow_count,
+                self._color_ring_overflow_offset,
+                self._color_ring_overflow_units,
+                self._color_ring_overflow_total,
+                self._color_ring_overflow_scratch,
+            )
+            wp.launch(
+                place_propagation_ring_overflow,
+                dim=self._world_count * units,
+                inputs=[
+                    rows,
+                    units,
+                    self._propagation_row_parent,
+                    self._color_ring_overflow_count,
+                    self._color_ring_overflow_offset,
+                ],
+                outputs=[self._color_unit_meta, self._color_ring_overflow],
+                device=device,
+            )
         wp.launch(
             _get_colored_friction_setup_kernel(rows, entries, device.arch, units),
             dim=self._world_count * units,
@@ -22489,6 +23593,7 @@ def _get_pgs_solve_mf_gs_kernel(
     patch_anchors: bool = False,
     split_phases_only: bool = False,
     symmetric_momentum: bool = False,
+    patch_ellipsoid: bool = False,
     stateless_velocity_limits: bool = False,
     skip_factored_rows: bool = False,
     world_rows: int | None = None,
@@ -22581,6 +23686,9 @@ def _get_pgs_solve_mf_gs_kernel(
         free_rigid_angular_friction: Solve the rolling pair and spin row that follow free-body
             contacts' sliding pairs (a shape mode with torsional or rolling friction); requires
             ``"fixed_normal"`` and no factor coordinates.
+        patch_ellipsoid: Solve the two anchors of a friction patch marked by a negative second-tangent
+            coefficient together, on the ellipsoid ``|F|^2 + (tau / r)^2 <= (mu N)^2``
+            (``PATCH_ELLIPSOID_CUDA``); requires ``"fixed_normal"`` and no factor coordinates.
         stateless_velocity_limits: Solve the velocity-limit rows as stateless clamps
             (``velocity_limit_mode="stateless"``): each visit stores and applies only the impulse
             that returns the current speed to the limit.
@@ -22597,6 +23705,8 @@ def _get_pgs_solve_mf_gs_kernel(
             update, contact torsion and the free-rigid angular rows; the row phases, factor coordinates, the articulation-local skip, the split
             phases and the bisection friction modes keep one world per warp.
     """
+    if patch_ellipsoid and (friction_mode != "fixed_normal" or factor_coordinates):
+        raise ValueError("the patch ellipsoid requires the fixed-normal pair solve")
     G = int(worlds_per_warp)
     if G not in _MFGS_WORLDS_PER_WARP_CHOICES:
         raise ValueError(f"worlds_per_warp must be one of {_MFGS_WORLDS_PER_WARP_CHOICES}, got {worlds_per_warp}")
@@ -22607,6 +23717,7 @@ def _get_pgs_solve_mf_gs_kernel(
             "skip_local_internal_worlds": skip_local_internal_worlds,
             "split_phases_only": split_phases_only,
             "articulated_rolling": articulated_rolling,
+            "patch_ellipsoid": patch_ellipsoid,
             # The dense block solve (lane 0) rounds differently once the compiler contracts its products into FMAs
             # differently in the packed kernel (bitwise with fuse_fp off), so it keeps one world per warp.
             f"friction_mode={friction_mode!r}": friction_mode in ("bisection", "bisection_desaxce"),
@@ -22750,15 +23861,19 @@ def _get_pgs_solve_mf_gs_kernel(
     else:
         has_limits = "true" if fuse_vel_limits else ""
     if (inner_momentum or split_clamp) and has_limits:
+        unroll_dofs = "#pragma unroll\n            " if ELEMS_PER_LANE <= 4 else ""
         clamp_snapshot = f"""
         bool clamped = false;
         float before_limits[{ELEMS_PER_LANE}];
         if ({has_limits}) {{
-            for (int d = lane; d < {D}; d += 32) before_limits[d / 32] = s_v[d];
+            {unroll_dofs}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                const int d = lane + j * {L};
+                if (d < {D}) before_limits[j] = s_v[d];
+            }}
             __syncwarp();
         }}"""
         clamp_marker = "clamped = true;"
-        local_update = "previous_velocity[d / 32] += change; projected_limit = true;"
+        local_update = "previous_velocity[j] += change; projected_limit = true;"
         split_update = """const int dof = world_dof_indices.data[dof_map_base + d];
                 if (dof >= 0 && split_previous_velocity.data) split_previous_velocity.data[dof] += change;"""
         update = local_update if inner_momentum else split_update
@@ -22766,8 +23881,10 @@ def _get_pgs_solve_mf_gs_kernel(
             update = f"if ({inner_guard}) {{ {local_update} }} else {{ {split_update} }}"
         clamp_adjustment = f"""
         if (clamped) {{
-            for (int d = lane; d < {D}; d += 32) {{
-                const float change = s_v[d] - before_limits[d / 32];
+            {unroll_dofs}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                const int d = lane + j * {L};
+                if (d >= {D}) continue;
+                const float change = s_v[d] - before_limits[j];
                 {update}
             }}
         }}"""
@@ -23139,7 +24256,7 @@ def _get_pgs_solve_mf_gs_kernel(
                     new_impulse = pair.x * scale;
                     float sib_delta = pair.y * scale - s_lam_dense[sib];
                     __syncwarp();
-                    s_lam_dense[sib] = pair.y * scale;
+                    if (lane == 0) s_lam_dense[sib] = pair.y * scale;
                     if (sib_delta != 0.0f) {{
                         iteration_changed = 1;
 {sib_v_update}
@@ -23159,8 +24276,121 @@ def _get_pgs_solve_mf_gs_kernel(
             .replace("The first tangent row solves both tangents", "The first rolling row solves both rolling rows")
         )
         assert dense_rolling_update.count("parent_idx + 4") == 1 and "parent_idx + 3" in dense_rolling_update
+
+    if patch_ellipsoid:
+        # A coupled anchor (negative second-tangent coefficient) finds the other anchor of its patch on the normal
+        # cycle; the lower one solves both anchors' four rows on the patch ellipsoid, the higher one skips.
+        radius_line = "                    float radius = fmaxf(s_mu_dense[i] * lambda_n, 0.0f);\n"
+        head, rest = dense_friction_update.split(radius_line)
+        cut = rest.rindex("                }")
+        # Streamed metadata reads row types from global memory (see the rewrite of s_meta_dense below).
+        next_row_type = (
+            f"(s_meta_dense[next_row] & {type_mask})"
+            if shared_metadata
+            else "world_row_type.data[off_dense + next_row]"
+        )
+        dense_joint = f"""                    int ell_partner = -1;
+                    if (s_mu_dense[sib] < 0.0f) {{
+                        for (int pr = ((s_meta_dense[parent_idx] >> {type_bits}) - 1); pr >= 0 && pr != parent_idx;
+                             pr = ((s_meta_dense[pr] >> {type_bits}) - 1)) {{
+                            const int next_row = pr + 1;
+                            if (pr + 2 < m_dense && {next_row_type} == {friction_type}
+                                && ((s_meta_dense[next_row] >> {type_bits}) - 1) == pr && s_mu_dense[pr + 2] < 0.0f) {{
+                                ell_partner = pr;
+                                break;
+                            }}
+                        }}
+                    }}
+                    if (ell_partner >= 0) {{
+                        if (ell_partner < parent_idx) {{
+                            new_impulse = old_impulse;
+                        }} else {{
+                            const int ell_rows[4] = {{i, sib, ell_partner + 1, ell_partner + 2}};
+                            float ell_A[10], ell_r[4], ell_x[4], ell_out[4];
+                            #pragma unroll
+                            for (int a = 0; a < 4; ++a) {{
+                                const int row_a = ell_rows[a];
+                                const long long ra = jy_world_base + (long long)row_a * {D};
+                                float part = 0.0f;
+                                for (int d = lane; d < {D}; d += 32) part += J_world.data[ra + d] * s_v[d];
+                                ell_r[a] = warp_sum(part) + s_rhs_dense[row_a];
+                                ell_x[a] = s_lam_dense[row_a];
+                                #pragma unroll
+                                for (int b = a; b < 4; ++b) {{
+                                    const long long rb = jy_world_base + (long long)ell_rows[b] * {D};
+                                    float cross_ab = 0.0f;
+                                    for (int d = lane; d < {D}; d += 32) cross_ab += J_world.data[ra + d] * Y_world.data[rb + d];
+                                    cross_ab = warp_sum(cross_ab);
+                                    ell_A[a * 4 + b - a * (a + 1) / 2] = cross_ab;
+                                }}
+                            }}
+                            const float mu_own = s_mu_dense[i];
+                            const float mu_total = mu_own + s_mu_dense[ell_partner + 1];
+                            const float share = mu_total > 0.0f ? mu_own / mu_total : 0.5f;
+                            patch_ellipsoid_solve(ell_A, ell_r, ell_x, share, 1.0f - share, -s_mu_dense[sib],
+                                fmaxf(mu_total * lambda_n, 0.0f), omega, ell_out);
+                            new_impulse = ell_out[0];
+                            #pragma unroll
+                            for (int a = 1; a < 4; ++a) {{
+                                const int row_a = ell_rows[a];
+                                const float ell_delta = ell_out[a] - s_lam_dense[row_a];
+                                __syncwarp();
+                                s_lam_dense[row_a] = ell_out[a];
+                                if (ell_delta != 0.0f) {{
+                                    iteration_changed = 1;
+                                    const long long ra = jy_world_base + (long long)ell_rows[a] * {D};
+                                    for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[ra + d] * ell_delta;
+                                }}
+                                __syncwarp();
+                            }}
+                        }}
+                    }} else {{
+"""
+        dense_friction_update = head + radius_line + dense_joint + rest[:cut] + "                    }\n" + rest[cut:]
+    # Unified free-body lane registers hold one endpoint per lane (0..5 for A, 6..11 for B), so they require at
+    # least 12 lanes per world; narrower packed warps (L = 8) keep separate A/B registers for _split_free_body_lanes.
+    unified_mf_lanes = L >= _MFGS_FREE_BODY_ROW_LANES
     if friction_mode == "fixed_normal":
-        mf_friction_update = """                int sib = mf_par + 2;
+        if unified_mf_lanes:
+            mf_friction_update = """                int sib = mf_par + 2;
+                int sib_mf6 = mf6_base + sib * 6;
+                float2 pair = make_float2(0.0f, 0.0f);
+                float sib_MiJt = 0.0f;
+                bool sib_mijt_loaded = false;
+                // Zero load gives a zero disk; avoid the unused tangent reductions.
+                if (radius > 0.0f) {
+                    float sibling_residual = 0.0f;
+                    float cross = 0.0f;
+                    if (mf_dof >= 0) {
+                        const float sib_J = (lane < 6 ? mf_J_a.data : mf_J_b.data)[sib_mf6 + mf_comp];
+                        sib_MiJt = (lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data)[sib_mf6 + mf_comp];
+                        sib_mijt_loaded = true;
+                        sibling_residual = sib_J * s_v[mf_dof + mf_comp];
+                        cross = cur_J * sib_MiJt;
+                    }
+                    const int4 sib_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + sib * 4]);
+                    sibling_residual = warp_sum(sibling_residual) + __int_as_float(sib_meta.z);
+                    cross = warp_sum(cross);
+                    float inv_sib = __int_as_float(sib_meta.y);
+                    pair = friction_pair_candidate(mf_diag > 0.0f ? 1.0f / mf_diag : 0.0f, cross,
+                        inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, residual, sibling_residual, old_impulse,
+                        s_lam_mf[sib], radius, omega);
+                }
+                float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
+                float scale = mag > radius ? radius / mag : 1.0f;
+                new_impulse = pair.x * scale;
+                float sib_delta = pair.y * scale - s_lam_mf[sib];
+                __syncwarp();
+                if (lane == 0) s_lam_mf[sib] = pair.y * scale;
+                if (sib_delta != 0.0f) {
+                    iteration_changed = 1;
+                    if (mf_dof >= 0) {
+                        if (!sib_mijt_loaded) sib_MiJt = (lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data)[sib_mf6 + mf_comp];
+                        s_v[mf_dof + mf_comp] += sib_MiJt * sib_delta;
+                    }
+                }"""
+        else:
+            mf_friction_update = """                int sib = mf_par + 2;
                 int sib_mf6 = mf6_base + sib * 6;
                 float2 pair = make_float2(0.0f, 0.0f);
                 // Zero load gives a zero disk; avoid the unused tangent reductions.
@@ -23175,9 +24405,10 @@ def _get_pgs_solve_mf_gs_kernel(
                         sibling_residual = mf_J_b.data[sib_mf6 + lane - 6] * s_v[dof_b + lane - 6];
                         cross = cur_Jb * mf_MiJt_b.data[sib_mf6 + lane - 6];
                     }
-                    sibling_residual = warp_sum(sibling_residual) + __int_as_float(mf_meta.data[off_meta + sib * 4 + 2]);
+                    const int4 sib_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + sib * 4]);
+                    sibling_residual = warp_sum(sibling_residual) + __int_as_float(sib_meta.z);
                     cross = warp_sum(cross);
-                    float inv_sib = __int_as_float(mf_meta.data[off_meta + sib * 4 + 1]);
+                    float inv_sib = __int_as_float(sib_meta.y);
                     pair = friction_pair_candidate(mf_diag > 0.0f ? 1.0f / mf_diag : 0.0f, cross,
                         inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, residual, sibling_residual, old_impulse,
                         s_lam_mf[sib], radius, omega);
@@ -23187,7 +24418,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 new_impulse = pair.x * scale;
                 float sib_delta = pair.y * scale - s_lam_mf[sib];
                 __syncwarp();
-                s_lam_mf[sib] = pair.y * scale;
+                if (lane == 0) s_lam_mf[sib] = pair.y * scale;
                 if (sib_delta != 0.0f) {
                     iteration_changed = 1;
                     if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += mf_MiJt_a.data[sib_mf6 + lane] * sib_delta;
@@ -23205,6 +24436,88 @@ def _get_pgs_solve_mf_gs_kernel(
                 // A zero disk with no carried impulse cannot change the velocity.
                 if (radius == 0.0f && s_lam_mf[i] == 0.0f && s_lam_mf[i + 1] == 0.0f) continue;
             }}"""
+
+        if patch_ellipsoid:
+            mf_joint = f"""                int ell_partner = -1;
+                if (mf_row_mu.data[off_mf + i + 1] < 0.0f) {{
+                    for (int pr = (mf_meta.data[off_meta + mf_par * 4 + 3] >> {MF_META_ROW_TYPE_BITS}); pr >= 0 && pr != mf_par;
+                         pr = (mf_meta.data[off_meta + pr * 4 + 3] >> {MF_META_ROW_TYPE_BITS})) {{
+                        if (pr + 2 < mf_main_end) {{
+                            const int next_w = mf_meta.data[off_meta + (pr + 1) * 4 + 3];
+                            if ((next_w & {MF_META_ROW_TYPE_MASK}) == {friction_type} && (next_w >> {MF_META_ROW_TYPE_BITS}) == pr
+                                && mf_row_mu.data[off_mf + pr + 2] < 0.0f) {{
+                                ell_partner = pr;
+                                break;
+                            }}
+                        }}
+                    }}
+                }}
+                if (ell_partner >= 0) {{
+                    if (ell_partner < mf_par) {{
+                        new_impulse = old_impulse;
+                    }} else {{
+                        const int ell_rows[4] = {{i, i + 1, ell_partner + 1, ell_partner + 2}};
+                        float ell_A[10], ell_r[4], ell_x[4], ell_out[4];
+                        #pragma unroll
+                        for (int a = 0; a < 4; ++a) {{
+                            const int row_a = ell_rows[a];
+                            const int ra = mf6_base + ell_rows[a] * 6;
+                            float part = 0.0f;
+                            if (lane < 6 && dof_a >= 0) part = mf_J_a.data[ra + lane] * s_v[dof_a + lane];
+                            if (lane >= 6 && lane < 12 && dof_b >= 0) part = mf_J_b.data[ra + lane - 6] * s_v[dof_b + lane - 6];
+                            ell_r[a] = warp_sum(part) + __int_as_float(mf_meta.data[off_meta + ell_rows[a] * 4 + 2]);
+                            ell_x[a] = s_lam_mf[row_a];
+                            #pragma unroll
+                            for (int b = a; b < 4; ++b) {{
+                                const int rb = mf6_base + ell_rows[b] * 6;
+                                float cross_ab = 0.0f;
+                                if (lane < 6 && dof_a >= 0) cross_ab = mf_J_a.data[ra + lane] * mf_MiJt_a.data[rb + lane];
+                                if (lane >= 6 && lane < 12 && dof_b >= 0)
+                                    cross_ab = mf_J_b.data[ra + lane - 6] * mf_MiJt_b.data[rb + lane - 6];
+                                cross_ab = warp_sum(cross_ab);
+                                ell_A[a * 4 + b - a * (a + 1) / 2] = cross_ab;
+                            }}
+                        }}
+                        const float mu_own = mf_row_mu.data[off_mf + i];
+                        const float mu_total = mu_own + mf_row_mu.data[off_mf + ell_partner + 1];
+                        const float share = mu_total > 0.0f ? mu_own / mu_total : 0.5f;
+                        patch_ellipsoid_solve(ell_A, ell_r, ell_x, share, 1.0f - share, -mf_row_mu.data[off_mf + i + 1],
+                            fmaxf(mu_total * patch_load, 0.0f), omega, ell_out);
+                        new_impulse = ell_out[0];
+                        #pragma unroll
+                        for (int a = 1; a < 4; ++a) {{
+                            const int row_a = ell_rows[a];
+                            const float ell_delta = ell_out[a] - s_lam_mf[row_a];
+                            __syncwarp();
+                            s_lam_mf[row_a] = ell_out[a];
+                            if (ell_delta != 0.0f) {{
+                                iteration_changed = 1;
+                                const int ra = mf6_base + ell_rows[a] * 6;
+                                if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += mf_MiJt_a.data[ra + lane] * ell_delta;
+                                if (lane >= 6 && lane < 12 && dof_b >= 0)
+                                    s_v[dof_b + lane - 6] += mf_MiJt_b.data[ra + lane - 6] * ell_delta;
+                            }}
+                            __syncwarp();
+                        }}
+                    }}
+                }} else {{
+"""
+            mf_friction_update = mf_joint + mf_friction_update + "\n                }"
+            mf_friction_radius = _replace_once(
+                mf_friction_radius,
+                "            float radius = 0.0f;\n",
+                "            float radius = 0.0f;\n            float patch_load = 0.0f;\n",
+            )
+            mf_friction_radius = _replace_once(
+                mf_friction_radius,
+                "                radius = fmaxf(mf_row_mu.data[off_mf + i] * lambda_n, 0.0f);",
+                "                patch_load = lambda_n;\n                radius = fmaxf(mf_row_mu.data[off_mf + i] * lambda_n, 0.0f);",
+            )
+            mf_friction_radius = _replace_once(
+                mf_friction_radius,
+                "if (radius == 0.0f && s_lam_mf[i] == 0.0f",
+                "if (radius == 0.0f && mf_row_mu.data[off_mf + i + 1] >= 0.0f && s_lam_mf[i] == 0.0f",
+            )
         dense_friction_denominator_guard = f" && row_type != {friction_type}"
         mf_friction_denominator_guard = f" && mf_rt != {friction_type}"
     else:
@@ -23277,10 +24590,6 @@ def _get_pgs_solve_mf_gs_kernel(
     bool affine_pending = false;
     bool rebuild_each_sweep = false;
     bool eager_rebuild = true;
-    float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
-    float* mom_prev_m = mom_prev_d + {M_D};
-    float* mom_e_d = mom_prev_m + {M_MF};
-    float* mom_e_m = mom_e_d + {M_D};
 """
         declarations, update = warp_momentum(
             True,
@@ -23325,6 +24634,24 @@ def _get_pgs_solve_mf_gs_kernel(
             virtual_lanes=G,
         )
         momentum_init += declarations
+        if ELEMS_PER_LANE <= 4:
+            # Fixed-trip unrolled velocity loops keep previous_velocity in registers instead of local stack.
+            vel_loop = f"for (int i = lane, j = 0; i < {D}; i += {L}, ++j)"
+            update = _replace_once(
+                update,
+                f"{vel_loop} moved |= s_v[i] != previous_velocity[j];",
+                f"#pragma unroll\n            for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{\n"
+                f"                const int i = lane + j * {L};\n"
+                f"                if (i < {D}) moved |= s_v[i] != previous_velocity[j];\n"
+                f"            }}",
+            )
+            update = _replace_once(
+                update,
+                f"{vel_loop} {{",
+                f"#pragma unroll\n            for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{\n"
+                f"                const int i = lane + j * {L};\n"
+                f"                if (i >= {D}) continue;",
+            )
         # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
         # coefficients are already in registers. One row spanning more than a warp makes the dense pass worth deferring.
         if D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH:
@@ -23345,8 +24672,11 @@ def _get_pgs_solve_mf_gs_kernel(
         # The retained dense matrix and entry impulses determine the whole velocity
         # while no stateless clamp has acted. Round once, including on fast-spinning bodies.
         # When deferring, shift the velocity history by the rebuild correction so only sweep motion is extrapolated.
+        unroll_mom = "#pragma unroll\n                " if ELEMS_PER_LANE <= 4 else ""
         dense_rebuild = f"""
-                for (int d = lane; d < {D}; d += 32) {{
+                {unroll_mom}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                    const int d = lane + j * {L};
+                    if (d >= {D}) continue;
                     const int dof = world_dof_indices.data[dof_map_base + d];
                     if (dof < 0) continue;
                     double v = v_out.data[dof];
@@ -23355,7 +24685,7 @@ def _get_pgs_solve_mf_gs_kernel(
                         v += Y_world.data[jy_world_base + i * {D} + d] * e;
                     }}
                     const float rebuilt = (float)v;
-                    {{track}}if (!eager_rebuild) previous_velocity[d / 32] = rebuilt - (s_v[d] - previous_velocity[d / 32]);
+                    {{track}}if (!eager_rebuild) previous_velocity[j] = rebuilt - (s_v[d] - previous_velocity[j]);
                     s_v[d] = rebuilt;
                 }}
                 __syncwarp();
@@ -23377,8 +24707,10 @@ def _get_pgs_solve_mf_gs_kernel(
         reapply_mixed = f"""
                 // Advance the mixed velocity from its stored row increments when rounding
                 // erased an increment or exceeded the last projected correction.
-                for (int d = lane; d < {D}; d += 32) {{
-                    float v = previous_velocity[d / 32];
+                {unroll_mom}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                    const int d = lane + j * {L};
+                    if (d >= {D}) continue;
+                    float v = previous_velocity[j];
                     for (int i = 0; i < m_dense; ++i) {{
                         const float e = mom_e_d[i];
                         if (e != 0.0f) v += Y_world.data[jy_world_base + i * {D} + d] * e;
@@ -23413,11 +24745,17 @@ def _get_pgs_solve_mf_gs_kernel(
             const int mom_iter = sym_world ? (iter >> 1) : iter;
             const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
             if (pair_step) {{
+                float* const mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
+                float* const mom_prev_m = mom_prev_d + {M_D};
+                float* const mom_e_d = mom_prev_m + {M_MF};
+                float* const mom_e_m = mom_e_d + {M_D};
                 if (!eager_rebuild && mom_iter > 0 && dense_affine && !rebuild_each_sweep) {{
                     float scale = 0.0f, change = 0.0f;
-                    for (int d = lane; d < {D}; d += 32) {{
+                    {unroll_mom}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                        const int d = lane + j * {L};
+                        if (d >= {D}) continue;
                         scale = fmaxf(scale, fabsf(s_v[d]));
-                        change = fmaxf(change, fabsf(s_v[d] - previous_velocity[d / 32]));
+                        change = fmaxf(change, fabsf(s_v[d] - previous_velocity[j]));
                     }}
                     for (int o = 16; o; o >>= 1) {{
                         scale = fmaxf(scale, __shfl_xor_sync(MASK, scale, o));
@@ -23445,14 +24783,20 @@ def _get_pgs_solve_mf_gs_kernel(
         else:
             momentum_sweep = f"""
         if ({inner_guard}) {{
+            float* const mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
+            float* const mom_prev_m = mom_prev_d + {M_D};
+            float* const mom_e_d = mom_prev_m + {M_MF};
+            float* const mom_e_m = mom_e_d + {M_D};
             // A sweep that moved no velocity by more than float32 epsilon times the world's largest one is taken to be
             // at the rounding floor; from there every sweep starts from the rebuilt velocity, so the velocity carries at
             // most one sweep's rounding away from the impulses.
             if (!eager_rebuild && iter > 0 && m_mf == 0 && !rebuild_each_sweep && !__any_sync(MASK, projected_limit)) {{
                 float scale = 0.0f, change = 0.0f;
-                for (int d = lane; d < {D}; d += 32) {{
+                {unroll_mom}for (int j = 0; j < {ELEMS_PER_LANE}; ++j) {{
+                    const int d = lane + j * {L};
+                    if (d >= {D}) continue;
                     scale = fmaxf(scale, fabsf(s_v[d]));
-                    change = fmaxf(change, fabsf(s_v[d] - previous_velocity[d / 32]));
+                    change = fmaxf(change, fabsf(s_v[d] - previous_velocity[j]));
                 }}
                 for (int o = 16; o; o >>= 1) {{
                     scale = fmaxf(scale, __shfl_xor_sync(MASK, scale, o));
@@ -23479,10 +24823,6 @@ def _get_pgs_solve_mf_gs_kernel(
             }}
         }}"""
     symmetric_prologue = symmetric_iter_init = symmetric_first_jy = ""
-    dense_loop_open = "for (int i = 0; i < dense_main_end; i++) {"
-    dense_next_open = (
-        f"if (i + 1 < dense_main_end) {{\n                long long next_jy_base = jy_world_base + (i + 1) * {D};"
-    )
     if symmetric_momentum:
         row_type_r = f"(s_meta_dense[r] & {type_mask})" if shared_metadata else "world_row_type.data[off_dense + r]"
         symmetric_prologue = f"""
@@ -23504,15 +24844,250 @@ def _get_pgs_solve_mf_gs_kernel(
         const bool reverse_internal = sym_world && (global_iter & 1) != 0;
         const int first_dense_row = (reverse_internal && internal_end > 0) ? internal_end - 1 : 0;"""
         symmetric_first_jy = f"\n            const long long first_jy_base = jy_world_base + first_dense_row * {D};"
-        dense_loop_open = (
-            "for (int step_i = 0; step_i < dense_main_end; step_i++) {\n"
-            "            const int i = (reverse_internal && step_i < internal_end) ? (internal_end - 1 - step_i) : step_i;"
+
+    # Fast path for fixed_normal dense friction pairs: reuse pre_dJ/pre_dY for sibling T2 and skip the dead
+    # T2 iteration. Legacy dense_friction_update still handles coupled modes, iter-0 eager_rebuild scans,
+    # and a trailing T1 row truncated at dense_main_end.
+    dense_sib_prefetch = lanes(
+        "                    if ({d} < " + str(D) + ") { pre_dJ_{k} = J_world.data[sib_row_base + {d}]; "
+        "pre_dY_{k} = Y_world.data[sib_row_base + {d}]; }"
+    )
+    dense_sib_prefetch_y = lanes(
+        "                    if ({d} < " + str(D) + ") pre_dY_{k} = Y_world.data[sib_row_base + {d}];"
+    )
+    dense_fused_pair_dots_full = lanes(
+        "                    if ({d} < " + str(D) + ") { const float sv = s_v[{d}]; my_sum{acc} += cur_dJ_{k} * sv; "
+        "sibling_residual{acc} += pre_dJ_{k} * sv; cross{acc} += cur_dJ_{k} * pre_dY_{k}; }"
+    )
+    dense_fused_pair_dots_cached = lanes(
+        "                    if ({d} < " + str(D) + ") { const float sv = s_v[{d}]; my_sum{acc} += cur_dJ_{k} * sv; "
+        "sibling_residual{acc} += pre_dJ_{k} * sv; }"
+    )
+    dense_sib_v_update = lanes("                        if ({d} < " + str(D) + ") s_v[{d}] += pre_dY_{k} * sib_delta;")
+    dense_prefetch_next_block = (
+        f"                if (next_dense_row < dense_main_end) {{\n"
+        f"                    long long next_jy_base = jy_world_base + next_dense_row * {D};\n"
+        f"                    // __PREFETCH_NEXT_META__\n"
+        f"{dense_prefetch_next}\n"
+        f"                }}"
+    )
+    # Defer the pair fast-path on iter 0 only when the eager_rebuild support scan must inspect every dense row.
+    dense_first_sweep_scan_guard = (
+        f" && !(iter == 0 && m_dense > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild)"
+        if (inner_momentum and D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH)
+        else ""
+    )
+    if patch_ellipsoid:
+        # A coupled anchor (negative second-tangent coefficient) takes the legacy update, which solves the patch.
+        dense_first_sweep_scan_guard += " && s_mu_dense[i + 1] >= 0.0f"
+    if pair_cache:
+        dense_fused_pair_solve = f"""                    const int pair_slot = s_pair_slot[i];
+                    float my_sum = 0.0f;
+                    float sibling_residual = 0.0f;
+                    float2 pair;
+                    if (pair_slot >= 0) {{
+{dense_fused_pair_dots_cached}
+                        float residual = warp_sum(my_sum) + s_rhs_dense[i];
+                        sibling_residual = warp_sum(sibling_residual) + s_rhs_dense[sib];
+                        pair = friction_pair_solve(s_pair_op[0][pair_slot], s_pair_op[1][pair_slot],
+                            s_pair_op[2][pair_slot], s_pair_op[3][pair_slot], s_pair_op[4][pair_slot],
+                            residual, sibling_residual, old_impulse, old_sib, radius, omega);
+                    }} else {{
+                        float cross = 0.0f;
+{dense_fused_pair_dots_full}
+                        float residual = warp_sum(my_sum) + s_rhs_dense[i];
+                        sibling_residual = warp_sum(sibling_residual) + s_rhs_dense[sib];
+                        cross = warp_sum(cross);
+                        pair = friction_pair_candidate(s_diag_dense[i], cross, s_diag_dense[sib],
+                            residual, sibling_residual, old_impulse, old_sib, radius, omega);
+                    }}"""
+    else:
+        dense_fused_pair_solve = f"""                    float my_sum = 0.0f;
+                    float sibling_residual = 0.0f;
+                    float cross = 0.0f;
+{dense_fused_pair_dots_full}
+                    float residual = warp_sum(my_sum) + s_rhs_dense[i];
+                    sibling_residual = warp_sum(sibling_residual) + s_rhs_dense[sib];
+                    cross = warp_sum(cross);
+                    float2 pair = friction_pair_candidate(s_diag_dense[i], cross, s_diag_dense[sib],
+                        residual, sibling_residual, old_impulse, old_sib, radius, omega);"""
+
+    dense_friction_pair_fastpath = ""
+    if friction_mode == "fixed_normal":
+        phase_skip_pair = (
+            f"""                if (contact_rows == 0) {{
+{dense_prefetch_next_block}
+                    continue;
+                }}
+"""
+            if row_phases
+            else ""
         )
-        dense_next_open = (
-            "if (step_i + 1 < dense_main_end) {\n"
-            "                const int next_dense_row = (reverse_internal && step_i + 1 < internal_end) ? (internal_end - 2 - step_i) : (step_i + 1);\n"
-            f"                long long next_jy_base = jy_world_base + next_dense_row * {D};"
+        dense_friction_pair_fastpath = f"""            if (is_first_friction) {{
+{phase_skip_pair}                if (global_iter < friction_start_iteration) {{
+                    if (lane == 0) {{
+                        s_lam_dense[i] = 0.0f;
+                        s_lam_dense[i + 1] = 0.0f;
+                    }}
+{dense_prefetch_next_block}
+                    __syncwarp();
+                    continue;
+                }}
+                const int sib = i + 1;
+                float lambda_n = s_lam_dense[parent_idx];
+                for (int patch_row = ((s_meta_dense[parent_idx] >> {type_bits}) - 1);
+                     patch_row >= 0 && patch_row != parent_idx;
+                     patch_row = ((s_meta_dense[patch_row] >> {type_bits}) - 1))
+                    lambda_n += s_lam_dense[patch_row];
+                float radius = fmaxf(s_mu_dense[i] * lambda_n, 0.0f);
+                float old_impulse = s_lam_dense[i];
+                float old_sib = s_lam_dense[sib];
+                if (radius == 0.0f && old_impulse == 0.0f && old_sib == 0.0f) {{
+{dense_prefetch_next_block}
+                    // Every lane has read this pair's old impulses before any lane overwrites them.
+                    __syncwarp();
+                    if (lane == 0) {{
+                        s_lam_dense[i] = 0.0f;
+                        s_lam_dense[sib] = 0.0f;
+                    }}
+                    __syncwarp();
+                    continue;
+                }}
+                long long sib_row_base = jy_world_base + sib * {D};
+                float new_impulse = 0.0f;
+                float sib_new = 0.0f;
+                float sib_delta = -old_sib;
+                if (radius > 0.0f) {{
+{dense_sib_prefetch}
+{dense_fused_pair_solve}
+                    float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
+                    float scale = mag > radius ? radius / mag : 1.0f;
+                    new_impulse = pair.x * scale;
+                    sib_new = pair.y * scale;
+                    sib_delta = pair.y * scale - old_sib;
+                }} else {{
+                    if (old_sib != 0.0f) {{
+{dense_sib_prefetch_y}
+                    }}
+                }}
+                float delta_impulse = new_impulse - old_impulse;
+                __syncwarp();
+                if (lane == 0) {{
+                    s_lam_dense[i] = new_impulse;
+                    s_lam_dense[sib] = sib_new;
+                }}
+                if (sib_delta != 0.0f) {{
+                    iteration_changed = 1;
+{dense_sib_v_update}
+                }}
+{dense_prefetch_next_block}
+                if (delta_impulse != 0.0f) {{
+                    iteration_changed = 1;
+{dense_v_update}
+                }}
+                __syncwarp();
+                continue;
+            }}"""
+
+    dense_i_expr = (
+        "(reverse_internal && step_i < internal_end) ? (internal_end - 1 - step_i) : step_i"
+        if symmetric_momentum
+        else "step_i"
+    )
+    if friction_mode == "fixed_normal":
+        dense_next_expr = (
+            "(reverse_internal && step_next < internal_end) ? (internal_end - 1 - step_next) : step_next"
+            if symmetric_momentum
+            else "step_next"
         )
+        dense_loop_header = f"""        for (int step_i = 0, step_next = 0; step_i < dense_main_end; step_i = step_next) {{
+            const int i = {dense_i_expr};
+{dense_consume}
+            int row_type = s_meta_dense[i] & {type_mask};
+            step_next = step_i + 1;
+            int parent_idx = -1;
+            bool is_first_friction = false;
+            if (row_type == {friction_type}) {{
+                parent_idx = (s_meta_dense[i] >> {type_bits}) - 1;
+                if (i == parent_idx + 1 && i + 1 < dense_main_end{dense_first_sweep_scan_guard}) {{
+                    is_first_friction = true;
+                    step_next = step_i + 2;
+                }}
+            }}
+            const int next_dense_row = {dense_next_expr};
+            if (!is_first_friction && next_dense_row < dense_main_end) {{
+                long long next_jy_base = jy_world_base + next_dense_row * {D};
+                // __PREFETCH_NEXT_META__
+{dense_prefetch_next}
+            }}
+{dense_friction_pair_fastpath}"""
+    else:
+        dense_next_plain_expr = (
+            "(reverse_internal && step_i + 1 < internal_end) ? (internal_end - 2 - step_i) : (step_i + 1)"
+            if symmetric_momentum
+            else "step_i + 1"
+        )
+        dense_loop_header = f"""        for (int step_i = 0; step_i < dense_main_end; step_i++) {{
+            const int i = {dense_i_expr};
+{dense_consume}
+            if (step_i + 1 < dense_main_end) {{
+                const int next_dense_row = {dense_next_plain_expr};
+                long long next_jy_base = jy_world_base + next_dense_row * {D};
+                // __PREFETCH_NEXT_META__
+{dense_prefetch_next}
+            }}
+
+            int row_type = s_meta_dense[i] & {type_mask};"""
+    if unified_mf_lanes:
+        mf_pipe_decl = """        const int mf_comp = lane < 6 ? lane : lane - 6;
+        int4 pre_meta;
+        float pre_J = 0.0f, pre_MiJt = 0.0f;"""
+        mf_prefetch_init = """            const int pre_dof = lane < 6 ? (pre_meta.x >> 16) : (lane < 12 ? ((pre_meta.x << 16) >> 16) : -1);
+            if (pre_dof >= 0) {
+                pre_J = (lane < 6 ? mf_J_a.data : mf_J_b.data)[mf6_base + mf_comp];
+                pre_MiJt = (lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data)[mf6_base + mf_comp];
+            }"""
+        mf_consume = """            float cur_J = pre_J;
+            float cur_MiJt = pre_MiJt;
+            const float cur_Ja = cur_J;
+            const float cur_Jb = cur_J;"""
+        mf_prefetch_next = """                const int pre_dof = lane < 6 ? (pre_meta.x >> 16) : (lane < 12 ? ((pre_meta.x << 16) >> 16) : -1);
+                if (pre_dof >= 0) {
+                    pre_J = (lane < 6 ? mf_J_a.data : mf_J_b.data)[next_mf6 + mf_comp];
+                    pre_MiJt = (lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data)[next_mf6 + mf_comp];
+                }"""
+        mf_dof_decl = "\n            const int mf_dof = lane < 6 ? dof_a : (lane < 12 ? dof_b : -1);"
+        mf_dot = "            if (mf_dof >= 0) my_sum = cur_J * s_v[mf_dof + mf_comp];"
+        mf_v_update = "                if (mf_dof >= 0) s_v[mf_dof + mf_comp] += cur_MiJt * delta_impulse;"
+    else:
+        mf_pipe_decl = """        int4 pre_meta;
+        float pre_Ja = 0.0f, pre_Jb = 0.0f;
+        float pre_MiJta = 0.0f, pre_MiJtb = 0.0f;"""
+        mf_prefetch_init = """            if (lane < 6) {
+                pre_Ja = mf_J_a.data[mf6_base + lane];
+                pre_MiJta = mf_MiJt_a.data[mf6_base + lane];
+            }
+            if (lane >= 6 && lane < 12) {
+                pre_Jb = mf_J_b.data[mf6_base + lane - 6];
+                pre_MiJtb = mf_MiJt_b.data[mf6_base + lane - 6];
+            }"""
+        mf_consume = """            float cur_Ja = pre_Ja;
+            float cur_Jb = pre_Jb;
+            float cur_MiJta = pre_MiJta;
+            float cur_MiJtb = pre_MiJtb;"""
+        mf_prefetch_next = """                if (lane < 6) {
+                    pre_Ja = mf_J_a.data[next_mf6 + lane];
+                    pre_MiJta = mf_MiJt_a.data[next_mf6 + lane];
+                }
+                if (lane >= 6 && lane < 12) {
+                    pre_Jb = mf_J_b.data[next_mf6 + lane - 6];
+                    pre_MiJtb = mf_MiJt_b.data[next_mf6 + lane - 6];
+                }"""
+        mf_dof_decl = ""
+        mf_dot = """            if (lane < 6 && dof_a >= 0) my_sum = cur_Ja * s_v[dof_a + lane];
+            if (lane >= 6 && lane < 12 && dof_b >= 0) my_sum = cur_Jb * s_v[dof_b + lane - 6];"""
+        mf_v_update = """                if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += cur_MiJta * delta_impulse;
+                if (lane >= 6 && lane < 12 && dof_b >= 0) s_v[dof_b + lane - 6] += cur_MiJtb * delta_impulse;"""
     if stateless_velocity_limits:
         mf_velocity_limit_update = """            float delta_impulse = residual < 0.0f ? -residual * mf_diag : 0.0f;
             if (lane == 0) s_lam_mf[i] = delta_impulse;"""
@@ -23780,29 +25355,24 @@ def _get_pgs_solve_mf_gs_kernel(
 {sleep_chunks_prologue}{pair_cache_build}{symmetric_prologue}
 {velocity_limit_range}
 {torsion_link_build}
-{dense_pipe_decl}
 {momentum_init}
     for (int iter = 0; iter < iterations; iter++) {{
         const int global_iter = iteration_offset + iter;
         int iteration_changed = 0;
 {momentum_sweep}{symmetric_iter_init}
         // Dense rows, prefetching the response of the next row.
+        {{
+{dense_pipe_decl}
         if (dense_main_end > 0) {{{symmetric_first_jy}
 {dense_prefetch_init}
         }}
-        {dense_loop_open}
-{dense_consume}
-            {dense_next_open}
-{dense_prefetch_next}
-            }}
-
-            int row_type = s_meta_dense[i] & {type_mask};
+{dense_loop_header}
             {torsion_skip}
             if (row_type == {int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)}) continue;
             if (freeze_drive_rows != 0 && row_type == {int(PGS_CONSTRAINT_TYPE_JOINT_TARGET)}) continue;
 {dense_phase_filter}
             if ((row_type == {int(PGS_CONSTRAINT_TYPE_FRICTION)} || row_type == {int(PGS_CONSTRAINT_TYPE_CONTACT_ROLLING)}) && global_iter < friction_start_iteration) {{
-                s_lam_dense[i] = 0.0f;
+                if (lane == 0) s_lam_dense[i] = 0.0f;
                 __syncwarp();
                 continue;
             }}
@@ -23832,61 +25402,46 @@ def _get_pgs_solve_mf_gs_kernel(
             float delta_impulse = new_impulse - old_impulse;
             // Every lane has read this row's old impulse before any lane overwrites it.
             __syncwarp();
-            s_lam_dense[i] = new_impulse;
+            if (lane == 0) s_lam_dense[i] = new_impulse;
             if (delta_impulse != 0.0f) {{
                 iteration_changed = 1;
 {dense_v_update}
             }}
             __syncwarp();
         }}
+        }}
 
         // Free-body contact and friction rows, prefetching the next row.
-        int4 pre_meta;
-        float pre_Ja = 0.0f, pre_Jb = 0.0f;
-        float pre_MiJta = 0.0f, pre_MiJtb = 0.0f;
+        {{
+{mf_pipe_decl}
         if (mf_main_end > 0) {{
             pre_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta]);
-            if (lane < 6) {{
-                pre_Ja = mf_J_a.data[mf6_base + lane];
-                pre_MiJta = mf_MiJt_a.data[mf6_base + lane];
-            }}
-            if (lane >= 6 && lane < 12) {{
-                pre_Jb = mf_J_b.data[mf6_base + lane - 6];
-                pre_MiJtb = mf_MiJt_b.data[mf6_base + lane - 6];
-            }}
+{mf_prefetch_init}
         }}
 {mf_angular_load_decl}
         for (int i = 0, next_i = 0; i < mf_main_end; i = next_i) {{
             int4 meta = pre_meta;
-            float cur_Ja = pre_Ja;
-            float cur_Jb = pre_Jb;
-            float cur_MiJta = pre_MiJta;
-            float cur_MiJtb = pre_MiJtb;
+{mf_consume}
             // The first row of a friction pair also solves the second, so the sweep steps over it.
             next_i = i + 1;
             if ((meta.w & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && i == (meta.w >> {MF_META_ROW_TYPE_BITS}) + 1) next_i = i + 2;
             if (next_i < mf_main_end) {{
                 int next_mf6 = mf6_base + next_i * 6;
                 pre_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + next_i * 4]);
-                if (lane < 6) {{
-                    pre_Ja = mf_J_a.data[next_mf6 + lane];
-                    pre_MiJta = mf_MiJt_a.data[next_mf6 + lane];
-                }}
-                if (lane >= 6 && lane < 12) {{
-                    pre_Jb = mf_J_b.data[next_mf6 + lane - 6];
-                    pre_MiJtb = mf_MiJt_b.data[next_mf6 + lane - 6];
-                }}
+{mf_prefetch_next}
             }}
 
             int dof_a = meta.x >> 16;
-            int dof_b = (meta.x << 16) >> 16;
+            int dof_b = (meta.x << 16) >> 16;{mf_dof_decl}
             float mf_diag = __int_as_float(meta.y);
             int packed_tp = meta.w;
             int mf_rt = packed_tp & {MF_META_ROW_TYPE_MASK};
             int mf_par = packed_tp >> {MF_META_ROW_TYPE_BITS};
             if (mf_rt == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && global_iter < friction_start_iteration) {{
-                s_lam_mf[i] = 0.0f;
-                if (next_i == i + 2) s_lam_mf[i + 1] = 0.0f;
+                if (lane == 0) {{
+                    s_lam_mf[i] = 0.0f;
+                    if (next_i == i + 2) s_lam_mf[i + 1] = 0.0f;
+                }}
                 __syncwarp();
                 continue;
             }}
@@ -23895,8 +25450,7 @@ def _get_pgs_solve_mf_gs_kernel(
 {mf_friction_radius}{mf_angular_radius}
 
             float my_sum = 0.0f;
-            if (lane < 6 && dof_a >= 0) my_sum = cur_Ja * s_v[dof_a + lane];
-            if (lane >= 6 && lane < 12 && dof_b >= 0) my_sum = cur_Jb * s_v[dof_b + lane - 6];
+{mf_dot}
             float jv = warp_sum(my_sum);
 
             float residual = jv + __int_as_float(meta.z);
@@ -23914,13 +25468,13 @@ def _get_pgs_solve_mf_gs_kernel(
             }}{mf_angular_update}
             float delta_impulse = new_impulse - old_impulse;
             __syncwarp();
-            s_lam_mf[i] = new_impulse;
+            if (lane == 0) s_lam_mf[i] = new_impulse;
             if (delta_impulse != 0.0f) {{
                 iteration_changed = 1;
-                if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += cur_MiJta * delta_impulse;
-                if (lane >= 6 && lane < 12 && dof_b >= 0) s_v[dof_b + lane - 6] += cur_MiJtb * delta_impulse;
+{mf_v_update}
             }}
             __syncwarp();
+        }}
         }}
 
 {torsion_sweep}
@@ -24031,6 +25585,10 @@ def _get_pgs_solve_mf_gs_kernel(
         if "s_meta_dense" in snippet:
             raise RuntimeError("streaming the dense row metadata left a reference to the shared array")
         snippet = _prefetch_streamed_dense_metadata(snippet, symmetric_momentum=symmetric_momentum)
+    else:
+        snippet = re.sub(r"[ \t]*// __PREFETCH_NEXT_META__\n", "", snippet)
+    if inner_momentum and ELEMS_PER_LANE <= 4 and any(f"previous_velocity[d / {s}]" in snippet for s in (32, L)):
+        raise RuntimeError("strided previous_velocity index defeats register-resident velocity history")
     if row_cache:
         # Every later row type or parent read comes from the compact shared copy.
         snippet = re.sub(r"world_row_type\.data\[off_dense \+ ([^\]]+)\]", r"s_row_type[\1]", snippet)
@@ -24071,6 +25629,7 @@ def _get_pgs_solve_mf_gs_kernel(
     else:
         helpers = (
             FRICTION_PAIR_CUDA
+            + (PATCH_ELLIPSOID_CUDA if patch_ellipsoid else "")
             + """
     // Each butterfly level adds the same pair as lane 0's down sweep, in either order, so every
     // lane ends with that sum and no broadcast is needed.
@@ -24102,6 +25661,7 @@ def _get_pgs_solve_mf_gs_kernel(
         pair_cache,
         torsion_links,
         nesterov_momentum,
+        patch_anchors,
     )
     if stream_mf_lambda:
         name += "_stream"
@@ -24111,6 +25671,8 @@ def _get_pgs_solve_mf_gs_kernel(
         name += "_split"
     if symmetric_momentum:
         name += "_sym"
+    if patch_ellipsoid:
+        name += "_ellipsoid"
     if stateless_velocity_limits:
         name += "_vstateless"
     if skip_factored_rows:
@@ -24274,7 +25836,12 @@ def _get_pgs_solve_mf_gs_kernel(
 
     pgs_solve_mf_gs.__name__ = name
     pgs_solve_mf_gs.__qualname__ = name
-    kernel = wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(pgs_solve_mf_gs)
+    kernel = wp.kernel(
+        enable_backward=False,
+        module="unique",
+        module_options=WARP_DETERMINISM_OFF,
+        **_patch_ellipsoid_register_cap(name),
+    )(pgs_solve_mf_gs)
     # The device function, for the fused latency loop.
     kernel.native = pgs_solve_mf_gs_native
     # A launch covers ceil(worlds / worlds_per_warp) one-warp blocks.
@@ -24302,6 +25869,7 @@ def _mf_gs_kernel_name(
     pair_cache: bool = False,
     torsion_links: bool = False,
     nesterov_momentum: bool = False,
+    patch_anchors: bool = False,
 ) -> str:
     """Return the unique name of one matrix-free Gauss-Seidel kernel shape."""
     return (
@@ -24319,6 +25887,7 @@ def _mf_gs_kernel_name(
         f"{'_free_rigid_angular' if free_rigid_angular_friction else ''}"
         f"{'_articulated_rolling' if articulated_rolling else ''}"
         f"{'_momentum' if nesterov_momentum else ''}"
+        f"{'_anchors' if nesterov_momentum and patch_anchors else ''}"
     )
 
 
@@ -24337,7 +25906,6 @@ def _skip_leading_factored_rows(snippet: str, D: int, *, symmetric_momentum: boo
     connect = int(PGS_CONSTRAINT_TYPE_CONNECT)
     friction = int(PGS_CONSTRAINT_TYPE_FRICTION)
     marker = "// Dense rows, prefetching the response of the next row."
-    loop = "        for (int i = 0; i < dense_main_end; i++) {"
     head = "    for (int iter = 0; iter < iterations; iter++) {"
     end_marker = "// Free-body contact and friction rows, prefetching the next row."
     for fragment in (marker, head, end_marker):
@@ -24353,9 +25921,23 @@ def _skip_leading_factored_rows(snippet: str, D: int, *, symmetric_momentum: boo
     region = region.replace(type_line, type_line + f"\n            if (row_type == {connect}) continue;", 1)
     if symmetric_momentum:
         return snippet[:start] + region + snippet[end:]
-    if region.count(loop) != 1:
-        raise RuntimeError(f"unexpected MF-GS dense loop shape for skip_factored_rows: {loop.strip()!r}")
-    region = region.replace(loop, "        for (int i = dense_begin; i < dense_main_end; i++) {", 1)
+    for loop_old, loop_new in (
+        (
+            "        for (int step_i = 0, step_next = 0; step_i < dense_main_end; step_i = step_next) {",
+            "        for (int step_i = dense_begin, step_next = dense_begin; step_i < dense_main_end; step_i = step_next) {",
+        ),
+        (
+            "        for (int step_i = 0; step_i < dense_main_end; step_i++) {",
+            "        for (int step_i = dense_begin; step_i < dense_main_end; step_i++) {",
+        ),
+    ):
+        if loop_old in region:
+            if region.count(loop_old) != 1:
+                raise RuntimeError(f"unexpected MF-GS dense loop shape for skip_factored_rows: {loop_old.strip()!r}")
+            region = region.replace(loop_old, loop_new, 1)
+            break
+    else:
+        raise RuntimeError("unexpected MF-GS dense loop shape for skip_factored_rows")
     region = region.replace("        if (dense_main_end > 0) {", "        if (dense_main_end > dense_begin) {", 1)
     first = f"(long long)dense_begin * {D} + lane"
     region = region.replace("J_world.data[jy_world_base + lane", f"J_world.data[jy_world_base + {first}")
@@ -24665,7 +26247,7 @@ def _split_free_body_lanes(body: str, L: int) -> str:
 
 
 def _prefetch_streamed_dense_metadata(snippet: str, *, symmetric_momentum: bool = False) -> str:
-    """Load row i+1's streamed metadata with its prefetched J and Y rows in the MF-GS dense sweep.
+    """Load the next visited row's streamed metadata with its prefetched J and Y rows in the MF-GS dense sweep.
 
     The dense rows form a serial chain, so each row otherwise waits on these global loads.
     """
@@ -24689,23 +26271,28 @@ def _prefetch_streamed_dense_metadata(snippet: str, *, symmetric_momentum: bool 
         return source[:line_end] + text + source[line_end:]
 
     first_row = "first_dense_row" if symmetric_momentum else "0"
-    loop_header = (
-        "        for (int step_i = 0; step_i < dense_main_end; step_i++) {"
-        if symmetric_momentum
-        else "        for (int i = 0; i < dense_main_end; i++) {"
-    )
-    next_row = "next_dense_row" if symmetric_momentum else "i + 1"
     start = snippet.index("// Dense rows, prefetching the response of the next row.")
     end = snippet.index("// Free-body contact and friction rows, prefetching the next row.")
     sweep = snippet[start:end]
     sweep = after_line(sweep, "        if (dense_main_end > 0) {", loads(first_row, " " * 12))
+    loop_hdr = (
+        "        for (int step_i = 0, step_next = 0; step_i < dense_main_end; step_i = step_next) {"
+        if "for (int step_i = 0, step_next = 0; step_i < dense_main_end; step_i = step_next) {" in sweep
+        else "        for (int step_i = 0; step_i < dense_main_end; step_i++) {"
+    )
     sweep = after_line(
         sweep,
-        loop_header,
+        loop_hdr,
         "            const int cur_row_type = pre_row_type, cur_row_parent = pre_row_parent;\n"
         "            const float cur_diag = pre_diag, cur_rhs = pre_rhs, cur_row_w = pre_row_w;\n",
     )
-    sweep = after_line(sweep, "long long next_jy_base = ", loads(next_row, " " * 16))
+    expected_markers = sweep.count("long long next_jy_base = ")
+    found_markers = sweep.count("// __PREFETCH_NEXT_META__\n")
+    if found_markers == 0 or found_markers != expected_markers:
+        raise RuntimeError(
+            f"expected {expected_markers} // __PREFETCH_NEXT_META__ markers in dense sweep, found {found_markers}"
+        )
+    sweep = re.sub(r"([ \t]*)// __PREFETCH_NEXT_META__\n", lambda m: loads("next_dense_row", m.group(1)), sweep)
     for source, register in (
         ("world_row_type.data[off_dense + i]", "cur_row_type"),
         ("world_row_parent.data[off_dense + i]", "cur_row_parent"),
@@ -24719,6 +26306,18 @@ def _prefetch_streamed_dense_metadata(snippet: str, *, symmetric_momentum: bool 
         "        float pre_diag = 0.0f, pre_rhs = 0.0f, pre_row_w = 1.0f;\n        "
     )
     return snippet[:start] + declarations + sweep + snippet[end:]
+
+
+# Register cap of the patch-ellipsoid sweep kernels (0: none). The joint anchor solve raises the matrix-free
+# sweep from 111 to 129-139 registers on sm_89 (ground scene), which lowers occupancy once the worlds exceed one
+# wave (4,096 worlds: +36 % step time uncapped, +19 % capped). Kernels that need more than this spill.
+_PATCH_ELLIPSOID_MAX_REGISTERS = 112
+
+
+def _patch_ellipsoid_register_cap(name: str) -> dict:
+    """Return the ``wp.kernel`` register option of a patch-ellipsoid sweep kernel."""
+    cap = _PATCH_ELLIPSOID_MAX_REGISTERS
+    return {"cuda_max_registers": cap} if cap > 0 and "_ellipsoid" in name else {}
 
 
 def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
@@ -24877,9 +26476,12 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
 
     pgs_solve_mf_gs_local.__name__ = name
     pgs_solve_mf_gs_local.__qualname__ = name
-    kernel = wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
-        pgs_solve_mf_gs_local
-    )
+    kernel = wp.kernel(
+        enable_backward=False,
+        module="unique",
+        module_options=WARP_DETERMINISM_OFF,
+        **_patch_ellipsoid_register_cap(name),
+    )(pgs_solve_mf_gs_local)
     kernel.worlds_per_warp = 1
     return kernel
 
@@ -33549,3 +35151,38 @@ _MF_COULOMB_NEWTON_FRICTION_SOURCE = """
                     new_impulse = new_lambda_t1;
                 }
 """
+
+
+def _mimic_row_witnesses(weight: np.ndarray, rows: int) -> np.ndarray:
+    """Return, per articulation and row, the local indices of the two rows that exempt it from pairing below six, or -1.
+
+    ``weight`` holds the integer pair weights of each articulation over ``np.triu_indices(rows, 1)``. Independent
+    followers of a common leader couple as ``u_i u_j`` (``0 <= u <= 1``), so any three of them satisfy ``a b <= c`` for
+    their edges ``a >= b >= c``. A row whose two strongest couplings, strictly above its third, reach one row and break
+    that by more than the rounding of three edges, as consecutive rows of a chain do, keeps per-sweep momentum below
+    the dense count.
+    """
+    scale = np.int64(MIMIC_COUPLING_SCALE)
+    w = np.zeros((weight.shape[0], rows, rows), dtype=np.int64)
+    row0, row1 = np.triu_indices(rows, 1)
+    w[:, row0, row1] = weight
+    w[:, row1, row0] = weight
+    # The three strongest other rows, the lower index first among equal weights; the row itself sorts last.
+    key = w * rows - np.arange(rows)
+    key[:, np.arange(rows), np.arange(rows)] = -rows
+    top = np.argsort(-key, axis=2, kind="stable")[..., :3]
+    j, k, third = top[..., 0], top[..., 1], top[..., 2]
+    art = np.arange(weight.shape[0])[:, None]
+    row = np.arange(rows)[None, :]
+    w_j, w_k = w[art, row, j], w[art, row, k]
+    edges = np.sort(np.stack((w_j, w_k, w[art, j, k]), axis=-1), axis=-1)
+    c, b, a = edges[..., 0], edges[..., 1], edges[..., 2]
+    # A tie between the second and third couplings leaves the witnesses to the authoring order, so it keeps two.
+    exempt = (w_j + w_k >= scale) & (w_k > w[art, row, third]) & (c * scale + 2 * scale < a * b)
+    return np.where(exempt[..., None], top[..., :2], -1).astype(np.int32)
+
+
+def _int32_words(array: wp.array) -> wp.array:
+    """Return a zero-copy view of a contiguous array's memory as 32-bit words."""
+    words = array.size * wp.types.type_size_in_bytes(array.dtype) // 4
+    return wp.array(ptr=array.ptr, dtype=wp.int32, shape=(words,), device=array.device, copy=False)

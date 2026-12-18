@@ -177,10 +177,15 @@ For format-specific details, see:
 
 - **USD**: :ref:`usd_parsing` — covers the ``MassAPI`` precedence cascade,
   ``ComputeMassProperties`` callback, and collider density priority.
-- **MJCF**: :meth:`~newton.ModelBuilder.add_mjcf` — follows MuJoCo semantics
-  where ``<inertial>`` fully overrides geom-derived mass (via
-  ``lock_inertia``), and geoms contribute via density when ``<inertial>`` is
-  absent. Mesh geoms use the ``inertia`` mode of their ``<mesh>`` asset:
+- **MJCF**: :meth:`~newton.ModelBuilder.add_mjcf` follows the compiler's
+  ``inertiafromgeom`` setting. In the default ``auto`` mode, ``<inertial>``
+  overrides geom-derived mass. With ``true``, geoms supply the inertia.
+  With ``false``, a moving body needs positive mass and principal moments on
+  itself or a descendant connected entirely by fixed joints. Newton checks
+  these values after applying ``boundmass``, ``boundinertia``, and
+  ``balanceinertia``, even when the body has no ``<inertial>`` element. Each
+  body retains its own mass.
+  Mesh geoms use the ``inertia`` mode of their ``<mesh>`` asset:
   MuJoCo's default ``legacy`` sums absolute tetrahedron volumes, ``exact`` uses
   the signed volume, ``convex`` the convex hull (limited by ``maxhullvert`` as
   in MuJoCo), and ``shell`` the surface area. A mesh without faces uses
@@ -295,8 +300,8 @@ inertia. Validation skipping omits finiteness, symmetry, positive-definiteness,
 mass and inertia bounds, and triangle-inequality checks. The caller is
 responsible for supplying consistent properties supported by the chosen
 solver. ``finalize(skip_all_validations=True)`` also skips this stage.
-Unlike earlier releases, ``skip_all_validations=True`` now also disables mass
-and inertia bounds and balancing. To retain those corrections while skipping
+``skip_all_validations=True`` also disables mass and inertia bounds and
+balancing. To retain those corrections while skipping
 other checks, leave ``skip_all_validations=False`` and
 ``skip_validation_inertia=False`` and enable the individual skip flags for
 the checks you want to omit.

@@ -168,6 +168,22 @@ def test_open_closure_at_a_singular_pose_closes(test, device, overrides=None, de
             test.assertLess(_loop_anchor_gap(model, state_0), 1.0e-3)
 
 
+def test_far_open_hinge_closure_closes(test, device):
+    """Close a REVOLUTE loop authored 1.9 m open, whose point and hinge rows saturate by different amounts."""
+    model = _tree(device, 7, loop=True, loop_hinge=True, loop_anchor=(0.1656, 0.0, -0.0928))
+    for preelimination in (False, True):
+        with test.subTest(enable_bilateral_preelimination=preelimination):
+            solver = SolverSteel(model, enable_bilateral_preelimination=preelimination, baumgarte=0.2)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            for _ in range(240):
+                solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+                state_0, state_1 = state_1, state_0
+            test.assertTrue(np.isfinite(state_0.body_q.numpy()).all())
+            test.assertLess(_loop_anchor_gap(model, state_0, newton.JointType.REVOLUTE), 1.0e-3)
+
+
 def test_nan_world_anchor_reaches_the_state(test, device, overrides=None, dense=None):
     """Carry a NaN in a world-parent closure anchor into the state, where finiteness checks see it.
 
@@ -1433,6 +1449,7 @@ for _name in (
 
 for _name in (
     "test_open_closure_at_a_singular_pose_closes",
+    "test_far_open_hinge_closure_closes",
     "test_nan_world_anchor_reaches_the_state",
     "test_nan_closure_jacobian_leaves_the_row_inert",
     "test_nan_error_along_an_inert_row_stays_out_of_the_live_rows",
@@ -3965,7 +3982,8 @@ def _build_non_root_free(device, layout, kind="free"):
     """One articulation whose last joint is a FREE (or ``kind``) joint other than its first; return the model and its body.
 
     ``layout`` places that joint after a FIXED root (``"after_fixed_root"``), as a second free root after a
-    spinning one (``"second_free_root"``), or below a revolute link of a spinning free root (``"below_moving_link"``).
+    spinning one (``"second_free_root"``), or below a revolute link of a spinning free root (``"below_moving_link"``),
+    whose second revolute link branches the tree. Every layout is branched, so ``parallel_tree`` gets a tree plan.
     The other bodies move, the joint's body sits 1.5 m from the articulation origin with an off-origin COM, and its
     world twist is ``(V_non_root_free, OMEGA_non_root_free)``.
     """
@@ -3991,6 +4009,12 @@ def _build_non_root_free(device, layout, kind="free"):
                 root, parent, axis=newton.Axis.Z, parent_xform=wp.transform((0.0, 0.5, 0.0), tilt)
             )
         )
+        branch = link(1.5, -0.5)
+        joints.append(
+            builder.add_joint_revolute(
+                root, branch, axis=newton.Axis.X, parent_xform=wp.transform((0.0, -0.5, 0.0), wp.quat_identity())
+            )
+        )
         anchor = wp.transform((-1.5, -0.5, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.4))
     body = link(0.0, 0.0)
     joints.append(getattr(builder, f"add_joint_{kind}")(parent=parent, child=body, parent_xform=anchor))
@@ -4003,7 +4027,7 @@ def _build_non_root_free(device, layout, kind="free"):
     if layout != "after_fixed_root":
         joint_qd[0:6] = (0.3, 0.1, -0.2, -1.0, 2.5, 0.7)
     if layout == "below_moving_link":
-        joint_qd[6] = 1.5
+        joint_qd[6:8] = (1.5, -0.8)
     model.joint_qd.assign(joint_qd)
     # Set the FREE body's world twist and let eval_ik express it in its joint's (possibly moving) parent frame.
     state = model.state()
@@ -4060,7 +4084,7 @@ def test_non_root_free_joints_use_com_twists(test, device, **solver_kwargs):
             np.testing.assert_allclose(at_com, expected, rtol=0.0, atol=1e-5)
 
 
-def _non_root_free_drift(device, layout, dt, duration, **solver_kwargs):
+def _non_root_free_drift(test, device, layout, dt, duration, **solver_kwargs):
     """Step a torque-free non-root FREE body; return its relative drift from the exact rigid-body motion.
 
     Without gravity or contacts the body's COM moves in a straight line at its initial velocity and its angular
@@ -4069,6 +4093,7 @@ def _non_root_free_drift(device, layout, dt, duration, **solver_kwargs):
     """
     model, body = _build_non_root_free(device, layout)
     solver = SolverSteel(model, **solver_kwargs)
+    test.assertEqual(solver._tree_plan is not None, solver_kwargs.get("parallel_tree", False))
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
     control = model.control()
@@ -4098,8 +4123,8 @@ def test_non_root_free_joint_conserves_momentum(test, device, **solver_kwargs):
     """
     for layout in ("after_fixed_root", "second_free_root", "below_moving_link"):
         with test.subTest(layout=layout):
-            coarse = _non_root_free_drift(device, layout, 1.0 / 240.0, 0.5, **solver_kwargs)
-            fine = _non_root_free_drift(device, layout, 1.0 / 960.0, 0.5, **solver_kwargs)
+            coarse = _non_root_free_drift(test, device, layout, 1.0 / 240.0, 0.5, **solver_kwargs)
+            fine = _non_root_free_drift(test, device, layout, 1.0 / 960.0, 0.5, **solver_kwargs)
             np.testing.assert_array_less(fine, np.maximum(0.35 * coarse, 1.0e-4), err_msg=f"coarse drift {coarse}")
 
 
@@ -7019,8 +7044,14 @@ def test_sparse_direct_contact_sweep_rejects_unsupported_options_at_construction
         ),
         ({"enable_bilateral_preelimination": True}, "pre-elimination .*closure_direct_mimic='factor'"),
     ):
-        with kernel_overrides(_SPARSE_SWEEP), test.assertRaisesRegex(NotImplementedError, message):
-            SolverSteel(model, iterations=2, articulation_constraint_max=256, **options)
+        # The direct solve's options through the kernel overrides and as constructor options.
+        for seam, direct in ((_SPARSE_SWEEP, {}), ({}, _SPARSE_SWEEP)):
+            with (
+                test.subTest(**options, seam=bool(seam)),
+                kernel_overrides(seam),
+                test.assertRaisesRegex(NotImplementedError, message),
+            ):
+                SolverSteel(model, iterations=2, articulation_constraint_max=256, **direct, **options)
 
 
 def test_sparse_direct_contact_sweep_velocity_iterations_match_the_serial_sweep(test, device):
@@ -7715,6 +7746,8 @@ def test_sparse_direct_sweep_joint_rows_match_the_serial_sweep(test, device):
                 )
                 np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
                 test.assertEqual(solver._symmetric_momentum, case == "star" and mode == "sweep_nesterov")
+                # The star's rows are diagonally dominant, so its world keeps per-sweep momentum after the steps.
+                test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0])
                 np.testing.assert_allclose(d_traj, traj, rtol=0.0, atol=5.0e-4)
                 test.assertLess(d_pen.max(), pen.max() + 1.0e-5)
                 if case.endswith("mimic") or case == "star":
@@ -8202,8 +8235,13 @@ def test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction(
         {"friction_mode": "bisection", "friction_anchor_beta": 0.0},
         {"enable_joint_velocity_limits": True},
     ):
-        with kernel_overrides(_SPARSE_ELIM), test.assertRaisesRegex(NotImplementedError, "elim"):
-            SolverSteel(model, iterations=2, articulation_constraint_max=256, **options)
+        for seam, direct in ((_SPARSE_ELIM, {}), ({}, _SPARSE_ELIM)):
+            with (
+                test.subTest(**options, seam=bool(seam)),
+                kernel_overrides(seam),
+                test.assertRaisesRegex(NotImplementedError, "elim"),
+            ):
+                SolverSteel(model, iterations=2, articulation_constraint_max=256, **direct, **options)
 
 
 def test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor(test, device):
@@ -8703,6 +8741,151 @@ def test_packed_contact_sweep_sizes_shared_memory_from_the_device(test, device):
             test.assertEqual(closure_direct_compact.worlds_per_warp(buf.D, buf.C, 65536, dev), 4)
 
 
+def _closure_option_run(device, overrides, steps=40, **solver_kwargs):
+    """Drop the landing four-bar with its flap mimic for ``steps`` steps; return the solver and, per step, the body
+    poses and twists and the joint coordinates and velocities. ``steps=0`` only builds the solver."""
+    model = _build_landing_four_bar(device, worlds=2, flap_mimic=True)
+    with kernel_overrides(overrides):
+        solver = SolverSteel(
+            model,
+            iterations=2,
+            update_mass_matrix_interval=1,
+            articulation_constraint_max=256,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            **solver_kwargs,
+        )
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    pipe = newton.CollisionPipeline(model)
+    contacts = pipe.contacts()
+    frames = []
+    for _ in range(steps):
+        state_0.clear_forces()
+        pipe.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+        state_0, state_1 = state_1, state_0
+        frames.append(
+            np.concatenate(
+                [
+                    state_0.body_q.numpy().ravel(),
+                    state_0.body_qd.numpy().ravel(),
+                    state_0.joint_q.numpy(),
+                    state_0.joint_qd.numpy(),
+                ]
+            )
+        )
+    return solver, np.asarray(frames)
+
+
+def _closure_option_effects(solver):
+    """What the articulated-body and loop-closure options select inside a solver."""
+    effects = {
+        "articulated_body_sizes": sorted(solver._articulated_body_sizes),
+        "ab_cap": solver._parallel_tree_ab_factor_max_articulations,
+        "direct": solver._closure_ds_active,
+        "eps": solver._closure_direct_eps,
+        "pivot": (solver._closure_direct_pivot_floor, solver._closure_direct_pivot_shift),
+        "bias": (solver._closure_direct_bias, solver._closure_direct_timeconst, solver._closure_direct_dampratio),
+        "contacts": (
+            solver._closure_ds_contacts,
+            solver._closure_ds_contact_sweeps,
+            solver._closure_ds_contact_refinements,
+        ),
+        "row_offset": solver._ds_row_offset,
+    }
+    buf = solver._closure_direct_sparse
+    if buf is not None:
+        effects["kernels"] = (
+            buf.mimic_mode,
+            buf.dense,
+            buf.dense_lanes,
+            buf.dense_threads,
+            buf.threads,
+            buf.BC,
+            buf.yw,
+            buf.yr,
+            buf.compact_g,
+        )
+    return effects
+
+
+_CLOSURE_ELIM = {"closure_direct_factor": "sparse", "closure_direct_contacts": "elim"}
+_CLOSURE_BLOCK = {**_CLOSURE_ELIM, "closure_direct_dense_max_dofs": 0}
+_CLOSURE_BLOCK_WIDE = {**_CLOSURE_BLOCK, "closure_ds_threads": 128}
+_CLOSURE_IMPLICIT = {**_CLOSURE_ELIM, "closure_direct_bias": "implicit"}
+_CLOSURE_SWEEP = {"closure_direct_factor": "sparse", "closure_direct_contacts": "sweep"}
+# (option, value, base configuration through kernel_overrides, other constructor options): one option set on a base
+# that it acts with.
+_CLOSURE_OPTION_CASES = (
+    ("mass_solve", "articulated_body", _CLOSURE_ELIM, {}),
+    (
+        "parallel_tree_ab_factor_max_articulations",
+        0,
+        {**_CLOSURE_ELIM, "mass_solve": "articulated_body"},
+        {"parallel_tree": True},
+    ),
+    ("closure_direct_factor", "sparse", {"closure_direct_contacts": "elim"}, {}),
+    ("closure_direct_eps", 1.0e-4, _CLOSURE_ELIM, {}),
+    ("closure_direct_pivot_floor", 0.0, _CLOSURE_ELIM, {}),
+    ("closure_direct_pivot_shift", 2.0e-3, _CLOSURE_ELIM, {}),
+    ("closure_direct_bias", "implicit", _CLOSURE_ELIM, {}),
+    ("closure_direct_timeconst", 0.01, _CLOSURE_IMPLICIT, {}),
+    ("closure_direct_dampratio", 0.7, _CLOSURE_IMPLICIT, {}),
+    # The factored mimic row lets the base build without a contact mode.
+    ("closure_direct_contacts", "elim", {"closure_direct_factor": "sparse", "closure_direct_mimic": "factor"}, {}),
+    ("closure_direct_contacts", "sweep", {"closure_direct_factor": "sparse", "closure_direct_mimic": "factor"}, {}),
+    ("closure_direct_contact_sweeps", 8, _CLOSURE_ELIM, {}),
+    ("closure_direct_contact_refinements", 0, _CLOSURE_ELIM, {}),
+    ("closure_direct_mimic", "factor", _CLOSURE_ELIM, {}),
+    ("closure_sweep_row_offset", True, _CLOSURE_SWEEP, {}),
+    ("closure_direct_dense_max_dofs", 0, _CLOSURE_ELIM, {}),
+    ("closure_dd_lanes", 2, _CLOSURE_ELIM, {}),
+    ("closure_dd_threads", 128, _CLOSURE_ELIM, {}),
+    ("closure_ds_threads", 64, _CLOSURE_BLOCK, {}),
+    ("closure_ds_bc", 2, _CLOSURE_BLOCK, {}),
+    ("closure_ds_contact_warps", 2, _CLOSURE_BLOCK_WIDE, {}),
+    ("closure_ds_contact_rows_per_warp", 3, _CLOSURE_BLOCK_WIDE, {}),
+    ("closure_compact_worlds_per_warp", 2, _CLOSURE_ELIM, {}),
+)
+
+
+def test_closure_option_matches_its_kernel_override(test, device, case):
+    """An articulated-body or loop-closure constructor option steps bit for bit as the kernel override of the same
+    name, and changes what the solver selects.
+
+    The four-bar lands on its feet with a mimic-held flap, so the cases cover closure, contact and mimic rows. Each
+    case sets one option on a base configuration given through ``kernel_overrides``.
+    """
+    name, value, base, kw = case
+    seam, frames_seam = _closure_option_run(device, {**base, name: value}, **kw)
+    solver, frames = _closure_option_run(device, base, **{name: value}, **kw)
+    test.assertEqual(getattr(solver, name), value)
+    test.assertEqual(getattr(seam, name), value)
+    effects = _closure_option_effects(solver)
+    test.assertEqual(effects, _closure_option_effects(seam))
+    test.assertTrue(np.isfinite(frames).all())
+    np.testing.assert_array_equal(frames, frames_seam)
+    # The option reaches the solver (a base that needs the option to construct is skipped).
+    if name != "closure_direct_factor":
+        reference, _ = _closure_option_run(device, base, steps=0, **kw)
+        test.assertNotEqual(effects, _closure_option_effects(reference))
+
+
+def test_closure_option_defaults_keep_the_solver_choices(test, device):
+    """Passing every articulated-body and loop-closure option at its default steps bit for bit as passing none, on
+    the iterative closure sweep and on the direct solve, and leaves the kernel overrides as given."""
+    from newton._src.solvers.steel.solver_steel import _KERNEL_OPTION_DEFAULTS  # noqa: PLC0415
+
+    for base in ({}, {"closure_direct_factor": "sparse", "closure_direct_contacts": "elim"}):
+        with test.subTest(base=base):
+            reference, frames_reference = _closure_option_run(device, base)
+            solver, frames = _closure_option_run(device, base, **_KERNEL_OPTION_DEFAULTS)
+            test.assertEqual(solver._kernel_overrides, base)
+            test.assertEqual(_closure_option_effects(solver), _closure_option_effects(reference))
+            np.testing.assert_array_equal(frames, frames_reference)
+
+
 def _general_sweep_run(device, model, overrides, G, iterations=2, steps=180, rows=64, matching=False, **kw):
     """Step ``model`` with ``general_sweep_worlds_per_warp=G``; return the solver, the per-step body poses and joint
     velocities, the last dense and free-body impulses, and the grid of every general-sweep launch.
@@ -8761,9 +8944,10 @@ def _limited_four_bar(device, worlds, heights):
 
 
 def _star_four_bar(device, worlds, heights, alternate=True):
-    """The landing four-bar with four flaps hinged on its base; flaps 1-3 mimic flap 0 (a mimic star, symmetric
-    Nesterov sweeps). ``alternate``: odd worlds mimic only flaps 1-2 (no star), so a packed warp holds both kinds (the
-    sparse direct solve needs the same mimic rows in every world)."""
+    """The landing four-bar with four flaps hinged on its base; flaps 1-3 mimic flap 0, which has a tenth of their
+    mass and inertia (a strongly coupled mimic star, symmetric Nesterov sweeps). ``alternate``: odd worlds mimic only
+    flaps 1-2 (no star), so a packed warp holds both kinds (the sparse direct solve needs the same mimic rows in every
+    world)."""
     builder = newton.ModelBuilder()
     for w in range(worlds):
         builder.begin_world()
@@ -8798,7 +8982,8 @@ def _star_four_bar(device, worlds, heights, alternate=True):
         )
         flaps = []
         for k in range(4):
-            flap = builder.add_link(mass=0.05, inertia=wp.mat33(np.eye(3) * 1.0e-4))
+            scale = 0.1 if k == 0 else 1.0
+            flap = builder.add_link(mass=0.05 * scale, inertia=wp.mat33(np.eye(3) * 1.0e-4 * scale))
             flaps.append(
                 builder.add_joint_revolute(
                     base,
@@ -9201,10 +9386,19 @@ for _name in (
     "test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants",
     "test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts",
     "test_packed_contact_sweep_sizes_shared_memory_from_the_device",
+    "test_closure_option_defaults_keep_the_solver_choices",
 ):
     add_function_test(TestSteelSparseDirectClosureSolve, _name, globals()[_name], devices=get_cuda_test_devices())
 
 
+for _case in _CLOSURE_OPTION_CASES:
+    add_function_test(
+        TestSteelSparseDirectClosureSolve,
+        f"test_closure_option_{_case[0]}_{_case[1]}_matches_its_kernel_override".replace(".", "_"),
+        test_closure_option_matches_its_kernel_override,
+        devices=get_cuda_test_devices(),
+        case=_case,
+    )
 # The small mechanisms above take the dense per-thread solve by default; run the block solve's tests on it as well.
 for _name in (
     "test_sparse_direct_closure_solve_matches_float64",
