@@ -8212,6 +8212,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.joint_type,
                         model.articulation_start,
                         model.joint_child,
+                        self._body_to_articulation,
                         int(basis != CONNECT_BASIS_WORLD),
                     ],
                     outputs=[

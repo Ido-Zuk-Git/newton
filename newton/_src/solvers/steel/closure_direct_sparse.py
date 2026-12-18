@@ -57,6 +57,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_MIMIC,
     SYM3_EIG_SWEEPS,
     _closure_anchor_parts,
+    _closure_dof_pivot,
     _connect_rotation_rows,
     _walk_has_free_dof,
 )
@@ -749,6 +750,7 @@ def ds_connect_geometry(
     articulation_ref_t: wp.array[wp.vec3],
     articulation_start: wp.array[int],
     joint_child: wp.array[int],
+    body_to_articulation: wp.array[int],
     # outputs
     geom_row: wp.array2d[float],
     geom_closure: wp.array2d[float],
@@ -792,15 +794,20 @@ def ds_connect_geometry(
         lever = wp.quat_rotate(wp.transform_get_rotation(body_q[body_p]), anchor_p - body_com[body_p])
         v_a = wp.spatial_top(twist) + wp.cross(wp.spatial_bottom(twist), lever)
     # Gap and lever arms from the articulation's reference point, which do not carry the float32 rounding of the
-    # articulation's world position. The child is always in the articulation, the parent unless it is prescribed.
+    # articulation's world position.
     frame_t = articulation_ref_t[art]
     root = joint_child[articulation_start[art]]
     origin = body_rel_t[root] + wp.quat_rotate(wp.transform_get_rotation(body_q[root]), body_com[root])
     big_a, small_a = _closure_anchor_parts(
-        art, body_p, not prescribed, anchor_p, body_q, body_rel_t, articulation_ref_t
+        body_p, anchor_p, body_q, body_to_articulation, body_rel_t, articulation_ref_t
     )
     big_b, small_b = _closure_anchor_parts(
-        art, body_c, True, wp.transform_get_translation(joint_X_c[joint]), body_q, body_rel_t, articulation_ref_t
+        body_c,
+        wp.transform_get_translation(joint_X_c[joint]),
+        body_q,
+        body_to_articulation,
+        body_rel_t,
+        articulation_ref_t,
     )
     rel_a = (big_a - frame_t) + small_a - origin
     rel_b = (big_b - frame_t) + small_b - origin
@@ -888,9 +895,15 @@ def ds_dof_pivots(
     for j in range(start, end):
         t = joint_type[j]
         turns = float(0.0)
-        if t == JointType.REVOLUTE or t == JointType.BALL or t == JointType.D6:
+        if (
+            t == JointType.REVOLUTE
+            or t == JointType.BALL
+            or t == JointType.D6
+            or t == JointType.FREE
+            or t == JointType.DISTANCE
+        ):
             turns = 1.0
-        pivot = joint_pivot_rel_t[j] - origin
+        pivot = _closure_dof_pivot(j, joint_type, joint_child, joint_pivot_rel_t, body_rel_t, body_q, body_com, origin)
         for d in range(joint_qd_start[j], joint_qd_start[j + 1]):
             dof_pivot[d] = wp.vec4(pivot[0], pivot[1], pivot[2], turns)
 
@@ -1320,6 +1333,7 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             solver._articulation_ref_t,
             model.articulation_start,
             model.joint_child,
+            solver._body_to_articulation,
         ],
         outputs=[buf.geom_row, buf.geom_closure, solver._connect_at_midpoint, solver._connect_lever],
         device=model.device,
