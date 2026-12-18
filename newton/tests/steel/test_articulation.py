@@ -5381,7 +5381,8 @@ def _first_step_closure_gaps(model, joint_q=None):
 def _first_step_closure_rows(model, joint_q=None, overrides=None):
     """Step once; return :func:`_first_step_closure_gaps` and each closure's three normalized point rows of ``J``.
 
-    ``overrides`` selects another closure solve; the sparse direct solve keeps no dense ``J``, so its rows are ``None``.
+    ``overrides`` selects another closure solve; the sparse direct solve keeps its rows on their supports, so it
+    returns that whole buffer, which has the same layout for the same topology.
     """
     with kernel_overrides(overrides or {}):
         solver = SolverSteel(model, iterations=1)
@@ -5395,7 +5396,7 @@ def _first_step_closure_rows(model, joint_q=None, overrides=None):
     phi = np.stack([solver._phi.numpy()[worlds[k], slots[k] : slots[k] + 3] for k in range(len(slots))])
     gaps = np.divide(phi, inv_norm, out=np.zeros_like(phi), where=inv_norm > 0.0)
     if solver._closure_ds_active:
-        return gaps, inv_norm, None
+        return gaps, inv_norm, solver._closure_direct_sparse.Jw.numpy()
     group_idx = solver._art_group_idx.numpy()
     rows = []
     for k, art in enumerate(solver._connect_art.numpy()):
@@ -5423,8 +5424,8 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device, ove
       parent's anchor takes its own articulation's relative pose.
 
     Every mechanism's point rows must also match between the two placements. ``overrides`` selects the sparse direct
-    solve, which builds its own rows, takes one articulation per world (so it skips the kinematic parent of another
-    articulation) and keeps no dense ``J`` to compare.
+    solve, which builds its own rows and takes one articulation per world, so it skips the kinematic parent of another
+    articulation.
     """
     inertia = wp.mat33(np.eye(3) * 0.01)
 
@@ -5535,8 +5536,7 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device, ove
                     np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-9)
         with test.subTest(mechanism=name):
             np.testing.assert_array_equal(active[1], active[0])
-            if rows[0] is not None:
-                np.testing.assert_allclose(rows[1], rows[0], rtol=0.0, atol=1.0e-6)
+            np.testing.assert_allclose(rows[1], rows[0], rtol=0.0, atol=1.0e-6)
 
 
 def test_closure_rows_follow_a_joint_listed_before_its_parent(test, device):
