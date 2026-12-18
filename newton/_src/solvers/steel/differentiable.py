@@ -185,6 +185,8 @@ def validate_differentiable_options(model: Model, production_forward: bool, opti
         (production_forward and options["reuse_kinematics"], "reuse_kinematics=False"),
         # The lagged velocity-product correction carries the solved velocity into the next step off the tape.
         (options["velocity_terms_theta"] != 0.0, "velocity_terms_theta=0"),
+        # The step's buffers are sized for the full capacities, which virtual-memory pools map on demand.
+        (options["virtual_memory_buffers"], "virtual_memory_buffers=False"),
     )
     for unsupported, requirement in checks:
         if unsupported:
@@ -1232,6 +1234,8 @@ class DifferentiableStep:
         """Raise for contact configurations the differentiable step does not reproduce yet."""
         if contacts._mesh_recovery_contacts is not None:
             raise NotImplementedError("differentiable=True contacts require a collision pipeline without mesh recovery")
+        if contacts.vmm_enabled:
+            raise NotImplementedError("differentiable=True contacts require virtual_memory_buffers=False")
 
     def _solve_dense_rows(
         self,

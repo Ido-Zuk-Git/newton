@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.core import vmm
 from newton._src.solvers.steel.differentiable import (
     _dense_pgs_sweep,
     _friction_pair,
@@ -202,6 +203,7 @@ def test_rejects_unsupported_configs(test, device):
         {"friction_anchor_beta": 0.3, "friction_patch_limit_surface": "ellipsoid"},
         {"velocity_iterations": 2},
         {"nesterov_momentum": True},
+        {"virtual_memory_buffers": True},
     ):
         with test.subTest(**kwargs), test.assertRaisesRegex(ValueError, "differentiable=True requires"):
             SolverSteel(model, differentiable=True, **kwargs)
@@ -245,6 +247,19 @@ def test_rejects_unsupported_configs(test, device):
         hydro.shape_flags.assign(hydro.shape_flags.numpy() | int(newton.ShapeFlags.HYDROELASTIC))
         with test.assertRaisesRegex(ValueError, "no hydroelastic shapes with contact torsion"):
             SolverSteel(hydro, differentiable=True, **_TORSION_OPTIONS)
+        if vmm.is_vmm_supported(wp.get_device(device)):
+            boxes = _build_box_chain_on_plane(device)
+            pipeline = newton.CollisionPipeline(
+                boxes, rigid_contact_max=64, requires_grad=False, virtual_memory_contacts=True
+            )
+            contacts = pipeline.contacts()
+            test.assertTrue(contacts.vmm_enabled)
+            state = boxes.state(requires_grad=True)
+            pipeline.collide(state, contacts)
+            with test.assertRaisesRegex(NotImplementedError, "virtual_memory_buffers=False"):
+                SolverSteel(boxes, differentiable=True).step(
+                    state, boxes.state(requires_grad=True), None, contacts, _DT
+                )
 
     # The CUDA default turns momentum on; the mirrored forward resolves it to plain sweeps, the default
     # (production) forward keeps the default step's choice.

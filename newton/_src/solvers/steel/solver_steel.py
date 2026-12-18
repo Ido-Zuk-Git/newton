@@ -3904,9 +3904,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
                 particles, rod joints, loop-closing joints or DISTANCE joint limits, and the solver uses
                 ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``,
-                ``friction_patch_limit_surface="anchors"``, ``velocity_terms_theta=0``, no joint friction,
-                compliance, adhesion, velocity iterations, fused drive velocity limits, bilateral pre-elimination,
-                articulated rolling friction or hydroelastic shapes with contact torsion. The production forward also requires ``reuse_kinematics=False``. The mirrored forward
+                ``friction_patch_limit_surface="anchors"``, ``velocity_terms_theta=0``,
+                ``virtual_memory_buffers=False``, no joint friction, compliance, adhesion, velocity iterations,
+                fused drive velocity limits, bilateral pre-elimination, articulated rolling friction or
+                hydroelastic shapes with contact torsion; stepping raises ``NotImplementedError`` with
+                virtual-memory or mesh recovery contacts. The production forward also requires
+                ``reuse_kinematics=False``. The mirrored forward
                 (``DifferentiableOptions(forward="mirrored")``) requires ``solve_mode="serial"``, immediate
                 response, ``update_mass_matrix_interval=1``, no warm start, ``nesterov_momentum=True`` or
                 ``parallel_tree``, and ``velocity_limit_mode="stateless"`` with velocity limits, and with
@@ -4232,6 +4235,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     "nesterov_momentum": nesterov_momentum,
                     "reuse_kinematics": reuse_kinematics,
                     "velocity_terms_theta": velocity_terms_theta,
+                    "virtual_memory_buffers": virtual_memory_buffers,
                 },
             )
         self._color_immediate = solve_mode == "colored" and articulated_contact_response == "immediate"
