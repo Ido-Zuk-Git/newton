@@ -833,6 +833,160 @@ def allocate_tendon_slots(
 
 
 @wp.func
+def _free_root_axis_jacobian(
+    axis: int,
+    dof: int,
+    rel: wp.vec3,
+    joint_S_s: wp.array[wp.spatial_vector],
+) -> float:
+    """Entry of a FREE root DOF in the world-axis ``axis`` component of the COM linear (0-2) or angular (3-5)
+    velocity; ``rel`` is the COM relative to the articulation origin."""
+    S = joint_S_s[dof]
+    lin = wp.vec3(S[0], S[1], S[2])
+    ang = wp.vec3(S[3], S[4], S[5])
+    if axis < 3:
+        return (lin + wp.cross(ang, rel))[axis]
+    return ang[axis - 3]
+
+
+@wp.kernel
+def allocate_tendon_free_root_velocity_limit_slots(
+    bodies: wp.array[int],
+    arts: wp.array[int],
+    art_to_world: wp.array[int],
+    body_flags: wp.array[wp.int32],
+    max_linear_velocity: wp.array[float],
+    max_angular_velocity: wp.array[float],
+    articulation_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    articulation_origin: wp.array[wp.vec3],
+    body_com: wp.array[wp.vec3],
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_q: wp.array[wp.transform],
+    v_hat: wp.array[float],
+    velocity_limit_activation_fraction: float,
+    max_constraints: int,
+    articulation_rows_active: wp.array[int],
+    # outputs
+    slots: wp.array[int],
+    signs: wp.array[float],
+    world_slot_counter: wp.array[int],
+    first_rejected_slot: wp.array[int],
+    dropped_rows: wp.array[int],
+    row_slot_mode: int,
+    element_row_cursor: wp.array[int],
+):
+    """Reserve a lower and an upper dense row per limited world axis of a tendon-carrying free body.
+
+    The articulation-path counterpart of :func:`~.kernels.allocate_rigid_velocity_limit_slots`, with the same
+    rules: kinematic and sleeping bodies and non-positive or nonfinite limits reserve nothing, and a positive
+    ``velocity_limit_activation_fraction`` reserves an axis only when its predicted speed reaches that fraction of
+    the limit. Entry ``12 i + 2 axis + side`` of ``slots`` is the row (or -1) and of ``signs`` its sign.
+    """
+    i = wp.tid()
+    for r in range(12):
+        slots[12 * i + r] = -1
+        signs[12 * i + r] = 0.0
+    body = bodies[i]
+    art = arts[i]
+    world = art_to_world[art]
+    if world < 0 or articulation_rows_active[art] == 0 or (body_flags[body] & BodyFlags.KINEMATIC) != 0:
+        return
+    qd_start = joint_qd_start[articulation_start[art]]
+    rel = wp.transform_point(body_q[body], body_com[body]) - articulation_origin[art]
+    for axis in range(6):
+        limit = max_linear_velocity[body]
+        if axis >= 3:
+            limit = max_angular_velocity[body]
+        if limit <= 0.0 or not wp.isfinite(limit):
+            continue
+        if velocity_limit_activation_fraction > 0.0:
+            speed = float(0.0)
+            for k in range(6):
+                speed += _free_root_axis_jacobian(axis, qd_start + k, rel, joint_S_s) * v_hat[qd_start + k]
+            if wp.abs(speed) < velocity_limit_activation_fraction * limit:
+                continue
+        slot = _reserve_bilateral_rows(
+            world,
+            2,
+            max_constraints,
+            world_slot_counter,
+            first_rejected_slot,
+            dropped_rows,
+            row_slot_mode,
+            element_row_cursor,
+            i,
+        )
+        if slot >= 0:
+            slots[12 * i + 2 * axis] = slot
+            signs[12 * i + 2 * axis] = 1.0
+            slots[12 * i + 2 * axis + 1] = slot + 1
+            signs[12 * i + 2 * axis + 1] = -1.0
+
+
+@wp.kernel
+def populate_tendon_free_root_velocity_limit_rows_for_size(
+    members: wp.array[int],
+    bodies: wp.array[int],
+    arts: wp.array[int],
+    art_group_idx: wp.array[int],
+    art_to_world: wp.array[int],
+    articulation_dof_start: wp.array[int],
+    n_dofs: int,
+    max_linear_velocity: wp.array[float],
+    max_angular_velocity: wp.array[float],
+    articulation_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    articulation_origin: wp.array[wp.vec3],
+    body_com: wp.array[wp.vec3],
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_q: wp.array[wp.transform],
+    slots: wp.array[int],
+    signs: wp.array[float],
+    # outputs
+    J_group: wp.array3d[float],
+    world_row_type: wp.array2d[int],
+    world_row_parent: wp.array2d[int],
+    world_row_mu: wp.array2d[float],
+    world_phi: wp.array2d[float],
+    world_target_velocity: wp.array2d[float],
+):
+    """Write the rows :func:`allocate_tendon_free_root_velocity_limit_slots` reserved (one thread per body).
+
+    Each row is ``sign * e_axis . v >= -limit`` on the body's world COM linear or angular velocity: a one-sided
+    joint-limit row at zero gap whose target velocity is ``-limit``, so its response comes from ``H``, tendon
+    terms included.
+    """
+    i = members[wp.tid()]
+    body = bodies[i]
+    art = arts[i]
+    world = art_to_world[art]
+    g = art_group_idx[art]
+    dof_start = articulation_dof_start[art]
+    qd_start = joint_qd_start[articulation_start[art]]
+    rel = wp.transform_point(body_q[body], body_com[body]) - articulation_origin[art]
+    for axis in range(6):
+        limit = max_linear_velocity[body]
+        if axis >= 3:
+            limit = max_angular_velocity[body]
+        for side in range(2):
+            slot = slots[12 * i + 2 * axis + side]
+            if slot < 0:
+                continue
+            sign = signs[12 * i + 2 * axis + side]
+            for d in range(n_dofs):
+                J_group[g, slot, d] = 0.0
+            for k in range(6):
+                J_group[g, slot, qd_start + k - dof_start] = sign * _free_root_axis_jacobian(
+                    axis, qd_start + k, rel, joint_S_s
+                )
+            _write_tendon_row(
+                world, slot, PGS_CONSTRAINT_TYPE_JOINT_LIMIT, 0.0, 0.0, -limit,
+                world_row_type, world_row_parent, world_row_mu, world_phi, world_target_velocity,
+            )  # fmt: skip
+
+
+@wp.func
 def _write_tendon_row(
     world: int,
     slot: int,
@@ -1586,19 +1740,42 @@ def _ranges(adr: np.ndarray, num: np.ndarray, items: np.ndarray) -> tuple[np.nda
     return owner, first + np.arange(owner.size, dtype=np.int64)
 
 
-def spatial_tendon_body_mask(model) -> np.ndarray:
-    """Mark the bodies that carry a site or geom of a spatial tendon."""
+def spatial_tendon_body_mask(
+    model, body_articulation: np.ndarray, articulation_dof_count: np.ndarray
+) -> np.ndarray:
+    """Mark the moving bodies of the spatial tendons Steel enforces.
+
+    A tendon is enforced when its moving bodies (dynamic, in an articulation with DOFs) all belong to one
+    articulation and its pulley divisors are positive, as :meth:`TendonPlan.build` requires; the bodies of a
+    tendon Steel ignores stay unmarked. The test reads the route only, not the tendon's values, so a term
+    switched on later by a notification finds its bodies marked.
+    """
     mask = np.zeros(model.body_count, dtype=bool)
     mujoco = getattr(model, "mujoco", None)
     wrap_shape = getattr(mujoco, "tendon_wrap_shape", None) if mujoco is not None else None
-    if wrap_shape is None or wrap_shape.shape[0] == 0:
+    tendon_type = getattr(mujoco, "tendon_type", None) if mujoco is not None else None
+    if wrap_shape is None or wrap_shape.shape[0] == 0 or tendon_type is None or tendon_type.shape[0] == 0:
         return mask
-    wrap_type = mujoco.tendon_wrap_type.numpy()
-    shapes = wrap_shape.numpy()[wrap_type != int(TENDON_WRAP_PULLEY)]
-    bodies = model.shape_body.numpy()[shapes[shapes >= 0]]
-    mask[bodies[bodies >= 0]] = True
+    n = int(tendon_type.shape[0])
+    spatial = np.flatnonzero(tendon_type.numpy() != int(TENDON_TYPE_FIXED))
+    owner, entry = _ranges(mujoco.tendon_wrap_adr.numpy(), mujoco.tendon_wrap_num.numpy(), spatial)
+    wrap_type = mujoco.tendon_wrap_type.numpy()[entry]
+    shapes = wrap_shape.numpy()[entry]
+    pulley = wrap_type == int(TENDON_WRAP_PULLEY)
+    bad_divisor = np.zeros(n, dtype=bool)
+    bad_divisor[owner[pulley & (mujoco.tendon_wrap_prm.numpy()[entry] <= 0.0)]] = True
+    body = np.where(pulley | (shapes < 0), -1, model.shape_body.numpy()[np.maximum(shapes, 0)])
+    art = np.where(body >= 0, body_articulation[np.maximum(body, 0)], -1)
+    kinematic = (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) != 0
+    moving = (art >= 0) & ~kinematic[np.maximum(body, 0)] & (articulation_dof_count[np.maximum(art, 0)] > 0)
+    lowest = np.full(n, np.iinfo(np.int64).max, dtype=np.int64)
+    highest = np.full(n, np.iinfo(np.int64).min, dtype=np.int64)
+    np.minimum.at(lowest, owner[moving], art[moving])
+    np.maximum.at(highest, owner[moving], art[moving])
+    enforced = (lowest == highest) & ~bad_divisor
+    mark = moving & enforced[owner]
+    mask[body[mark]] = True
     return mask
-
 
 class TendonPlan:
     """Static per-tendon tables for the tendon row family (host validation, device lookup arrays)."""

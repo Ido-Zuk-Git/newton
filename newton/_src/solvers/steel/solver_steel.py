@@ -366,6 +366,8 @@ from .tendon import (
     invert_tendon_mass_factor_for_size,
     populate_tendon_rows_for_size,
     project_tendon_link_impulses_for_size,
+    allocate_tendon_free_root_velocity_limit_slots,
+    populate_tendon_free_root_velocity_limit_rows_for_size,
     spatial_tendon_body_mask,
 )
 
@@ -1286,6 +1288,9 @@ class _SteelModelPlan:
     response_dof_count: np.ndarray
     articulation_joint_end: np.ndarray
     loop_joint_articulation: np.ndarray
+    tendon_free_root_articulation: np.ndarray
+    """Single-joint FREE root articulations kept off the free-rigid path because an enforced spatial tendon moves
+    their body (see :func:`~.tendon.spatial_tendon_body_mask`); their velocity limits are dense rows."""
     world_count: int
 
     @classmethod
@@ -1305,6 +1310,7 @@ class _SteelModelPlan:
         articulation_world = np.zeros(articulation_count, dtype=np.int32)
         is_free_rigid = np.zeros(articulation_count, dtype=np.int32)
         free_rigid_body_indices = np.zeros(0, dtype=np.int32)
+        tendon_free_root = np.zeros(0, dtype=np.int64)
 
         model_articulation_world = np.zeros(articulation_count, dtype=np.int32)
         if articulation_count:
@@ -1330,8 +1336,6 @@ class _SteelModelPlan:
             body_articulation[joint_child[owned]] = joint_articulation[owned]
             closure = (joint_articulation < 0) & (joint_child >= 0)
             loop_joint_articulation[closure] = body_articulation[joint_child[closure]]
-            # A tendon's mass terms enter the articulation's mass matrix, which free rigid bodies bypass.
-            tendon_body = spatial_tendon_body_mask(model)
             first_joints = articulation_start[:articulation_count].astype(np.int64)
             # A loop joint appended after a later articulation's joints falls into that
             # articulation's range, so the tree is found by ownership, not by position.
@@ -1358,11 +1362,13 @@ class _SteelModelPlan:
             articulation_dof_count[:] = joint_qd_start[tree_ends] - joint_qd_start[first_joints]
             single = np.flatnonzero(tree_count == 1)
             single_joint = first_joints[single]
-            free_rigid = single[
-                (joint_type[single_joint] == int(JointType.FREE))
-                & (joint_parent[single_joint] == -1)
-                & ~tendon_body[joint_child[single_joint]]
-            ]
+            free_root = single[(joint_type[single_joint] == int(JointType.FREE)) & (joint_parent[single_joint] == -1)]
+            # A tendon's mass terms enter the articulation's mass matrix, which free rigid bodies bypass, so a free
+            # body moved by an enforced spatial tendon stays on the articulation path.
+            tendon_body = spatial_tendon_body_mask(model, body_articulation, articulation_dof_count)
+            tendon_carrier = tendon_body[joint_child[first_joints[free_root]]]
+            free_rigid = free_root[~tendon_carrier]
+            tendon_free_root = free_root[tendon_carrier]
             is_free_rigid[free_rigid] = 1
             free_rigid_body_indices = joint_child[first_joints[free_rigid]]
 
@@ -1390,6 +1396,10 @@ class _SteelModelPlan:
         free_bodies = np.asarray(free_rigid_body_indices, dtype=np.int32)
         response_free_rigid_body_indices = free_bodies[prescribed[free_articulations] == 0]
         world_count = max(int(model.world_count), 1)
+        tendon_free_root_articulation = np.asarray(tendon_free_root, dtype=np.int32)
+        tendon_free_root_articulation = tendon_free_root_articulation[
+            response_dof_count[tendon_free_root_articulation] > 0
+        ]
 
         arrays = (
             articulation_dof_count,
@@ -1401,6 +1411,7 @@ class _SteelModelPlan:
             response_dof_count,
             articulation_joint_end,
             loop_joint_articulation,
+            tendon_free_root_articulation,
         )
         for array in arrays:
             array.setflags(write=False)
@@ -6065,9 +6076,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._check_mimic_coupling_sources()
         if (
             flags & ModelFlags.BODY_PROPERTIES
-            and not self._has_rigid_body_velocity_limits
             and not np.isinf(self._velocity_limit_activation_fraction)
-            and self._free_rigid_bodies_have_velocity_limits()
+            and (
+                (not self._has_rigid_body_velocity_limits and self._free_rigid_bodies_have_velocity_limits())
+                or (
+                    not self._has_tendon_free_root_velocity_limits
+                    and self._tendon_free_root_count
+                    and self._bodies_have_velocity_limits(self._tendon_free_root_bodies.numpy())
+                )
+            )
         ):
             raise ValueError(_RIGID_BODY_VLIM_RECONSTRUCT_ERROR)
         if flags & ModelFlags.CONSTRAINT_PROPERTIES:
@@ -7825,11 +7842,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._cholesky_kernels_by_size[size] = _get_cholesky_kernel(size, device_arch, self._tile_threads)
 
     def _tendon_dense_rows_per_world(self) -> int:
-        """Most dense rows any world's tendons can take in one step (0 without tendon rows)."""
-        if not self._tendon.has_rows:
-            return 0
-        per_world = np.zeros(max(int(self._world_count), 1), dtype=np.int64)
-        np.add.at(per_world, self._tendon.world_np, self._tendon.reserve_np)
+        """Most dense rows any world's tendons, and the velocity limits of the free bodies they move, can take in one
+        step (0 without either)."""
+        per_world = self._tendon_free_root_limit_rows_per_world()
+        if self._tendon.has_rows:
+            np.add.at(per_world, self._tendon.world_np, self._tendon.reserve_np)
         return int(per_world.max())
 
     def _clear_tendon_armature_history(self, world_mask: "wp.array[wp.bool] | None") -> None:
@@ -9014,6 +9031,87 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
+    def _stage4_build_tendon_free_root_velocity_limit_rows(self, state_in: State, state_aug: State) -> None:
+        """Allocate and fill the velocity-limit rows of the free bodies tendons keep on the articulation path.
+
+        Each limited world axis of a body's COM linear or angular velocity gets a lower and an upper one-sided row,
+        like the free-body rows of :func:`allocate_rigid_velocity_limit_slots`, but in the generalized coordinates
+        of its articulation, so the tendon terms in ``H`` enter their response.
+        """
+        model = self.model
+        count = self._tendon_free_root_count
+        linear = self._rigid_body_max_linear_velocity
+        angular = self._rigid_body_max_angular_velocity
+
+        def launch(mode):
+            wp.launch(
+                allocate_tendon_free_root_velocity_limit_slots,
+                dim=count,
+                inputs=[
+                    self._tendon_free_root_bodies,
+                    self._tendon_free_root_arts,
+                    self._art_to_world,
+                    model.body_flags,
+                    linear,
+                    angular,
+                    model.articulation_start,
+                    model.joint_qd_start,
+                    self._articulation_origin,
+                    model.body_com,
+                    state_aug._joint_S_s,
+                    state_in.body_q,
+                    self._v_hat,
+                    self._velocity_limit_activation_fraction,
+                    self._articulation_constraint_max,
+                    self._constraint_art_active,
+                ],
+                outputs=[
+                    self._tendon_free_root_slot,
+                    self._tendon_free_root_sign,
+                    self._slot_counter,
+                    self._dense_first_rejected_slot,
+                    self._row_dropped_dense,
+                    mode,
+                    self._row_cursor,
+                ],
+                device=model.device,
+            )
+
+        self._reserve_rows(self._tendon_free_root_world_index, self._slot_counter, launch)
+        for size, members in self._tendon_free_root_by_size.items():
+            wp.launch(
+                populate_tendon_free_root_velocity_limit_rows_for_size,
+                dim=members.shape[0],
+                inputs=[
+                    members,
+                    self._tendon_free_root_bodies,
+                    self._tendon_free_root_arts,
+                    self._art_group_idx,
+                    self._art_to_world,
+                    self._articulation_dof_start,
+                    size,
+                    linear,
+                    angular,
+                    model.articulation_start,
+                    model.joint_qd_start,
+                    self._articulation_origin,
+                    model.body_com,
+                    state_aug._joint_S_s,
+                    state_in.body_q,
+                    self._tendon_free_root_slot,
+                    self._tendon_free_root_sign,
+                ],
+                outputs=[
+                    self._J_by_size[size],
+                    self._row_type,
+                    self._row_parent,
+                    self._row_mu,
+                    self._phi,
+                    self._target_velocity,
+                ],
+                device=model.device,
+            )
+
     def _stage4_bilateral_preelim(self) -> None:
         """Form and factor each bilateral block and correct the other rows' responses.
 
@@ -9755,8 +9853,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Nor do they add the compliant residual term, and they rebuild the diagonal that compliance replaces.
             and not self._contact_compliance
             and not self._sparse_mass_matrix_active
-            # Nor the tendon limit and friction-loss rows.
+            # Nor the tendon limit and friction-loss rows, or the velocity limits of the free bodies tendons move.
             and not self._tendon.has_rows
+            and not self._has_tendon_free_root_velocity_limits
         )
         plan = self._model_plan
         local_primary_articulation = np.full(self._world_count, -1, dtype=np.int32)
@@ -10474,6 +10573,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._max_free_rigid_bodies_per_world = 0
             self._free_root_anchor = None
             self._has_rigid_body_velocity_limits = False
+            self._init_tendon_free_roots(model)
             return
         if self._model_plan is None:
             raise RuntimeError("Steel model plan must be built before free-body classification")
@@ -10487,6 +10587,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._model_plan.response_free_rigid_body_indices, dtype=wp.int32, device=model.device
         )
         self._has_rigid_body_velocity_limits = self._free_rigid_bodies_have_velocity_limits()
+        self._init_tendon_free_roots(model)
         free_bodies = np.asarray(self._model_plan.response_free_rigid_body_indices, dtype=np.int64)
         if free_bodies.size:
             body_art = self._body_to_articulation.numpy()
@@ -10500,14 +10601,61 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _free_rigid_bodies_have_velocity_limits(self) -> bool:
         """Return whether a dynamic free rigid body has a finite positive linear or angular velocity limit (host read)."""
+        if not self._has_free_rigid_bodies:
+            return False
+        return self._bodies_have_velocity_limits(self._free_rigid_body_indices.numpy())
+
+    def _bodies_have_velocity_limits(self, bodies: np.ndarray) -> bool:
+        """Return whether a dynamic body of ``bodies`` has a finite positive rigid-body velocity limit (host read)."""
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
-        if not self._has_free_rigid_bodies or linear is None or angular is None:
+        if linear is None or angular is None or bodies.size == 0:
             return False
-        bodies = self._free_rigid_body_indices.numpy()
         bodies = bodies[(self.model.body_flags.numpy()[bodies] & int(BodyFlags.KINEMATIC)) == 0]
         limits = np.concatenate((linear.numpy()[bodies], angular.numpy()[bodies]))
         return bool(np.any(np.isfinite(limits) & (limits > 0.0)))
+
+    def _init_tendon_free_roots(self, model) -> None:
+        """Set up the velocity-limit rows of the free bodies an enforced spatial tendon keeps on the articulation path.
+
+        These bodies are not free rigid bodies (see :attr:`_SteelModelPlan.tendon_free_root_articulation`), so
+        ``steel:rigid_body_max_linear_velocity`` and ``steel:rigid_body_max_angular_velocity`` reach them as dense
+        rows of their articulation, two per limited world axis, under the same rules as the free-body rows: the
+        rows exist only when such a body has a finite positive limit at construction.
+        """
+        plan = self._model_plan
+        arts = plan.tendon_free_root_articulation if plan is not None else np.zeros(0, dtype=np.int32)
+        self._tendon_free_root_count = int(arts.size)
+        self._tendon_free_root_bodies = None
+        self._has_tendon_free_root_velocity_limits = False
+        self._tendon_free_root_slot = None
+        self._tendon_free_root_sign = None
+        self._tendon_free_root_by_size = {}
+        if not arts.size:
+            return
+        device = model.device
+        bodies = model.joint_child.numpy()[model.articulation_start.numpy()[arts]].astype(np.int32)
+        self._tendon_free_root_bodies = wp.array(bodies, dtype=wp.int32, device=device)
+        self._tendon_free_root_arts = wp.array(arts, dtype=wp.int32, device=device)
+        self._has_tendon_free_root_velocity_limits = self._bodies_have_velocity_limits(bodies)
+        if not self._has_tendon_free_root_velocity_limits:
+            return
+        # Lower/upper rows for the three linear and three angular world axes of each body.
+        self._tendon_free_root_slot = wp.full(12 * arts.size, -1, dtype=wp.int32, device=device)
+        self._tendon_free_root_sign = wp.zeros(12 * arts.size, dtype=wp.float32, device=device)
+        sizes = plan.response_dof_count[arts]
+        for size in np.unique(sizes):
+            self._tendon_free_root_by_size[int(size)] = wp.array(
+                np.flatnonzero(sizes == size).astype(np.int32), dtype=wp.int32, device=device
+            )
+
+    def _tendon_free_root_limit_rows_per_world(self) -> np.ndarray:
+        """Velocity-limit rows the tendon-carrying free bodies of each world can take in one step."""
+        per_world = np.zeros(max(int(self._world_count), 1), dtype=np.int64)
+        if self._has_tendon_free_root_velocity_limits:
+            arts = self._model_plan.tendon_free_root_articulation
+            np.add.at(per_world, self._model_plan.articulation_world[arts], 12)
+        return per_world
 
     def _refresh_free_root_anchors(self) -> None:
         """Gather each free rigid body's FREE-joint parent-anchor rotation, the frame of its ``joint_qd``."""
@@ -12302,6 +12450,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             or self._joint_friction_warp_kernels
             or self._mimic_count
             or self._tendon.has_rows
+            or self._has_tendon_free_root_velocity_limits
             # The propagation response solves loop closures as propagation rows, not internal rows.
             or (self._connect_count and self._articulated_contact_response == "immediate")
         )
@@ -12531,23 +12680,27 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _check_rigid_body_velocity_limit_slots(self) -> None:
         """Latch a device flag if a finite rigid-body velocity limit appears on a solver without limit slots."""
-        if (
-            not self._has_free_rigid_bodies
-            or self._has_rigid_body_velocity_limits
-            or np.isinf(self._velocity_limit_activation_fraction)
-        ):
+        if np.isinf(self._velocity_limit_activation_fraction):
+            return
+        unslotted = []
+        if self._has_free_rigid_bodies and not self._has_rigid_body_velocity_limits:
+            unslotted.append(self._free_rigid_body_indices)
+        if self._tendon_free_root_count and not self._has_tendon_free_root_velocity_limits:
+            unslotted.append(self._tendon_free_root_bodies)
+        if not unslotted:
             return
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
         if linear is None or angular is None:
             return
-        wp.launch(
-            _flag_unnotified_rigid_body_velocity_limits,
-            dim=self._free_rigid_body_count,
-            inputs=[self._free_rigid_body_indices, self.model.body_flags, linear, angular],
-            outputs=[self._unnotified_rigid_body_velocity_limit],
-            device=self.model.device,
-        )
+        for bodies in unslotted:
+            wp.launch(
+                _flag_unnotified_rigid_body_velocity_limits,
+                dim=bodies.shape[0],
+                inputs=[bodies, self.model.body_flags, linear, angular],
+                outputs=[self._unnotified_rigid_body_velocity_limit],
+                device=self.model.device,
+            )
 
     def _advance(
         self,
@@ -16187,6 +16340,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_world_index = None
         self._tendon_world_index = None
         self._rigid_velocity_limit_world_index = None
+        self._tendon_free_root_world_index = None
         if self._art_to_world is None:
             return
 
@@ -16212,6 +16366,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 np.where(body_art >= 0, art_world[np.maximum(body_art, 0)], -1)
             )
             cursor_size = max(cursor_size, self._free_rigid_body_count)
+        if self._has_tendon_free_root_velocity_limits:
+            arts = self._model_plan.tendon_free_root_articulation
+            self._tendon_free_root_world_index = world_index(art_world[arts])
+            cursor_size = max(cursor_size, self._tendon_free_root_count)
         self._row_cursor = wp.zeros(cursor_size, dtype=wp.int32, device=device)
 
         sort_capacity = 2 * self._max_contacts_alloc
@@ -16494,6 +16652,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._stage4_build_bilateral_rows(state_in, state_aug)
         if self._tendon.has_rows:
             self._stage4_build_tendon_rows(state_in, state_aug, dt)
+        if self._has_tendon_free_root_velocity_limits:
+            self._stage4_build_tendon_free_root_velocity_limit_rows(state_in, state_aug)
 
         # Disabled joint limits create no rows (and use no capacity), as in the reference solver.
         limit_sizes = self._joint_limit_sizes if self._enable_joint_limits else frozenset()

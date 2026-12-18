@@ -64,9 +64,12 @@ class _Run:
         gravity=-G,
         contacts=False,
         mjcf_kwargs=None,
+        body_attributes=None,
         **solver_kwargs,
     ):
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, gravity))
+        if body_attributes:
+            SolverSteel.register_custom_attributes(builder)
         parent = -1
         if parent_body:
             parent = builder.add_link(mass=0.0)
@@ -82,6 +85,14 @@ class _Run:
                 target[first : first + np.size(value)] = value
         self.model.joint_q.assign(joint_q)
         self.model.joint_qd.assign(joint_qd)
+        # ``body_attributes`` maps a ``steel:`` body attribute name to {body label suffix: value}.
+        body_labels = list(self.model.body_label)
+        for name, values in (body_attributes or {}).items():
+            attribute = getattr(self.model.steel, name)
+            data = attribute.numpy()
+            for body, value in values.items():
+                data[next(i for i, label in enumerate(body_labels) if label.endswith(body))] = value
+            attribute.assign(data)
         if solve_mode == "colored":
             solver_kwargs.setdefault("articulated_contact_response", "propagation")
         with warnings.catch_warnings():
@@ -1209,6 +1220,58 @@ def test_tendon_armature_reaches_free_body_contacts(test, device):
                 test.assertAlmostEqual(run.qd("ball"), speed, delta=1.0e-3)
 
 
+def _thrown_bodies_mjcf(tendon):
+    bodies = "".join(
+        f'<body name="{name}" pos="{x} 0 0"><freejoint name="{name}"/><geom type="sphere" size="0.05" mass="1"/>'
+        f'<site name="{name}_s" pos="0 0 0"/></body>'
+        for name, x in (("b1", 0.0), ("b2", 0.0 if tendon == "world" else 1.0))
+        if name == "b1" or tendon != "world"
+    )
+    path = '<site site="anchor"/><site site="b1_s"/>' if tendon == "world" else '<site site="b1_s"/><site site="b2_s"/>'
+    return f"""<mujoco>{_NO_GRAVITY}<worldbody><site name="anchor" pos="2 0 0"/>{bodies}</worldbody>
+      <tendon><spatial>{path}</spatial></tendon></mujoco>"""
+
+
+def test_tendon_carrying_free_bodies_keep_their_velocity_limits(test, device):
+    """``steel:rigid_body_max_linear_velocity`` and ``..._angular_velocity`` hold on free bodies that carry tendons.
+
+    A spatial tendon to a world site keeps its free body on the articulation path, where the limits are dense rows;
+    a tendon between two free bodies is ignored and leaves both on the free-body path. Thrown at 4 m/s and 3 rad/s
+    with limits of 0.5 m/s and 1 rad/s, every body moves at its limits after the first step. A finite limit on a
+    solver built without one still asks for reconstruction.
+    """
+    # Zero angular damping keeps the spin at its limit exactly.
+    limits = {
+        "rigid_body_max_linear_velocity": 0.5,
+        "rigid_body_max_angular_velocity": 1.0,
+        "rigid_body_angular_damping": 0.0,
+    }
+    for tendon in ("world", "two_bodies"):
+        mjcf = _thrown_bodies_mjcf(tendon)
+        names = ("b1",) if tendon == "world" else ("b1", "b2")
+        attributes = {key: dict.fromkeys(names, value) for key, value in limits.items()}
+        for mode, options in (("serial", {}), ("serial", _PROPAGATION), ("colored", _PROPAGATION)):
+            with test.subTest(tendon=tendon, solve_mode=mode, **options), warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=".*cross-articulation", category=newton.NewtonWarning)
+                run = _Run(
+                    mjcf, device, solve_mode=mode, gravity=0.0, body_attributes=attributes,
+                    qd=dict.fromkeys(names, (4.0, 0.0, 0.0, 0.0, 0.0, 3.0)), iterations=8, **options,
+                )  # fmt: skip
+                run.step(2.0e-3, 3)
+                for name in names:
+                    test.assertAlmostEqual(run.qd(name, 0), 0.5, delta=1.0e-4)
+                    test.assertAlmostEqual(run.qd(name, 5), 1.0, delta=1.0e-4)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*cross-articulation", category=newton.NewtonWarning)
+        run = _Run(
+            _thrown_bodies_mjcf("world"), device, gravity=0.0,
+            body_attributes={"rigid_body_max_linear_velocity": {"b1": float("inf")}},
+        )  # fmt: skip
+    run.model.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    with test.assertRaisesRegex(ValueError, "reconstruct"):
+        run.solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+
+
 def test_tendon_actuated_gripper_holds_a_box_under_propagation(test, device):
     """A tendon position actuator's grip force reaches the contacts of the propagation response in full.
 
@@ -1380,6 +1443,7 @@ for _name in (
     "test_tendon_armature_reaches_propagation_contacts",
     "test_tendon_single_joint_armature_converges_in_one_propagation_iteration",
     "test_tendon_armature_reaches_free_body_contacts",
+    "test_tendon_carrying_free_bodies_keep_their_velocity_limits",
     "test_tendon_actuated_gripper_holds_a_box_under_propagation",
     "test_tendon_mass_terms_reach_same_articulation_propagation_rows",
     "test_tendon_propagation_response_follows_a_stale_mass_matrix",
