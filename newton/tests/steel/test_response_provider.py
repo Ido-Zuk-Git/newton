@@ -3,6 +3,7 @@
 
 """Synthetic response providers for generalized velocities."""
 
+import inspect
 import unittest
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.provider_response import ProviderPropagation
 from newton.solvers import SolverSteel
 
@@ -33,6 +35,8 @@ class _Impulse:
 
 class TestResponseProvider(unittest.TestCase):
     def test_free_and_slider(self):
+        self.assertNotIn("_response_provider", inspect.signature(SolverSteel.__init__).parameters)
+        self.assertNotIn("response_provider", inspect.signature(SolverSteel.__init__).parameters)
         for slider in (False, True):
             with self.subTest(slider=slider):
                 builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -45,7 +49,8 @@ class TestResponseProvider(unittest.TestCase):
                 builder.add_shape_sphere(body, radius=0.1)
                 model = builder.finalize(device=wp.get_device())
                 provider = _Impulse(model)
-                solver = SolverSteel(model, _response_provider=provider)
+                with kernel_overrides({"response_provider": provider}):
+                    solver = SolverSteel(model)
                 state, out = model.state(), model.state()
                 solver.step(state, out, None, None, 0.01)
                 self.assertEqual(provider.calls, ["prepare", "finish"])
@@ -78,7 +83,8 @@ class TestResponseProvider(unittest.TestCase):
         provider = Coupled(model)
         L = np.array([[2, 0], [1, 1]], dtype=np.float32)
         provider.factor = wp.array(L[None], device=model.device)
-        solver = SolverSteel(model, _response_provider=provider, enable_joint_velocity_limits=True)
+        with kernel_overrides({"response_provider": provider}):
+            solver = SolverSteel(model, enable_joint_velocity_limits=True)
         state, out = model.state(), model.state()
         solver.step(state, out, None, None, 0.01)
         # H^-1 e_x = (0.5, -0.5). Limiting x transfers velocity to y.
@@ -99,8 +105,11 @@ class TestResponseProvider(unittest.TestCase):
             builder.add_shape_sphere(builder.add_body(is_kinematic=prescribed), radius=0.1)
         model = builder.finalize(device=wp.get_device())
         SolverSteel(model)
-        with self.assertRaisesRegex(ValueError, "kinematic DOFs"):
-            SolverSteel(model, _response_provider=_Impulse(model))
+        with (
+            self.assertRaisesRegex(ValueError, "kinematic DOFs"),
+            kernel_overrides({"response_provider": _Impulse(model)}),
+        ):
+            SolverSteel(model)
 
     def test_incompatible_passes(self):
         b = newton.ModelBuilder()
@@ -113,8 +122,68 @@ class TestResponseProvider(unittest.TestCase):
             {"enable_bilateral_preelimination": True},
             {"enable_sleeping": True},
         ):
-            with self.subTest(settings=settings), self.assertRaises(ValueError):
-                SolverSteel(model, _response_provider=_Impulse(model), **settings)
+            with (
+                self.subTest(settings=settings),
+                self.assertRaises(ValueError),
+                kernel_overrides({"response_provider": _Impulse(model)}),
+            ):
+                SolverSteel(model, **settings)
+
+    def test_provider_mark_awake(self):
+        class SleepProvider:
+            def __init__(self, veto):
+                self.veto = veto
+                self.calls = 0
+                self.saw_dirty = False
+
+            def prepare(self, *args):
+                pass
+
+            def finish(self, *args):
+                pass
+
+            def mark_awake(self, solver, mask):
+                self.calls += 1
+                if np.any(mask.numpy()):
+                    self.saw_dirty = True
+                if self.veto:
+                    mask.fill_(1)
+
+        configs = [{}]
+        if wp.is_cuda_available():
+            configs.append({"articulated_contact_response": "propagation", "solve_mode": "colored"})
+        for cfg in configs:
+            for veto in (False, True):
+                with self.subTest(cfg=cfg, veto=veto):
+                    builder = newton.ModelBuilder()
+                    builder.add_ground_plane()
+                    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+                    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+                    device = "cuda:0" if cfg else wp.get_device()
+                    model = builder.finalize(device=device)
+                    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+                    provider = SleepProvider(veto)
+                    with kernel_overrides({"response_provider": provider}):
+                        solver = SolverSteel(
+                            model,
+                            enable_sleeping=True,
+                            sleep_quiet_time=0.05,
+                            iterations=16,
+                            friction_anchor_beta=0.0,
+                            **cfg,
+                        )
+                    observables = solver.observables({SolverSteel.ObservableKind.BODY_AWAKE})
+                    states = [model.state(), model.state()]
+                    control = model.control()
+                    contacts = pipeline.contacts()
+                    for _ in range(120):
+                        states[0].clear_forces()
+                        pipeline.collide(states[0], contacts)
+                        solver.step(states[0], states[1], control, contacts, 0.005, observables=observables)
+                        states.reverse()
+                    self.assertEqual(provider.calls, 120)
+                    self.assertFalse(provider.saw_dirty)
+                    np.testing.assert_array_equal(observables.body_awake.numpy(), [veto])
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA propagation")
     def test_provider_impulse_across_branches(self):
@@ -140,14 +209,14 @@ class TestResponseProvider(unittest.TestCase):
                 p = Coupled(model)
                 p.velocity.assign(np.array([0, -0.25], dtype=np.float32))
                 p.factor = wp.array(np.array([[[2, 0], [1, 1]]], dtype=np.float32), device=model.device)
-                solver = SolverSteel(
-                    model,
-                    _response_provider=p,
-                    articulated_contact_response="propagation",
-                    solve_mode=mode,
-                    iterations=12,
-                    nesterov_momentum=False,
-                )
+                with kernel_overrides({"response_provider": p}):
+                    solver = SolverSteel(
+                        model,
+                        articulated_contact_response="propagation",
+                        solve_mode=mode,
+                        iterations=12,
+                        nesterov_momentum=False,
+                    )
                 a, out = model.state(), model.state()
                 newton.eval_fk(model, a.joint_q, a.joint_qd, a)
                 pipe = newton.CollisionPipeline(model)
@@ -170,13 +239,13 @@ class TestResponseProvider(unittest.TestCase):
                 pass
 
         model, expected = _build("cuda:0", "free_box")
-        solver, state = _settle(
-            model,
-            30,
-            24,
-            _response_provider=Identity(),
-            propagation_same_articulation_rows=False,
-            nesterov_momentum=False,
-        )
+        with kernel_overrides({"response_provider": Identity()}):
+            solver, state = _settle(
+                model,
+                30,
+                24,
+                propagation_same_articulation_rows=False,
+                nesterov_momentum=False,
+            )
         self.assertEqual(_blocks(solver, "propagation"), expected)
         self.assertTrue(np.isfinite(state.body_q.numpy()).all())

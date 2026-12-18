@@ -38,8 +38,10 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     velocity), ``rod_tree_kernel`` and ``rod_tree_factor``/``rod_tree_response``/``rod_tree_propagate``
     (``False`` keeps rod trees on the generic multi-DOF tree kernels), ``rod_serial_immediate`` (``False``
     colors the immediate response of rod worlds in ``solve_mode="colored"``), ``propagation_serial_units``
-    (``False`` keeps the serial propagation sweep on its row-at-a-time kernel) and the ``colored_*`` sweep
-    variants.
+    (``False`` keeps the serial propagation sweep on its row-at-a-time kernel), ``response_provider``
+    (internal construction-time velocity-solve extension point tracking the solver version; see
+    ``provider_response.py`` for the full ``prepare`` / ``finish`` / ``mark_awake`` contract) and the
+    ``colored_*`` sweep variants.
 
     ``closure_direct_factor="sparse"`` replaces the serial sweep over loop-closure rows by the
     experimental sparse direct solve (see ``closure_direct_sparse.py``), tuned by

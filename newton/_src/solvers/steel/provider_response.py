@@ -6,6 +6,23 @@
 A provider can introduce couplings across branches. The original articulated
 tree recursion no longer factors that operator. Project only row-bearing bodies,
 then apply the accumulated body impulses once per sweep in joint order.
+
+Provider contract (installed at construction via ``kernel_overrides({"response_provider": provider})``;
+internal extension point with a version-specific ABI and no cross-version compatibility guarantee):
+
+- ``prepare(solver, state_in, state_aug, control, contacts, dt)`` may update the free velocity and
+  matching response factors in place before constraint assembly. Only the lower triangles of
+  ``solver._L_by_size`` (positive Cholesky factors) and ``solver._v_hat`` may be modified.
+- ``finish(solver, state_in, state_aug, control, contacts, dt)`` receives the same arguments after
+  the velocity solve and before integration, and may read ``solver._v_out``.
+- All other solver, state and augmented arrays are borrowed, read-only and valid only during the call.
+- Requires fresh dense factors and no kinematic DOFs, loop closures, pre-elimination or subsequent
+  velocity passes.
+- For sleeping, implement ``mark_awake(solver, mask)`` to flag every articulation with an incoming
+  load in a cleared ``int32`` array before island selection.
+- Propagation projects the new factor to body space instead of using tree inertia.
+- The provider owns its buffers, must support the selected solver configuration, and must enqueue
+  capture-safe operations on the current stream during graph capture.
 """
 
 import warp as wp
