@@ -1025,6 +1025,15 @@ What is modeled:
 - **Contacts.** Contacts respond through these mass-matrix terms under both of Steel's contact
   responses. The propagation response applies the link impulses of such articulations with the
   inverse of the dense mass matrix, because the terms couple DOFs across the kinematic tree.
+- **Free bodies.** A free body that carries a site or geom of a spatial tendon is simulated as
+  an articulation, so the tendon's terms reach its contacts. Its
+  ``steel:rigid_body_max_linear_velocity`` and ``steel:rigid_body_max_angular_velocity`` limits
+  become rows of that articulation, with the rules of the free-body rows. A tendon Steel ignores
+  leaves its bodies free.
+- **Solver options.** ``mass_solve="articulated_body"`` keeps articulations with tendon mass terms
+  on the dense factor. ``closure_direct_factor="sparse"`` assembles its own mass matrix, so it
+  refuses tendon mass terms on its looped mechanism, and tendon limit and friction-loss rows on it
+  unless ``closure_direct_contacts="sweep"``, which sweeps them with the other rows.
 
 Differences from :class:`~newton.solvers.SolverMuJoCo`:
 
@@ -1044,13 +1053,17 @@ After ``notify_model_changed`` with :attr:`~newton.ModelFlags.TENDON_PROPERTIES`
 :attr:`~newton.ModelFlags.ACTUATOR_PROPERTIES` Steel re-derives its tendon tables, including a
 stiffness, damping, armature or actuator switched on from zero. A friction-loss row or mass
 term keeps its slot when its value returns to zero. Spring rest lengths also follow
-:attr:`~newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`. With an automatic ``springlength``
-on a tendon with stiffness, or a ``dampratio`` actuator, joint notifications read the model on
-the host, so issue them outside CUDA graph capture. Three edits raise
+:attr:`~newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`. Tendon and actuator notifications read
+the model on the host, and so do joint notifications with an automatic ``springlength`` on a
+tendon with stiffness or with a ``dampratio`` actuator; issued during CUDA graph capture they raise
+a :class:`RuntimeError` that names the cause, before changing anything. A graph captured while a
+stiffness, damping, armature or actuator was zero does not run that term: after switching it on
+from zero, capture again. A change between nonzero values needs no new capture. Three edits raise
 :class:`NotImplementedError` and need a new solver: one that adds or removes limit or
 friction-loss rows; a limit range moved across twice its activation gap, which changes the rows
-it reserves; and mass terms added to an articulation whose mass matrix is diagonal or
-sparse-factored. On CUDA that last case includes an articulation with a single DOF.
+it reserves; and mass terms added to an articulation whose mass matrix is diagonal,
+sparse-factored, solved by articulated-body passes or replaced by the sparse direct closure
+factor. On CUDA that case includes an articulation with a single DOF.
 
 .. _mujoco-flexes:
 

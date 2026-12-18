@@ -6011,13 +6011,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         Tendon and actuator changes re-derive the MuJoCo-style tendon tables: which tendons have mass
         terms, the spring rest bands, the ``dampratio`` gains and the control and force-limit flags, and
         request a mass-matrix refresh. Joint DOF and reference-pose changes re-read the joint references in
-        fixed tendon lengths. Joint, joint DOF, DOF inertial, reference-pose and body inertial changes resolve
-        the ``dampratio`` gains of tendon position actuators again, from the new reflected inertia. A friction-loss row or mass term once present keeps its slot when its value returns
-        to zero. A tendon or actuator change that would add or remove tendon rows (a limit switched on or off,
-        friction loss on a tendon without a friction row), or add tendon mass terms to an articulation size
-        whose mass matrix is diagonal or sparse-factored, raises :class:`NotImplementedError`; reconstruct the
-        solver instead. Tendon and actuator notifications read the model on the host and replace the tendon
-        tables, so issue them outside CUDA graph capture and recapture afterwards.
+        fixed tendon lengths and resolve automatic ``springlength`` rest lengths again. Joint, joint DOF, DOF
+        inertial, reference-pose and body inertial changes resolve the ``dampratio`` gains of tendon position
+        actuators again, from the new reflected inertia. A friction-loss row or mass term once present keeps its
+        slot when its value returns to zero. A tendon or actuator change that would add or remove tendon rows (a
+        limit switched on or off, friction loss on a tendon without a friction row), or add tendon mass terms to
+        an articulation size whose mass matrix is diagonal, sparse-factored, solved by articulated-body passes or
+        replaced by the sparse direct closure factor, raises :class:`NotImplementedError`; reconstruct the solver
+        instead. Tendon and actuator notifications, and the ``springlength`` and ``dampratio`` refreshes above,
+        read the model on the host: under CUDA graph capture they raise :class:`RuntimeError` before changing
+        anything, so issue them outside capture and capture again afterwards. A graph captured while a tendon
+        stiffness, damping, armature or actuator was zero replays without that term, so switching one on from
+        zero also needs a new capture; changes between nonzero values reach a captured graph.
 
         With ``nesterov_momentum``, an eager joint, joint DOF, DOF inertial, body, body inertial or constraint
         notification compares the mimic row coupling's inputs that those flags cover on the device, in every world
