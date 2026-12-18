@@ -10693,7 +10693,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         patch_vmm_next_step_ok = self._virtual_memory_growth == "sync" or (
             not self._contact_compliance
             and not self._adhesion_enabled
-            and not (self._articulated_contact_response == "immediate" and self._solve_mode == "colored")
             and not (self._contact_torsion_enabled and not self._contact_torsion_device)
         )
         patch_vmm = bool(

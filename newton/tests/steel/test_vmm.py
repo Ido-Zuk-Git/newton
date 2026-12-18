@@ -3053,6 +3053,393 @@ class TestSolverSteelVmm(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             created[0].fill_resident_byte(0)
 
+    def test_vmm_colored_immediate_and_rod_patch_vmm_lifecycle_and_parity(self) -> None:
+        """Immediate-coloring and colored-rod routes activate patch VMM and match dense bitwise across empty, growth, and capture."""
+        # Case 1: Colored immediate (free boxes, _immediate_colors active, _immediate_block inactive).
+        tmpl_box = newton.ModelBuilder()
+        for k in range(10):
+            b = tmpl_box.add_body(xform=wp.transform((0.35 * k, 0.0, 0.05), wp.quat_identity()))
+            tmpl_box.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+        tmpl_box.add_ground_plane()
+        b_box = newton.ModelBuilder()
+        b_box.replicate(tmpl_box, copy_count=2048, spacing=(4.0, 1.0, 0.0))
+        m_box = b_box.finalize(device=self.device)
+        m_box.rigid_contact_max = 393216
+
+        # Case 2: Colored rod (2 Cosserat rods/world, _immediate_colors AND _immediate_block active).
+        tmpl_rod = newton.ModelBuilder()
+        for y in (-0.25, 0.25):
+            rod = newton.Rod.create_straight(
+                start=(-0.3, y, 0.025), direction=(1.0, 0.0, 0.0), length=0.6, segment_count=8, radius=0.015
+            )
+            tmpl_rod.add_rod(rod=rod, bend_stiffness=2.0, twist_stiffness=1.0)
+        tmpl_rod.add_ground_plane()
+        b_rod = newton.ModelBuilder()
+        b_rod.replicate(tmpl_rod, copy_count=1280, spacing=(1.2, 1.2, 0.0))
+        m_rod = b_rod.finalize(device=self.device)
+        m_rod.rigid_contact_max = 393216
+
+        for label, model, expect_block in (
+            ("colored_imm", m_box, False),
+            ("colored_rod", m_rod, True),
+        ):
+            with self.subTest(scene=label):
+                pipe = newton.CollisionPipeline(
+                    model,
+                    include_static_kinematic_pairs=False,
+                    rigid_contact_max=393216,
+                    deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                )
+                contacts = pipe.contacts()
+                common = {
+                    "solve_mode": "colored",
+                    "articulation_constraint_max": 256,
+                    "free_body_constraint_max": 128,
+                    "friction_anchor_beta": 0.2,
+                    "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+                    "warn_constraint_overflow": False,
+                }
+                dense = SolverSteel(model, **common)
+                vmm = _make_vmm_solver(
+                    model,
+                    **common,
+                    virtual_memory_buffers=True,
+                    virtual_memory_growth="auto",
+                    virtual_memory_min_worlds=0,
+                    virtual_memory_patch_min_worlds=0,
+                    virtual_memory_initial_rows=16,
+                    virtual_memory_row_block=32,
+                )
+                try:
+                    self.assertIsNotNone(vmm._immediate_colors)
+                    if expect_block:
+                        self.assertIsNotNone(vmm._immediate_block)
+                    else:
+                        self.assertIsNone(vmm._immediate_block)
+                    st0 = vmm.virtual_memory_stats()
+                    self.assertTrue(st0["patch_vmm_enabled"])
+                    self.assertEqual(st0["patch_active_capacity"], 65536)
+
+                    # 1. Empty contacts step matches dense bitwise (raw bytes + finite).
+                    sd0, sd1, cd = model.state(), model.state(), model.control()
+                    sv0, sv1, cv = model.state(), model.state(), model.control()
+                    newton.eval_fk(model, sd0.joint_q, sd0.joint_qd, sd0)
+                    newton.eval_fk(model, sv0.joint_q, sv0.joint_qd, sv0)
+                    contacts.clear()
+                    dense.step(sd0, sd1, cd, contacts, 1.0 / 240.0)
+                    vmm.step(sv0, sv1, cv, contacts, 1.0 / 240.0)
+                    wp.synchronize()
+                    self.assertTrue(np.all(np.isfinite(sv1.body_q.numpy())))
+                    self.assertTrue(np.all(np.isfinite(sv1.body_qd.numpy())))
+                    np.testing.assert_array_equal(
+                        sv1.body_q.numpy().view(np.uint32), sd1.body_q.numpy().view(np.uint32)
+                    )
+                    np.testing.assert_array_equal(
+                        sv1.body_qd.numpy().view(np.uint32), sd1.body_qd.numpy().view(np.uint32)
+                    )
+
+                    # 2. Eager growth past 65,536 contacts matches dense bitwise.
+                    sd0, sd1 = sd1, sd0
+                    sv0, sv1 = sv1, sv0
+                    for _ in range(3):
+                        pipe.collide(sd0, contacts)
+                        dense.step(sd0, sd1, cd, contacts, 1.0 / 240.0)
+                        pipe.collide(sv0, contacts)
+                        vmm.step(sv0, sv1, cv, contacts, 1.0 / 240.0)
+                        sd0, sd1 = sd1, sd0
+                        sv0, sv1 = sv1, sv0
+                    wp.synchronize()
+                    self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 65536)
+                    self.assertGreater(vmm.virtual_memory_stats()["patch_active_capacity"], 65536)
+                    self.assertFalse(vmm.virtual_memory_stats()["sticky_overflow_patch"])
+                    self.assertTrue(np.all(np.isfinite(sv0.body_q.numpy())))
+                    self.assertTrue(np.all(np.isfinite(sv0.body_qd.numpy())))
+                    np.testing.assert_array_equal(
+                        sv0.body_q.numpy().view(np.uint32), sd0.body_q.numpy().view(np.uint32)
+                    )
+                    np.testing.assert_array_equal(
+                        sv0.body_qd.numpy().view(np.uint32), sd0.body_qd.numpy().view(np.uint32)
+                    )
+
+                    # 3. Captured replay after prepare_for_capture matches dense bitwise.
+                    vmm.prepare_for_capture(margin_factor=1.5)
+                    with wp.ScopedCapture(device=self.device) as cap_d:
+                        pipe.collide(sd0, contacts)
+                        dense.step(sd0, sd1, cd, contacts, 1.0 / 240.0)
+                    with wp.ScopedCapture(device=self.device) as cap_v:
+                        pipe.collide(sv0, contacts)
+                        vmm.step(sv0, sv1, cv, contacts, 1.0 / 240.0)
+                    wp.capture_launch(cap_d.graph)
+                    wp.capture_launch(cap_v.graph)
+                    wp.synchronize()
+                    del cap_d, cap_v
+                    self.assertFalse(vmm.virtual_memory_stats()["sticky_overflow_patch"])
+                    self.assertTrue(np.all(np.isfinite(sv1.body_q.numpy())))
+                    self.assertTrue(np.all(np.isfinite(sv1.body_qd.numpy())))
+                    np.testing.assert_array_equal(
+                        sv1.body_q.numpy().view(np.uint32), sd1.body_q.numpy().view(np.uint32)
+                    )
+                    np.testing.assert_array_equal(
+                        sv1.body_qd.numpy().view(np.uint32), sd1.body_qd.numpy().view(np.uint32)
+                    )
+                finally:
+                    vmm.close()
+
+        # 4. Partial VMM Contacts (active_cap < rigid_contact_max, active_cap > patch prefix) + fixed-mapping capture.
+        pipe_vc = newton.CollisionPipeline(
+            m_rod,
+            include_static_kinematic_pairs=False,
+            rigid_contact_max=393216,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            virtual_memory_contacts=True,
+        )
+        c_vc = pipe_vc.contacts()
+        vmm_vc = _make_vmm_solver(
+            m_rod,
+            solve_mode="colored",
+            articulation_constraint_max=256,
+            free_body_constraint_max=128,
+            friction_anchor_beta=0.2,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_min_worlds=0,
+            virtual_memory_patch_min_worlds=0,
+            virtual_memory_initial_rows=16,
+            virtual_memory_row_block=32,
+        )
+        try:
+            self.assertTrue(c_vc.vmm_enabled)
+            pipe_vc.ensure_virtual_memory_contacts(c_vc, 131072)
+            self.assertEqual(c_vc.rigid_contact_active_capacity, 131072)
+            self.assertLess(c_vc.rigid_contact_active_capacity, c_vc.rigid_contact_max)
+            self.assertGreater(
+                c_vc.rigid_contact_active_capacity, vmm_vc.virtual_memory_stats()["patch_active_capacity"]
+            )
+            s0, s1, ctrl = m_rod.state(), m_rod.state(), m_rod.control()
+            newton.eval_fk(m_rod, s0.joint_q, s0.joint_qd, s0)
+            pipe_vc.collide(s0, c_vc)
+            self.assertGreater(int(c_vc.rigid_contact_count.numpy()[0]), 65536)
+            vmm_vc.step(s0, s1, ctrl, c_vc, 1.0 / 240.0)
+            wp.synchronize()
+            self.assertGreater(vmm_vc.virtual_memory_stats()["patch_active_capacity"], 65536)
+            vmm_vc.prepare_for_capture(margin_factor=1.5)
+            with wp.ScopedCapture(device=self.device) as cap_vc:
+                pipe_vc.collide(s1, c_vc)
+                vmm_vc.step(s1, s0, ctrl, c_vc, 1.0 / 240.0)
+            wp.capture_launch(cap_vc.graph)
+            wp.synchronize()
+            del cap_vc
+            self.assertFalse(c_vc.virtual_memory_saturated())
+            self.assertFalse(vmm_vc.virtual_memory_stats()["sticky_overflow_patch"])
+            self.assertTrue(np.all(np.isfinite(s0.body_q.numpy())))
+        finally:
+            vmm_vc.close()
+            c_vc.close()
+            pipe_vc.close()
+
+    def test_vmm_colored_immediate_and_rod_clamped_stale_tail_and_recovery(self) -> None:
+        """Clamped colored-immediate and colored-rod steps dispatch effective count, ignore stale tail metadata, and recover."""
+        tmpl_box = newton.ModelBuilder()
+        for k in range(10):
+            b = tmpl_box.add_body(xform=wp.transform((0.35 * k, 0.0, 0.05), wp.quat_identity()))
+            tmpl_box.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+        tmpl_box.add_ground_plane()
+        b_box = newton.ModelBuilder()
+        b_box.replicate(tmpl_box, copy_count=2048, spacing=(4.0, 1.0, 0.0))
+        m_box = b_box.finalize(device=self.device)
+        m_box.rigid_contact_max = 393216
+
+        tmpl_rod = newton.ModelBuilder()
+        for y in (-0.25, 0.25):
+            rod = newton.Rod.create_straight(
+                start=(-0.3, y, 0.025), direction=(1.0, 0.0, 0.0), length=0.6, segment_count=8, radius=0.015
+            )
+            tmpl_rod.add_rod(rod=rod, bend_stiffness=2.0, twist_stiffness=1.0)
+        tmpl_rod.add_ground_plane()
+        b_rod = newton.ModelBuilder()
+        b_rod.replicate(tmpl_rod, copy_count=1280, spacing=(1.2, 1.2, 0.0))
+        m_rod = b_rod.finalize(device=self.device)
+        m_rod.rigid_contact_max = 393216
+
+        for label, model, expect_block in (
+            ("colored_imm", m_box, False),
+            ("colored_rod", m_rod, True),
+        ):
+            for det_mode in (wp.DeterministicMode.RUN_TO_RUN, wp.DeterministicMode.NOT_GUARANTEED):
+                with self.subTest(scene=label, deterministic=det_mode):
+                    pipe = newton.CollisionPipeline(
+                        model,
+                        include_static_kinematic_pairs=False,
+                        rigid_contact_max=393216,
+                        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                    )
+                    contacts = pipe.contacts()
+                    common = {
+                        "solve_mode": "colored",
+                        "articulation_constraint_max": 256,
+                        "free_body_constraint_max": 128,
+                        "friction_anchor_beta": 0.2,
+                        "deterministic": det_mode,
+                        "warn_constraint_overflow": False,
+                    }
+                    vmm_clean = _make_vmm_solver(
+                        model,
+                        **common,
+                        virtual_memory_buffers=True,
+                        virtual_memory_growth="next_step",
+                        virtual_memory_min_worlds=0,
+                        virtual_memory_patch_min_worlds=0,
+                        virtual_memory_initial_rows=16,
+                        virtual_memory_row_block=32,
+                    )
+                    vmm_dirty = _make_vmm_solver(
+                        model,
+                        **common,
+                        virtual_memory_buffers=True,
+                        virtual_memory_growth="next_step",
+                        virtual_memory_min_worlds=0,
+                        virtual_memory_patch_min_worlds=0,
+                        virtual_memory_initial_rows=16,
+                        virtual_memory_row_block=32,
+                    )
+                    try:
+                        if expect_block:
+                            self.assertIsNotNone(vmm_dirty._immediate_block)
+                        s_init = model.state()
+                        newton.eval_fk(model, s_init.joint_q, s_init.joint_qd, s_init)
+                        pipe.collide(s_init, contacts)
+                        n_contacts = int(contacts.rigid_contact_count.numpy()[0])
+                        self.assertGreater(n_contacts, 65536)
+
+                        # Seed explicit clean -1 sentinels on vmm_clean and distinct plausible dirty entries
+                        # (free row for boxes, dense row for rods) above the 65,536 prefix on vmm_dirty.
+                        for s_obj, is_dirty in ((vmm_clean, False), (vmm_dirty, True)):
+                            slot_arr = s_obj._contact_slot.numpy()
+                            path_arr = s_obj._contact_path.numpy()
+                            world_arr = s_obj._contact_world.numpy()
+                            needed_arr = s_obj._contact_slots_needed.numpy()
+                            art_a_arr = s_obj._contact_art_a.numpy()
+                            art_b_arr = s_obj._contact_art_b.numpy()
+                            if is_dirty:
+                                slot_arr[65536:n_contacts] = 0
+                                path_arr[65536:n_contacts] = 0 if expect_block else 1
+                                world_arr[65536:n_contacts] = 0
+                                needed_arr[65536:n_contacts] = 3
+                                art_a_arr[65536:n_contacts] = 0
+                                art_b_arr[65536:n_contacts] = -1
+                            else:
+                                slot_arr[65536:n_contacts] = -1
+                                path_arr[65536:n_contacts] = -1
+                                world_arr[65536:n_contacts] = -1
+                                needed_arr[65536:n_contacts] = 0
+                            s_obj._contact_slot.assign(slot_arr)
+                            s_obj._contact_path.assign(path_arr)
+                            s_obj._contact_world.assign(world_arr)
+                            s_obj._contact_slots_needed.assign(needed_arr)
+                            s_obj._contact_art_a.assign(art_a_arr)
+                            s_obj._contact_art_b.assign(art_b_arr)
+
+                        # Spy on wp.launch during vmm_dirty.step to assert _collect and _mark receive
+                        # solver._vmm_step_contact_count(contacts) (effective 65,536) and dim == active_capacity.
+                        orig_launch = wp.launch
+                        seen_collect: list[tuple[int, object]] = []
+                        seen_mark: list[tuple[int, object, int]] = []
+
+                        def _spy_launch(kernel, *args, _sc=seen_collect, _sm=seen_mark, _ol=orig_launch, **kwargs):
+                            kname = getattr(kernel, "key", getattr(kernel, "__name__", ""))
+                            inputs = kwargs.get("inputs", args[1] if len(args) > 1 else ())
+                            dim = kwargs.get("dim", args[0] if args else None)
+                            if kname.endswith("._collect") or kname == "_collect":
+                                _sc.append((int(dim), inputs[0]))
+                            elif kname.endswith("._mark") or kname == "_mark":
+                                _sm.append((int(dim), inputs[0], int(inputs[-1])))
+                            return _ol(kernel, *args, **kwargs)
+
+                        sc0, sc1 = model.state(), model.state()
+                        sd0, sd1 = model.state(), model.state()
+                        ctrl = model.control()
+                        newton.eval_fk(model, sc0.joint_q, sc0.joint_qd, sc0)
+                        newton.eval_fk(model, sd0.joint_q, sd0.joint_qd, sd0)
+                        vmm_clean.step(sc0, sc1, ctrl, contacts, 1.0 / 240.0)
+                        with mock.patch.object(wp, "launch", side_effect=_spy_launch):
+                            vmm_dirty.step(sd0, sd1, ctrl, contacts, 1.0 / 240.0)
+                        wp.synchronize()
+
+                        # Verify effective count == 65,536 and exact dispatch to _collect and _mark.
+                        self.assertEqual(int(vmm_dirty._vmm_effective_contact_count.numpy()[0]), 65536)
+                        self.assertGreaterEqual(len(seen_collect), 1)
+                        for dim_c, cnt_c in seen_collect:
+                            self.assertEqual(dim_c, contacts.rigid_contact_active_capacity)
+                            self.assertIs(cnt_c, vmm_dirty._vmm_effective_contact_count)
+                        if expect_block:
+                            self.assertGreaterEqual(len(seen_mark), 1)
+                            for dim_m, cnt_m, _geom in seen_mark:
+                                self.assertEqual(dim_m, contacts.rigid_contact_active_capacity)
+                                self.assertIs(cnt_m, vmm_dirty._vmm_effective_contact_count)
+                            # Exercise claim path (geometric=1) explicitly under clamped effective count.
+                            seen_mark.clear()
+                            vmm_dirty._vmm_patch_clamped_step = True
+                            with mock.patch.object(wp, "launch", side_effect=_spy_launch):
+                                vmm_dirty._immediate_block.claim(vmm_dirty, contacts)
+                            wp.synchronize()
+                            self.assertEqual(len(seen_mark), 1)
+                            self.assertEqual(seen_mark[0][2], 1)
+                            self.assertIs(seen_mark[0][1], vmm_dirty._vmm_effective_contact_count)
+
+                        st_dirty = vmm_dirty.virtual_memory_stats()
+                        self.assertTrue(st_dirty["sticky_overflow_patch"])
+                        self.assertGreaterEqual(st_dirty["peak_demand_patch"], n_contacts)
+                        if det_mode == wp.DeterministicMode.RUN_TO_RUN:
+                            np.testing.assert_array_equal(
+                                vmm_dirty._immediate_colors.units.numpy(), vmm_clean._immediate_colors.units.numpy()
+                            )
+                            self.assertTrue(np.all(np.isfinite(sd1.body_q.numpy())))
+                            self.assertTrue(np.all(np.isfinite(sd1.body_qd.numpy())))
+                            np.testing.assert_array_equal(
+                                sd1.body_q.numpy().view(np.uint32), sc1.body_q.numpy().view(np.uint32)
+                            )
+                            np.testing.assert_array_equal(
+                                sd1.body_qd.numpy().view(np.uint32), sc1.body_qd.numpy().view(np.uint32)
+                            )
+                        else:
+                            self.assertTrue(np.all(np.isfinite(sd1.body_q.numpy())))
+                            self.assertTrue(np.all(np.isfinite(sd1.body_qd.numpy())))
+
+                        # sticky_overflow_patch must persist across grow_virtual_memory AND a non-overflowing step
+                        # until explicitly cleared by acknowledge_virtual_memory_overflow().
+                        self.assertTrue(vmm_dirty.grow_virtual_memory())
+                        self.assertGreaterEqual(vmm_dirty.virtual_memory_stats()["patch_active_capacity"], n_contacts)
+                        self.assertTrue(vmm_dirty.virtual_memory_stats()["sticky_overflow_patch"])
+                        vmm_dirty.step(sd1, sd0, ctrl, contacts, 1.0 / 240.0)
+                        wp.synchronize()
+                        self.assertTrue(vmm_dirty.virtual_memory_stats()["sticky_overflow_patch"])
+                        self.assertTrue(vmm_dirty.acknowledge_virtual_memory_overflow())
+                        self.assertFalse(vmm_dirty.virtual_memory_stats()["sticky_overflow_patch"])
+
+                        # Ordered recovery after full reset from initial state matches dense bitwise.
+                        if det_mode == wp.DeterministicMode.RUN_TO_RUN:
+                            dense = SolverSteel(model, **common)
+                            s_r0, s_r1 = model.state(), model.state()
+                            s_v0, s_v1 = model.state(), model.state()
+                            newton.eval_fk(model, s_r0.joint_q, s_r0.joint_qd, s_r0)
+                            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+                            vmm_dirty.reset(s_v0)
+                            pipe.collide(s_r0, contacts)
+                            dense.step(s_r0, s_r1, ctrl, contacts, 1.0 / 240.0)
+                            vmm_dirty.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+                            wp.synchronize()
+                            np.testing.assert_array_equal(
+                                s_v1.body_q.numpy().view(np.uint32), s_r1.body_q.numpy().view(np.uint32)
+                            )
+                            np.testing.assert_array_equal(
+                                s_v1.body_qd.numpy().view(np.uint32), s_r1.body_qd.numpy().view(np.uint32)
+                            )
+                    finally:
+                        vmm_clean.close()
+                        vmm_dirty.close()
+
 
 if __name__ == "__main__":
     unittest.main()
