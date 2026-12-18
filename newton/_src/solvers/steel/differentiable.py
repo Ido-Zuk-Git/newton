@@ -23,7 +23,7 @@ from ...geometry.flags import ShapeFlags
 from ...geometry.utils import scan_with_total
 from ...sim import Contacts, Control, Model, State
 from ...sim.articulation import eval_fk
-from ...sim.enums import BodyFlags, JointType
+from ...sim.enums import FRICTION_ROLLING_BIT, BodyFlags, JointType
 from . import differentiable_implicit_mf as implicit_mf
 from . import differentiable_rows_adjoint as rows_adjoint
 from .contact_angular_friction import free_rigid_friction_modes
@@ -196,10 +196,22 @@ def validate_differentiable_options(model: Model, production_forward: bool, opti
 def validate_differentiable_model(solver: SolverSteel) -> None:
     """Raise for model features and resolved kernels the differentiable step does not reproduce."""
     plan = solver._model_plan
-    mirrored = (solver._differentiable_options or DifferentiableOptions()).forward == "mirrored"
+    options = solver._differentiable_options or DifferentiableOptions()
+    mirrored = options.forward == "mirrored"
     velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
     model = solver.model
     hydroelastic = model.shape_count > 0 and bool(np.any(model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)))
+    # On articulations of four or more links in contact, these gave gradients of the wrong sign against finite
+    # differences of the forward, with no diagnostics flag.
+    links = np.diff(model.articulation_start.numpy()) if model.articulation_count else np.zeros(0, dtype=np.int32)
+    long_chain = options.pgs_adjoint in ("implicit", "barrier") and links.size > 0 and int(links.max()) >= 4
+    modes = model.shape_material_friction_mode
+    rolling_override = solver._free_rigid_override_values[1]
+    free_rolling = solver._free_rigid_angular_rows and (
+        rolling_override > 0.0
+        or (rolling_override < 0.0 and modes is not None and bool(np.any(modes.numpy() & FRICTION_ROLLING_BIT)))
+    )
+    barrier_chain = long_chain and options.pgs_adjoint == "barrier"
     checks = (
         (solver._velocity_limits_fused, "fuse_joint_velocity_limits=False"),
         # The mirrored sweeps clamp velocity limits statelessly; the default step releases them.
@@ -218,6 +230,20 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         (solver._articulated_rolling_friction, "articulated_rolling_friction=False"),
         # Hydroelastic spin rows turn about the footprint's mean normal with its measured radius.
         (solver._contact_torsion_enabled and hydroelastic, "no hydroelastic shapes with contact torsion"),
+        (
+            long_chain and free_rolling,
+            "no free-body rolling friction with an articulation of four or more links under the implicit and barrier "
+            "adjoints",
+        ),
+        (
+            barrier_chain and solver._friction_anchors_enabled,
+            'friction_anchor_beta=0 with pgs_adjoint="barrier" and an articulation of four or more links',
+        ),
+        (
+            barrier_chain and (solver._contact_torsion_enabled or solver._free_rigid_angular_rows),
+            'no contact torsion or free-body angular friction with pgs_adjoint="barrier" and an articulation of four '
+            "or more links",
+        ),
     )
     for unsupported, requirement in checks:
         if unsupported:
@@ -265,8 +291,8 @@ class DifferentiableOptions:
     unchanged). It bounds the adjoint of redundant contacts, and on a solve that stopped short of its fixed point it
     tracks differences of the executed forward more closely than the undamped derivative. On a converged solve it
     biases the gradient by about ``eps / lambda_min`` relative, with ``lambda_min`` the smallest eigenvalue of the
-    Jacobi-scaled held system. That is of order one on soft modes, such as a contact cable's normal loads or
-    free-body rolling friction, where ``1e-4`` with two :attr:`implicit_refinement` corrections removes it.
+    Jacobi-scaled held system. That is of order one on soft modes, such as the normal loads of a cable lying on the
+    ground, where ``1e-4`` with two :attr:`implicit_refinement` corrections removes it on a converged solve.
     :attr:`DifferentiableDiagnostics.implicit_error` estimates the bias. Smaller values let rare worlds' adjoints
     grow by orders of magnitude."""
     implicit_refinement: int = 0

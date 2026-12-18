@@ -274,6 +274,56 @@ def test_rejects_unsupported_configs(test, device):
         solver.step(state, state, None, None, _DT)
 
 
+def _build_chain_and_ball(device, links):
+    """A hinged chain of ``links`` capsules above the ground and a free ball resting on it."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    parent, joints = -1, []
+    for _ in range(links):
+        body = builder.add_link(mass=0.5, inertia=wp.mat33(np.eye(3) * 0.01))
+        builder.add_shape_capsule(body, radius=0.02, half_height=0.1)
+        joints.append(
+            builder.add_joint_revolute(
+                parent,
+                body,
+                parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.5 if parent < 0 else 0.25), wp.quat_identity()),
+                axis=(0.0, 1.0, 0.0),
+            )
+        )
+        parent = body
+    builder.add_articulation(joints)
+    ball = builder.add_body(xform=wp.transform(wp.vec3(1.0, 0.0, 0.1), wp.quat_identity()))
+    builder.add_shape_sphere(ball, radius=0.1)
+    builder.add_ground_plane()
+    return builder.finalize(device=device, requires_grad=True)
+
+
+def test_rejects_wrong_gradient_configs_on_long_chains(test, device):
+    """Options with wrong gradients on articulations of four or more links raise there, and are accepted below that."""
+    barrier = steel.DifferentiableOptions(pgs_adjoint="barrier")
+    short, long = _build_chain_and_ball(device, 3), _build_chain_and_ball(device, 4)
+    SolverSteel(long, differentiable=True, friction_anchor_beta=0.2)
+    SolverSteel(long, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.0)
+    SolverSteel(short, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
+    with test.assertRaisesRegex(ValueError, 'friction_anchor_beta=0 with pgs_adjoint="barrier"'):
+        SolverSteel(long, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
+    if wp.get_device(device).is_cuda:
+        # Free-body angular friction runs on CUDA only.
+        SolverSteel(short, differentiable=True, free_rigid_rolling_friction=0.001)
+        SolverSteel(long, differentiable=True, free_rigid_rolling_friction=0.0)
+        with test.assertRaisesRegex(ValueError, "no free-body rolling friction"):
+            SolverSteel(long, differentiable=True, free_rigid_rolling_friction=0.001)
+        with test.assertRaisesRegex(ValueError, "no free-body rolling friction"):
+            SolverSteel(long, differentiable=True, differentiable_options=barrier, free_rigid_rolling_friction=0.001)
+        with test.assertRaisesRegex(ValueError, "no contact torsion or free-body angular friction"):
+            SolverSteel(
+                long,
+                differentiable=True,
+                differentiable_options=barrier,
+                friction_anchor_beta=0.0,
+                free_rigid_torsional_friction=0.001,
+            )
+
+
 def test_forward_matches_default(test, device):
     steps = 30
     for name, build in _MODELS.items():
@@ -3372,6 +3422,7 @@ class TestSteelDifferentiable(unittest.TestCase):
 for _device in get_test_devices():
     for _test in (
         test_rejects_unsupported_configs,
+        test_rejects_wrong_gradient_configs_on_long_chains,
         test_forward_matches_default,
         test_gradient_matches_finite_difference,
         test_gradient_matches_analytic_pendulum,
