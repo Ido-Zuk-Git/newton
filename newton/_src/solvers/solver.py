@@ -1308,6 +1308,8 @@ class SolverBase:
                 ``None`` uses the solver class declaration.
             configuration: Optional configuration label included in an error.
         """
+        if isinstance(contacts, Contacts):
+            contacts._assert_dense_rigid_contacts(type(self).__name__)
         if supports_body_pair_reduced_contacts is None:
             supports_body_pair_reduced_contacts = type(self).supports_body_pair_reduced_contacts
         if supports_body_pair_reduced_contacts or not isinstance(contacts, Contacts):

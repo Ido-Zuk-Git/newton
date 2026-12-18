@@ -578,12 +578,12 @@ class ImmediateBlock:
         sr = self.search
         sr.begin()
         sr.any_block.zero_()
-        if contacts is not None and contacts.rigid_contact_max:
+        if contacts is not None and contacts.rigid_contact_active_capacity:
             wp.launch(
                 _mark,
-                dim=contacts.rigid_contact_max,
+                dim=contacts.rigid_contact_active_capacity,
                 inputs=[
-                    contacts.rigid_contact_count,
+                    solver._vmm_step_contact_count(contacts),
                     solver._contact_path,
                     solver._contact_world,
                     solver._contact_slot,

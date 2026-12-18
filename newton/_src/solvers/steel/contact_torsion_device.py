@@ -211,6 +211,7 @@ def _gather(
     propagation_row_count: wp.array[int],
     patch_mode: int,
     owner: wp.array[int],
+    effective_count: wp.array[int],
     work: _Workspace,
 ):
     c = wp.tid()
@@ -228,6 +229,8 @@ def _gather(
     if c == 0 and (count[0] > input_capacity or count[0] < 0):
         wp.atomic_or(work.status, 0, 1)
     if c >= wp.min(count[0], input_capacity):
+        return
+    if c >= effective_count[0]:
         return
     world = worlds[c]
     slot = slots[c]
@@ -1267,6 +1270,11 @@ class DeviceTorsionPreparation:
                 ),
                 int(patches),
                 s._friction_patches.current.owner if patches else self._dummy_owner,
+                (
+                    s._vmm_step_contact_count(contacts)
+                    if getattr(s, "_vmm_step_contact_count", None) is not None
+                    else contacts.rigid_contact_count
+                ),
                 w,
             ],
             device=device,

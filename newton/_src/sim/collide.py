@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import warp as wp
 
+from ..core import vmm as _vmm
 from ..core.reset import normalize_reset_world_mask
 from ..exceptions import NewtonWarning
 from ..geometry.broad_phase_nxn import BroadPhaseAllPairs, BroadPhaseExplicit
@@ -61,7 +62,7 @@ from ..geometry.support_function import (
 from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
 from ..geometry.utils import _INFINITE_PLANE_EXTENT, WARP_DETERMINISM_OFF, resolve_deterministic_mode
-from ..sim.contacts import GENERATION_SENTINEL, Contacts
+from ..sim.contacts import GENERATION_SENTINEL, Contacts, _finalize_vmm_rigid_contacts
 from ..sim.enums import BodyFlags
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
@@ -2009,6 +2010,7 @@ class CollisionPipeline:
         speculative_contact_gap_max: float | None = None,
         dynamic_shape_scale: bool = False,
         publish_capacity: bool = True,
+        virtual_memory_contacts: bool = False,
     ):
         """
         Initialize the CollisionPipeline (expert API).
@@ -3048,9 +3050,43 @@ class CollisionPipeline:
             )
         self.deterministic = deterministic_mode
         per_contact_props = self.narrow_phase.hydroelastic_sdf is not None
+        wp_device = wp.get_device(device)
+        self._vmm_contacts_enabled = (
+            bool(virtual_memory_contacts)
+            and rigid_contact_max > 0
+            and soft_contact_max == 0
+            and not requires_grad
+            and not matching_enabled
+            and not contact_report
+            and not per_contact_props
+            and not self._rigid_contact_surface_velocity
+            and not using_expert_components
+            and not self._mesh_recovery_pair_max
+            and wp_device.is_cuda
+            and _vmm.is_vmm_supported(wp_device)
+        )
+        self._vmm_initial_contacts = (
+            min(int(rigid_contact_max), max(_vmm._current_vmm_initial_contacts(), 1)) if rigid_contact_max > 0 else 0
+        )
+        self._vmm_sort_key_buf: _vmm.CudaVmmBuffer | None = None
+        self._vmm_sort_key_group: _vmm.CudaVmmBufferGroup | None = None
+        self._vmm_tearing_down = False
+        self._vmm_closed = False
         if deterministic:
-            with wp.ScopedDevice(device):
-                self._sort_key_array = wp.zeros(rigid_contact_max, dtype=wp.int64, device=device)
+            if self._vmm_contacts_enabled:
+                sk_buf = _vmm.CudaVmmBuffer(int(rigid_contact_max) * 8, wp_device, init_byte=0x00)
+                try:
+                    sk_group = _vmm.CudaVmmBufferGroup(wp_device, [(sk_buf, 8)])
+                    sk_group.ensure_mapped_elements(self._vmm_initial_contacts)
+                except Exception:
+                    sk_buf.close(best_effort=True)
+                    raise
+                self._vmm_sort_key_buf = sk_buf
+                self._vmm_sort_key_group = sk_group
+                self._sort_key_array = sk_buf.view((self._vmm_initial_contacts,), wp.int64)
+            else:
+                with wp.ScopedDevice(device):
+                    self._sort_key_array = wp.zeros(rigid_contact_max, dtype=wp.int64, device=device)
             self._contact_sorter = ContactSorter(
                 rigid_contact_max,
                 key_bit_count=self._contact_sort_sub_key_bits + 2 * self._contact_sort_key_shape_index_bits,
@@ -3058,6 +3094,8 @@ class CollisionPipeline:
                 per_contact_shape_properties=per_contact_props,
                 allocate_simple_scratch=False,
                 device=device,
+                virtual_memory_buffers=self._vmm_contacts_enabled,
+                virtual_memory_initial_capacity=self._vmm_initial_contacts,
             )
         else:
             self._sort_key_array = wp.zeros(0, dtype=wp.int64, device=device)
@@ -3243,34 +3281,40 @@ class CollisionPipeline:
         """
         detector = self._soft_self_contact_detector
         soft_self_contact = detector is not None
-        contacts = Contacts(
-            self.rigid_contact_max,
-            self.soft_contact_max,
-            # Self-contact buffer sizing mirrors the detector configured by
-            # init_soft_self_contact(); Contacts ignores it when the flag is False.
-            soft_self_contact=soft_self_contact,
-            particle_count=self.model.particle_count,
-            tri_count=self.model.tri_count,
-            edge_count=self.model.edge_count,
-            soft_self_contact_vertex_buffer_pre_alloc=(
-                detector.vertex_collision_buffer_pre_alloc if soft_self_contact else 0
-            ),
-            soft_self_contact_edge_buffer_pre_alloc=(
-                detector.edge_collision_buffer_pre_alloc if soft_self_contact else 0
-            ),
-            soft_self_contact_record_triangle_vertices=(
-                detector.record_triangle_contacting_vertices if soft_self_contact else False
-            ),
-            # The per-thread replay array must span every soft candidate-pair thread (particle + edge +
-            # face), independent of soft_contact_max (which the caller may set smaller). See E2 fix.
-            soft_contact_tids_size=self._soft_contact_tids_size,
-            requires_grad=self.requires_grad,
-            device=self.model.device,
-            per_contact_shape_properties=self.narrow_phase.hydroelastic_sdf is not None,
-            contact_matching=self._matching_enabled,
-            contact_report=self.contact_report,
-            rigid_contact_surface_velocity=self._rigid_contact_surface_velocity,
-        )
+        with _vmm._override_vmm_initial_contacts(self._vmm_initial_contacts):
+            contacts = Contacts(
+                self.rigid_contact_max,
+                self.soft_contact_max,
+                # Self-contact buffer sizing mirrors the detector configured by
+                # init_soft_self_contact(); Contacts ignores it when the flag is False.
+                soft_self_contact=soft_self_contact,
+                particle_count=self.model.particle_count,
+                tri_count=self.model.tri_count,
+                edge_count=self.model.edge_count,
+                soft_self_contact_vertex_buffer_pre_alloc=(
+                    detector.vertex_collision_buffer_pre_alloc if soft_self_contact else 0
+                ),
+                soft_self_contact_edge_buffer_pre_alloc=(
+                    detector.edge_collision_buffer_pre_alloc if soft_self_contact else 0
+                ),
+                soft_self_contact_record_triangle_vertices=(
+                    detector.record_triangle_contacting_vertices if soft_self_contact else False
+                ),
+                # The per-thread replay array must span every soft candidate-pair thread (particle + edge +
+                # face), independent of soft_contact_max (which the caller may set smaller). See E2 fix.
+                soft_contact_tids_size=self._soft_contact_tids_size,
+                requires_grad=self.requires_grad,
+                device=self.model.device,
+                per_contact_shape_properties=self.narrow_phase.hydroelastic_sdf is not None,
+                contact_matching=self._matching_enabled,
+                contact_report=self.contact_report,
+                rigid_contact_surface_velocity=self._rigid_contact_surface_velocity,
+                virtual_memory_buffers=self._vmm_contacts_enabled
+                and not soft_self_contact
+                and not self._mesh_recovery_pair_max,
+            )
+        if contacts._vmm_enabled:
+            contacts._vmm_owner_pipeline_id = id(self)
         contacts._contact_matching_mode = self.contact_matching
         contacts._rigid_contact_body_pair_reduced = self._reduces_body_pairs
         self._prepare_mesh_recovery(contacts)
@@ -3294,6 +3338,164 @@ class CollisionPipeline:
         # attach custom attributes with assignment==CONTACT
         self.model._add_custom_attributes(contacts, Model.AttributeAssignment.CONTACT, requires_grad=self.requires_grad)
         return contacts
+
+    @property
+    def vmm_contacts_enabled(self) -> bool:
+        """Whether this pipeline creates and accepts VMM-backed rigid Contacts buffers."""
+        return self._vmm_contacts_enabled
+
+    @property
+    def vmm_resident_bytes(self) -> int:
+        """Physical GPU bytes currently mapped for pipeline-owned VMM sort buffers (0 when dense)."""
+        total = self._vmm_sort_key_group.resident_bytes if self._vmm_sort_key_group is not None else 0
+        if self._contact_sorter is not None:
+            total += self._contact_sorter.vmm_resident_bytes
+        return total
+
+    def ensure_virtual_memory_contacts(
+        self,
+        contacts: Contacts,
+        new_capacity: int,
+        *,
+        _fail_on_index: int | None = None,
+    ) -> int:
+        """Atomically grow a VMM Contacts buffer and any deterministic sorter buffers owned by this pipeline."""
+        if not contacts._vmm_enabled:
+            return 0
+        if self._vmm_closed or self._vmm_tearing_down or contacts._vmm_closed or contacts._vmm_tearing_down:
+            raise RuntimeError("Cannot grow a closed or tearing-down VMM CollisionPipeline or Contacts buffer.")
+        if _vmm.is_stream_capturing(wp.get_stream(self.device)):
+            raise RuntimeError("ensure_virtual_memory_contacts() must be called outside CUDA stream capture.")
+        if not self._vmm_contacts_enabled:
+            raise ValueError("Contacts buffer cannot be grown by a non-VMM CollisionPipeline.")
+        if str(contacts.device) != str(self.device) or contacts.rigid_contact_max != self._rigid_contact_max:
+            raise ValueError(
+                f"VMM Contacts device/capacity ({contacts.device}, {contacts.rigid_contact_max}) does not match "
+                f"CollisionPipeline ({self.device}, {self._rigid_contact_max})."
+            )
+        if contacts._vmm_owner_pipeline_id is not None and contacts._vmm_owner_pipeline_id != id(self):
+            raise ValueError("Contacts buffer is not owned by this VMM CollisionPipeline.")
+        shared_cap = self._sort_key_array.shape[0] if self._vmm_sort_key_group is not None else 0
+        if self._contact_sorter is not None and self._contact_sorter.vmm_enabled:
+            shared_cap = max(shared_cap, self._contact_sorter.active_capacity)
+        target = min(
+            max(int(new_capacity), contacts.rigid_contact_active_capacity, shared_cap),
+            int(contacts.rigid_contact_max),
+        )
+        needs_contacts = target > contacts.rigid_contact_active_capacity
+        needs_shared = target > shared_cap and (
+            self._vmm_sort_key_group is not None
+            or (self._contact_sorter is not None and self._contact_sorter.vmm_enabled)
+        )
+        if not needs_contacts and not needs_shared and _fail_on_index is None:
+            if contacts._vmm_owner_pipeline_id is None:
+                contacts._vmm_owner_pipeline_id = id(self)
+            return 0
+        groups: list[tuple[_vmm.CudaVmmBufferGroup, int]] = []
+        if contacts._vmm_group is not None:
+            groups.append((contacts._vmm_group, target))
+        if self._vmm_sort_key_group is not None:
+            groups.append((self._vmm_sort_key_group, target))
+        if self._contact_sorter is not None and self._contact_sorter._vmm_group is not None:
+            groups.append((self._contact_sorter._vmm_group, target))
+        delta = _vmm.CudaVmmBufferGroup.ensure_mapped_groups(
+            wp.get_device(self.device), groups, _fail_on_index=_fail_on_index
+        )
+        if contacts._vmm_owner_pipeline_id is None:
+            contacts._vmm_owner_pipeline_id = id(self)
+        if target > contacts._vmm_active_capacity:
+            contacts._vmm_active_capacity = target
+            contacts._rebind_vmm_views()
+            contacts._vmm_mapping_generation += 1
+        if self._vmm_sort_key_buf is not None:
+            self._sort_key_array = self._vmm_sort_key_buf.view((target,), wp.int64)
+        if self._contact_sorter is not None and self._contact_sorter.vmm_enabled:
+            self._contact_sorter._active_capacity = target
+            self._contact_sorter._rebind_vmm_views()
+        return delta
+
+    def _validate_vmm_contacts_for_collide(self, contacts: Contacts) -> None:
+        """Validate VMM Contacts ownership, device, logical capacity, and sorter sync before any mutation."""
+        if self._vmm_closed or self._vmm_tearing_down:
+            raise RuntimeError("Cannot collide with a closed or tearing-down VMM CollisionPipeline.")
+        if not contacts._vmm_enabled:
+            if self.deterministic and contacts.rigid_contact_max != self._sort_key_array.shape[0]:
+                raise ValueError(
+                    f"Contacts buffer capacity ({contacts.rigid_contact_max}) does not match the "
+                    f"deterministic sort buffer size ({self._sort_key_array.shape[0]}). "
+                    f"Use CollisionPipeline.contacts() or pass matching rigid_contact_max."
+                )
+            return
+        if contacts._vmm_closed or contacts._vmm_tearing_down:
+            raise RuntimeError("Cannot collide with a closed or tearing-down VMM Contacts buffer.")
+        if not self._vmm_contacts_enabled:
+            raise ValueError(
+                "VMM Contacts buffer cannot be used with a non-VMM CollisionPipeline "
+                "(pass virtual_memory_contacts=True on a whitelisted rigid-only pipeline)."
+            )
+        if str(contacts.device) != str(self.device) or contacts.rigid_contact_max != self._rigid_contact_max:
+            raise ValueError(
+                f"VMM Contacts device/capacity ({contacts.device}, {contacts.rigid_contact_max}) does not match "
+                f"CollisionPipeline ({self.device}, {self._rigid_contact_max})."
+            )
+        if contacts._vmm_owner_pipeline_id is not None and contacts._vmm_owner_pipeline_id != id(self):
+            raise ValueError("VMM Contacts buffer belongs to a different CollisionPipeline instance.")
+        if (
+            type(self.narrow_phase).launch_custom_write is not NarrowPhase.launch_custom_write
+            or contacts._mesh_recovery_contacts is not None
+            or self._mesh_recovery_pair_max
+            or self.hydroelastic_sdf is not None
+            or self._contact_matcher is not None
+            or self.requires_grad
+            or self._soft_contact_max > 0
+        ):
+            raise ValueError("VMM Contacts buffer is not supported with custom writers or unaudited pipeline options.")
+        usable_cap = contacts.rigid_contact_active_capacity
+        if self.deterministic:
+            sorter_cap = (
+                self._contact_sorter.active_capacity
+                if self._contact_sorter is not None
+                else self._sort_key_array.shape[0]
+            )
+            if usable_cap != self._sort_key_array.shape[0] or usable_cap != sorter_cap:
+                raise ValueError(
+                    f"Contacts active capacity ({usable_cap}) does not match the "
+                    f"deterministic sort buffer size ({self._sort_key_array.shape[0]}, sorter={sorter_cap}). "
+                    f"Use CollisionPipeline.contacts() and pipeline.ensure_virtual_memory_contacts() "
+                    f"to keep Contacts and sorter capacities synchronized."
+                )
+        if contacts._vmm_owner_pipeline_id is None:
+            contacts._vmm_owner_pipeline_id = id(self)
+
+    def close(self, *, best_effort: bool = False) -> None:
+        """Release any pipeline-owned CUDA VMM buffers (deterministic sort keys and ContactSorter scratch)."""
+        if self._vmm_closed:
+            return
+        self._vmm_tearing_down = True
+        first_err: Exception | None = None
+        if self._vmm_sort_key_group is not None and not self._vmm_sort_key_group.is_closed:
+            try:
+                self._vmm_sort_key_group.close(best_effort=best_effort)
+            except Exception as exc:
+                first_err = exc
+        if (
+            self._contact_sorter is not None
+            and self._contact_sorter.vmm_enabled
+            and not self._contact_sorter._vmm_closed
+        ):
+            try:
+                self._contact_sorter.close(best_effort=best_effort)
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        sk_closed = self._vmm_sort_key_group is None or self._vmm_sort_key_group.is_closed
+        sorter_closed = (
+            self._contact_sorter is None or not self._contact_sorter.vmm_enabled or self._contact_sorter._vmm_closed
+        )
+        if sk_closed and sorter_closed:
+            self._vmm_closed = True
+        if first_err is not None and not best_effort:
+            raise first_err
 
     def init_soft_self_contact(
         self,
@@ -3564,6 +3766,7 @@ class CollisionPipeline:
             contacts.rigid_contact_max != self._rigid_contact_max or str(contacts.device) != str(self.device)
         ):
             raise ValueError("body_pair_reduction requires a Contacts buffer allocated by this pipeline's contacts()")
+        self._validate_vmm_contacts_for_collide(contacts)
         # Keep the buffer's full-surface capability marker in sync with this pipeline on every call.
         # collide() may be handed a Contacts created elsewhere (or by a flag-off pipeline); the edge/
         # face passes below would otherwise populate records while the marker stayed False, so
@@ -3727,8 +3930,9 @@ class CollisionPipeline:
             )
 
         # Create ContactWriterData struct for custom contact writing
+        usable_contact_cap = contacts.rigid_contact_active_capacity
         writer_data = ContactWriterData()
-        writer_data.contact_max = contacts.rigid_contact_max
+        writer_data.contact_max = usable_contact_cap
         writer_data.shape_index_bits = self._contact_sort_key_shape_index_bits
         writer_data.sub_key_bits = self._contact_sort_sub_key_bits
         writer_data.body_q = state.body_q
@@ -3749,14 +3953,6 @@ class CollisionPipeline:
         writer_data.out_stiffness = contacts.rigid_contact_stiffness
         writer_data.out_damping = contacts.rigid_contact_damping
         writer_data.out_friction = contacts.rigid_contact_friction
-        if self.deterministic and contacts.rigid_contact_max != self._sort_key_array.shape[0]:
-            raise ValueError(
-                f"Contacts buffer capacity ({contacts.rigid_contact_max}) does not match the "
-                f"deterministic sort buffer size ({self._sort_key_array.shape[0]}). "
-                f"The sorter operates over fixed-capacity buffers for CUDA graph capture "
-                f"compatibility, so the sizes must match exactly. Use CollisionPipeline.contacts() "
-                f"or pass matching rigid_contact_max."
-            )
         writer_data.out_sort_key = self._sort_key_array
         writer_data.shape_transform = self.geom_transform
         writer_data.shape_linear_velocity = self._shape_linear_velocity
@@ -3841,6 +4037,21 @@ class CollisionPipeline:
                 _record_body_pair_fallback,
                 dim=1,
                 inputs=[self.narrow_phase.group_contact_reducer.group_fallback, contacts._body_pair_reduction_fallback],
+                device=self.device,
+                record_tape=False,
+            )
+
+        # Finalize VMM Contacts after auxiliary joins and reducer overflow recording, before sorting/solving.
+        if contacts._vmm_enabled and contacts._vmm_saturation_state is not None:
+            wp.launch(
+                _finalize_vmm_rigid_contacts,
+                dim=1,
+                inputs=[
+                    contacts.contact_counters,
+                    contacts.rigid_contact_active_capacity,
+                    contacts.rigid_contact_max,
+                    contacts._vmm_saturation_state,
+                ],
                 device=self.device,
                 record_tape=False,
             )
