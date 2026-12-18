@@ -284,22 +284,22 @@ class TestCoreVmmAndContacts(unittest.TestCase):
                         pipe_d.collide(s0_d, c_d)
                         pipe_v.collide(s0_v, c_v)
                         wp.synchronize()
-                        nd = int(c_d.rigid_contact_count.numpy()[0])
+                        n_dense = int(c_d.rigid_contact_count.numpy()[0])
                         nv = int(c_v.rigid_contact_count.numpy()[0])
-                        self.assertGreater(nd, 0)
-                        self.assertEqual(nv, nd)
+                        self.assertGreater(n_dense, 0)
+                        self.assertEqual(nv, n_dense)
                         self.assertFalse(c_v.virtual_memory_saturated())
                         np.testing.assert_array_equal(
-                            c_v.rigid_contact_shape0.numpy()[:nv], c_d.rigid_contact_shape0.numpy()[:nd]
+                            c_v.rigid_contact_shape0.numpy()[:nv], c_d.rigid_contact_shape0.numpy()[:n_dense]
                         )
                         np.testing.assert_array_equal(
-                            c_v.rigid_contact_shape1.numpy()[:nv], c_d.rigid_contact_shape1.numpy()[:nd]
+                            c_v.rigid_contact_shape1.numpy()[:nv], c_d.rigid_contact_shape1.numpy()[:n_dense]
                         )
                         np.testing.assert_array_equal(
-                            c_v.rigid_contact_point0.numpy()[:nv], c_d.rigid_contact_point0.numpy()[:nd]
+                            c_v.rigid_contact_point0.numpy()[:nv], c_d.rigid_contact_point0.numpy()[:n_dense]
                         )
                         np.testing.assert_array_equal(
-                            c_v.rigid_contact_normal.numpy()[:nv], c_d.rigid_contact_normal.numpy()[:nd]
+                            c_v.rigid_contact_normal.numpy()[:nv], c_d.rigid_contact_normal.numpy()[:n_dense]
                         )
                         solver_d.step(s0_d, s1_d, ctrl_d, c_d, 1.0 / 240.0)
                         solver_v.step(s0_v, s1_v, ctrl_v, c_v, 1.0 / 240.0)
@@ -318,13 +318,13 @@ class TestCoreVmmAndContacts(unittest.TestCase):
                     pipe_d.collide(s0_d, c_d)
                     pipe_v.collide(s0_v, c_v)
                     wp.synchronize()
-                    nd = int(c_d.rigid_contact_count.numpy()[0])
+                    n_dense = int(c_d.rigid_contact_count.numpy()[0])
                     nv = int(c_v.rigid_contact_count.numpy()[0])
-                    self.assertEqual(nv, nd)
-                    self.assertGreater(nd, 0)
+                    self.assertEqual(nv, n_dense)
+                    self.assertGreater(n_dense, 0)
                     self.assertLess(nv, prev_nv)
                     np.testing.assert_array_equal(
-                        c_v.rigid_contact_shape0.numpy()[:nv], c_d.rigid_contact_shape0.numpy()[:nd]
+                        c_v.rigid_contact_shape0.numpy()[:nv], c_d.rigid_contact_shape0.numpy()[:n_dense]
                     )
 
                     # 4. Post-growth + advancing captured ping-pong (s0 -> s1 -> s0), checking live contacts and body states.
@@ -347,21 +347,21 @@ class TestCoreVmmAndContacts(unittest.TestCase):
                     wp.synchronize()
                     del cap_d, cap_v
                     self.assertFalse(c_v.virtual_memory_saturated())
-                    nd_cap = int(c_d.rigid_contact_count.numpy()[0])
+                    n_dense_cap = int(c_d.rigid_contact_count.numpy()[0])
                     nv_cap = int(c_v.rigid_contact_count.numpy()[0])
-                    self.assertEqual(nv_cap, nd_cap)
+                    self.assertEqual(nv_cap, n_dense_cap)
                     self.assertGreater(nv_cap, 0)
                     np.testing.assert_array_equal(
-                        c_v.rigid_contact_shape0.numpy()[:nv_cap], c_d.rigid_contact_shape0.numpy()[:nd_cap]
+                        c_v.rigid_contact_shape0.numpy()[:nv_cap], c_d.rigid_contact_shape0.numpy()[:n_dense_cap]
                     )
                     np.testing.assert_array_equal(
-                        c_v.rigid_contact_shape1.numpy()[:nv_cap], c_d.rigid_contact_shape1.numpy()[:nd_cap]
+                        c_v.rigid_contact_shape1.numpy()[:nv_cap], c_d.rigid_contact_shape1.numpy()[:n_dense_cap]
                     )
                     np.testing.assert_array_equal(
-                        c_v.rigid_contact_point0.numpy()[:nv_cap], c_d.rigid_contact_point0.numpy()[:nd_cap]
+                        c_v.rigid_contact_point0.numpy()[:nv_cap], c_d.rigid_contact_point0.numpy()[:n_dense_cap]
                     )
                     np.testing.assert_array_equal(
-                        c_v.rigid_contact_normal.numpy()[:nv_cap], c_d.rigid_contact_normal.numpy()[:nd_cap]
+                        c_v.rigid_contact_normal.numpy()[:nv_cap], c_d.rigid_contact_normal.numpy()[:n_dense_cap]
                     )
                     np.testing.assert_array_equal(s0_v.body_q.numpy(), s0_d.body_q.numpy())
                     np.testing.assert_array_equal(s0_v.body_qd.numpy(), s0_d.body_qd.numpy())
