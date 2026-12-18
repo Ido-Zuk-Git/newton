@@ -4754,10 +4754,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._body_rel_t = None
         self._articulation_ref_t = None
         self._joint_pivot_rel_t = None
+        self._body_rel_joint_order = None
+        self._body_rel_order_is_identity = True
         if self._connect_count > 0:
             self._body_rel_t = wp.zeros(model.body_count, dtype=wp.vec3, device=model.device)
             self._articulation_ref_t = wp.zeros(model.articulation_count, dtype=wp.vec3, device=model.device)
             self._joint_pivot_rel_t = wp.zeros(model.joint_count, dtype=wp.vec3, device=model.device)
+            order = _parent_first_joint_order(
+                model.articulation_start.numpy(), self._articulation_joint_end.numpy(), model.joint_ancestor.numpy()
+            )
+            self._body_rel_order_is_identity = bool(np.array_equal(order, np.arange(len(order))))
+            self._body_rel_joint_order = wp.array(order, dtype=wp.int32, device=model.device)
         self._build_joint_limit_gap(model)
         if enable_joint_limits is None:
             self._warn_ignored_joint_limits(model)
@@ -8425,6 +8432,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             model.joint_axis,
             model.joint_dof_dim,
             state_in.body_q,
+            self._body_rel_joint_order,
         ]
         shared = self._shared_model_inputs()
         if self._tree_plan is not None and shared is not None and shared["tree"] is not None:
@@ -8482,7 +8490,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                 )
             return
-        if shared is not None:
+        # The shared serial kernel walks the template in stored order, so it needs parents stored first.
+        if shared is not None and self._body_rel_order_is_identity:
             wp.launch(
                 eval_body_relative_poses_shared,
                 dim=model.articulation_count,
@@ -12731,6 +12740,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._connect_row_dir,
                     self._art_to_world,
                     state_in.body_q,
+                    model.body_com,
                     self._body_to_articulation,
                     self._articulation_origin,
                     self._constraint_count,
@@ -34463,3 +34473,30 @@ def _int32_words(array: wp.array) -> wp.array:
     """Return a zero-copy view of a contiguous array's memory as 32-bit words."""
     words = array.size * wp.types.type_size_in_bytes(array.dtype) // 4
     return wp.array(ptr=array.ptr, dtype=wp.int32, shape=(words,), device=array.device, copy=False)
+
+
+def _parent_first_joint_order(
+    articulation_start: np.ndarray, articulation_joint_end: np.ndarray, joint_ancestor: np.ndarray
+):
+    """Return all joint indices with each articulation's tree joints reordered parents first, its root joint first."""
+    order = np.arange(len(joint_ancestor), dtype=np.int32)
+    starts = articulation_start[: len(articulation_joint_end)].tolist()
+    for start, end in zip(starts, articulation_joint_end.tolist(), strict=True):
+        joints = range(start, end)
+        if all(joint_ancestor[j] < j for j in joints):
+            continue
+        placed, pending, out = set(), list(joints), []
+        while pending:
+            ready = [
+                j
+                for j in pending
+                if joint_ancestor[j] < start or joint_ancestor[j] >= end or joint_ancestor[j] in placed
+            ]
+            if not ready:  # not a tree: keep the stored order for the rest
+                out += pending
+                break
+            out += ready
+            placed.update(ready)
+            pending = [j for j in pending if j not in placed]
+        order[start:end] = out
+    return order

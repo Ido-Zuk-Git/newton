@@ -5437,6 +5437,66 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
             np.testing.assert_allclose(rows[1], rows[0], rtol=0.0, atol=1.0e-6)
 
 
+def test_closure_rows_follow_a_joint_listed_before_its_parent(test, device):
+    """A joint listed before the joint that places its parent still gets its parent's root-relative pose.
+
+    The leaf's prismatic joint comes before the fixed joint that places its parent 1 m along x, and a world closure
+    holds the leaf where forward kinematics puts it, so the first step must see no gap and leave the leaf at rest.
+    """
+    inertia = wp.mat33(np.eye(3) * 0.01)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(mass=1.0, inertia=inertia)
+    parent = builder.add_link(mass=1.0, inertia=inertia)
+    leaf = builder.add_link(xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=inertia)
+    joints = [
+        builder.add_joint_fixed(-1, root),
+        builder.add_joint_prismatic(parent, leaf, axis=(1.0, 0.0, 0.0)),
+        builder.add_joint_fixed(root, parent, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity())),
+    ]
+    builder.add_articulation(joints)
+    builder.add_joint_ball(-1, leaf, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()))
+    model = builder.finalize(device=device)
+    gaps, inv_norm = _first_step_closure_gaps(model)
+    test.assertTrue(np.all(inv_norm[:, 0] > 0.0))
+    np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-6)
+    solver = SolverSteel(model, iterations=16)
+    state, out = model.state(), model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    solver.step(state, out, model.control(), None, 1.0 / 240.0)
+    np.testing.assert_allclose(out.joint_qd.numpy(), 0.0, atol=1.0e-5)
+
+
+def test_closure_rows_follow_a_root_joint_listed_after_its_child(test, device):
+    """An articulation whose first stored joint is not its root still composes its relative poses from the root.
+
+    The stored order is B -> C (x-prismatic), world -> A at x, then A -> B 0.25 m along x; a ball closes B's anchor
+    0.25 m along x to C's origin, where forward kinematics puts it. The rows must see no gap at the origin or at
+    2**24 m.
+    """
+    inertia = wp.mat33(np.eye(3) * 0.01)
+    offset = wp.transform((0.25, 0.0, 0.0), wp.quat_identity())
+    for x in (0.0, 2.0**24):
+        with test.subTest(x=x):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            a = builder.add_link(mass=1.0, inertia=inertia)
+            b = builder.add_link(mass=1.0, inertia=inertia)
+            c = builder.add_link(mass=1.0, inertia=inertia)
+            joints = [
+                builder.add_joint_prismatic(b, c, axis=(1.0, 0.0, 0.0), parent_xform=offset),
+                builder.add_joint_fixed(-1, a, parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())),
+                builder.add_joint_fixed(a, b, parent_xform=offset),
+            ]
+            builder.add_articulation(joints)
+            # The closure intentionally parallels the prismatic joint.
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+                builder.add_joint_ball(b, c, parent_xform=offset)
+            model = builder.finalize(device=device)
+            gaps, inv_norm = _first_step_closure_gaps(model)
+            test.assertTrue(np.all(inv_norm[:, 0] > 0.0))
+            np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-6)
+
+
 def _two_ladders_with_a_weld(device):
     """Three copies of a 3-unit and a 2-unit closure ladder, the small one welded between its tips (BALL, REVOLUTE and
     FIXED closures in two articulation size groups)."""
@@ -9434,6 +9494,8 @@ for _name in (
     "test_world_parent_closure_rows_are_translation_invariant",
     "test_second_root_closure_rows_are_translation_invariant",
     "test_closure_rows_do_not_depend_on_the_launch_shape",
+    "test_closure_rows_follow_a_joint_listed_before_its_parent",
+    "test_closure_rows_follow_a_root_joint_listed_after_its_child",
     "test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin",
     "test_sparse_direct_closure_rows_do_not_depend_on_their_packing",
     "test_closure_rebasis_on_the_support_matches_the_full_walk",
