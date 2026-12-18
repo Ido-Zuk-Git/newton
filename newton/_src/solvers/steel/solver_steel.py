@@ -353,6 +353,7 @@ from .sparse_mass_matrix import (
 )
 from .sparse_pgs import _get_pgs_solve_sparse_kernel
 from .tendon import (
+    TENDON_ROW_FRICTION,
     TendonPlan,
     accumulate_tendon_mass_terms_for_size,
     allocate_tendon_slots,
@@ -3933,9 +3934,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 steps a 187-DOF cable in 1.4 ms per frame instead of 37 ms and a 360-DOF Hoberman flower in
                 2.4 ms instead of 199 ms; on a 37-DOF cable the two are within 4%, and on small mechanisms in
                 large batches the dense factor can be faster. Measure the full step before switching.
-                Articulation groups that hold a free rigid body or use the diagonal or sparse mass matrix keep
-                the dense factor, and ``"articulated_body"`` turns off the automatic choice of sparse mass
-                matrices. It requires every tree joint to follow its parent joint in index order and raises
+                Articulation groups that hold a free rigid body, carry tendon mass terms (MuJoCo-style tendon
+                armature, spring-dampers or actuators) or use the diagonal or sparse mass matrix keep the dense
+                factor; a notification that adds tendon mass terms to a group on the articulated-body solve
+                raises :class:`NotImplementedError`. ``"articulated_body"`` turns off the automatic choice of
+                sparse mass matrices. It requires every tree joint to follow its parent joint in index order and raises
                 :class:`NotImplementedError` otherwise. With ``parallel_tree=True`` its factor and solve
                 traverse independent branches in parallel. Construction-only.
             parallel_tree_ab_factor_max_articulations: With ``mass_solve="articulated_body"`` and
@@ -3963,8 +3966,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (a free rigid body counts as six). Contacts, joint limits and mimic rows need
                 ``closure_direct_contacts`` (or ``closure_direct_mimic="factor"``); free rigid bodies, contact
                 warm start, PGS drive rows, distance limits and ``velocity_iterations`` need
-                ``closure_direct_contacts="sweep"``; rod joints, bilateral pre-elimination and
-                ``articulated_contact_response="propagation"`` are unsupported. Unsupported combinations raise
+                ``closure_direct_contacts="sweep"``, as do MuJoCo-style tendon limit and friction-loss rows on the
+                mechanism; rod joints, bilateral pre-elimination, ``articulated_contact_response="propagation"``
+                and tendon mass terms (armature, spring-dampers, actuators) on the mechanism, which the factor's
+                own mass matrix leaves out, are unsupported. Unsupported combinations raise
                 :class:`NotImplementedError` at construction, or at the first step for contacts without
                 ``closure_direct_contacts``. Construction-only.
             closure_direct_eps: Compliance of the closure rows in the sparse direct solve, relative to each
@@ -5142,6 +5147,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 raise NotImplementedError("closure_direct_factor='sparse' requires a CUDA device")
             self._check_ds_sweep_support()
             self._closure_direct_sparse = closure_direct_sparse.DirectSparseBuffers(self)
+            self._check_ds_tendon_support()
             buf = self._closure_direct_sparse
             self._ds_joint_rows = bool(
                 (self._enable_joint_limits and self._joint_limit_sizes) or (buf.n_mimic and not buf.mimic_factor)
@@ -5176,6 +5182,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     "distance limits"
                 )
             self._closure_direct_sparse = closure_direct_sparse.DirectSparseBuffers(self)
+            self._check_ds_tendon_support()
             buf = self._closure_direct_sparse
             self._ds_joint_rows = bool(
                 (self._enable_joint_limits and self._joint_limit_sizes) or (buf.n_mimic and not buf.mimic_factor)
@@ -7809,7 +7816,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         added_sizes = frozenset(new.mass_sizes) - self._tendon_mass_sizes
         if not self._can_add_tendon_mass_sizes(added_sizes, first_tendons=not old.count):
-            changed.append("mass terms on articulations whose mass matrix is diagonal or sparse")
+            changed.append(
+                "mass terms on articulations whose mass matrix is diagonal, sparse, solved by articulated-body passes "
+                "or replaced by the sparse direct closure factor"
+            )
         if changed:
             raise NotImplementedError(
                 f"SolverSteel: this tendon or actuator change alters {', '.join(changed)}; reconstruct the solver."
@@ -7854,10 +7864,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._sparse_mass_matrix_size is not None or self._sparse_diagonal_contact_solve or self._latency_fused
         ):
             return False
+        ds_size = self._closure_direct_sparse.size if self._closure_direct_sparse is not None else None
         return not any(
             size in self._diagonal_mass_sizes
             or size == self._sparse_mass_matrix_size
             or size == self._sparse_diagonal_response_size
+            or size in self._articulated_body_sizes
+            or size == ds_size
             for size in sizes
         )
 
@@ -14963,6 +14976,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and size != self._sparse_diagonal_response_size
             and not self._execution_plan.use_diagonal_mass(size)
             and not np.any(is_free_rigid[self._group_to_art[size].numpy()] != 0)
+            # Tendon mass terms (K J^T J, coupling DOFs across the tree) enter the assembled H only.
+            and size not in self._tendon_mass_sizes
         )
         if not self._articulated_body_sizes:
             return
@@ -20317,6 +20332,33 @@ class SolverSteel(SolverBase, CouplingInterface):
         if unsupported:
             raise NotImplementedError(f"closure_direct_contacts='sweep' does not support {'; '.join(unsupported)}")
 
+    def _check_ds_tendon_support(self) -> None:
+        """Reject the tendon terms the sparse direct closure solve would leave out of its mechanism.
+
+        The closure factor assembles its own mass matrix (CRBA, armature and implicit drive terms), so tendon mass
+        terms (armature, spring-dampers and actuators) on the mechanism never enter its solve, also when a
+        notification switches them on later (:meth:`_can_add_tendon_mass_sizes`). Tendon limit and friction-loss rows
+        are regular dense rows, which only ``closure_direct_contacts="sweep"`` sweeps.
+        """
+        tendon = self._tendon
+        size = self._closure_direct_sparse.size
+        unsupported = []
+        if size in self._tendon_mass_sizes:
+            unsupported.append("tendon armature, spring-dampers and actuators (tendon mass terms)")
+        if not self._closure_ds_sweep and tendon.has_rows:
+            art = tendon.art_np
+            on_mechanism = (art >= 0) & (self._model_plan.response_dof_count[np.maximum(art, 0)] == size)
+            if np.any(tendon.limited_np() & on_mechanism):
+                unsupported.append("tendon limit rows")
+            if np.any(on_mechanism & ((tendon.flags_np & int(TENDON_ROW_FRICTION)) != 0)):
+                unsupported.append("tendon friction-loss rows")
+        if unsupported:
+            sweeps_rows = self._closure_ds_sweep or size in self._tendon_mass_sizes
+            hint = "" if sweeps_rows else "; closure_direct_contacts='sweep' sweeps tendon rows"
+            raise NotImplementedError(
+                f"closure_direct_factor='sparse' does not support {', '.join(unsupported)} on the looped mechanism{hint}"
+            )
+
     def _check_ds_compact_support(self) -> None:
         """Reject the contact options the sparse direct solve's compact contact rows do not implement.
 
@@ -20332,7 +20374,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ("contact_compliance", self._contact_compliance),
                 ("steel:adhesion", self._adhesion_enabled),
                 ("joint friction rows", bool(self._joint_friction_warp_kernels)),
-                ("tendon friction-loss rows", self._tendon.has_friction_rows),
                 ("joint velocity limits", self._enable_joint_velocity_limits),
                 (
                     "mesh recovery contacts (textured SDF meshes)",

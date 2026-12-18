@@ -334,6 +334,34 @@ def test_tendon_armature_couples_joint_inertia(test, device):
             test.assertAlmostEqual(run.qd("m2"), accel[1] * steps * dt, delta=1.0e-4)
 
 
+def test_tendon_mass_terms_keep_the_dense_factor_under_articulated_body_solve(test, device):
+    """``mass_solve="articulated_body"`` leaves an articulation with tendon mass terms on the dense factor.
+
+    The articulated-body passes have no place for the off-tree ``J^T J``: on the sliders of
+    :func:`test_tendon_armature_couples_joint_inertia` they dropped the coupling (m2 stayed at rest). The dense factor
+    holds it, so the closed form holds. A notification that adds tendon armature to a two-hinge chain on the
+    articulated-body passes raises instead of leaving the armature out.
+    """
+    a, dt, steps = 0.5, 1.0e-3, 200
+    mjcf = f"""<mujoco>{_HEAD}<worldbody>
+      {_frame(_slider("m1", "0 -0.2 1", axis="1 0 0") + _slider("m2", "0 0.2 1", axis="1 0 0", mass=2.0))}
+    </worldbody><tendon><fixed armature="{a}"><joint joint="m1" coef="1"/><joint joint="m2" coef="2"/></fixed>
+    </tendon></mujoco>"""
+    jac = np.array([1.0, 2.0])
+    accel = np.linalg.solve(np.diag([1.0, 2.0]) + a * np.outer(jac, jac), [1.0, 0.0])
+    run = _Run(mjcf, device, joint_f={"m1": 1.0}, iterations=8, mass_solve="articulated_body")
+    run.step(dt, steps)
+    test.assertAlmostEqual(run.qd("m1"), accel[0] * steps * dt, delta=1.0e-4)
+    test.assertAlmostEqual(run.qd("m2"), accel[1] * steps * dt, delta=1.0e-4)
+    chain = f"""<mujoco>{_NO_GRAVITY}<worldbody>{_base(_arm("h1", "0 0 0", _arm("h2", "0.5 0 0")))}</worldbody>
+      <tendon><fixed armature="0"><joint joint="h1" coef="1"/><joint joint="h2" coef="1"/></fixed></tendon></mujoco>"""
+    run = _Run(chain, device, gravity=0.0, mass_solve="articulated_body")
+    test.assertTrue(run.solver._articulated_body_sizes)
+    run.model.mujoco.tendon_armature.fill_(0.5)
+    with test.assertRaisesRegex(NotImplementedError, "articulated-body passes"):
+        run.solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
+
+
 def test_tendon_implicit_spring_survives_large_steps(test, device):
     """With tendon_passive_mode="implicit" a stiff tendon spring stays bounded at omega * dt = 4.6."""
     mjcf = f"""<mujoco>{_HEAD}<worldbody>
@@ -1443,6 +1471,7 @@ for _name in (
     "test_tendon_anchor_on_a_world_fixed_body_is_static",
     "test_tendon_servo_saturates_at_its_force_range",
     "test_tendon_armature_couples_joint_inertia",
+    "test_tendon_mass_terms_keep_the_dense_factor_under_articulated_body_solve",
     "test_tendon_implicit_spring_survives_large_steps",
     "test_tendon_passive_mode_is_validated",
     "test_tendon_lengths_include_tendons_without_rows",
