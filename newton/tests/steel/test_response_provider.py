@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel.provider_response import ProviderPropagation
 from newton.solvers import SolverSteel
 
 
@@ -44,7 +45,7 @@ class TestResponseProvider(unittest.TestCase):
                 builder.add_shape_sphere(body, radius=0.1)
                 model = builder.finalize(device=wp.get_device())
                 provider = _Impulse(model)
-                solver = SolverSteel(model, response_provider=provider)
+                solver = SolverSteel(model, _response_provider=provider)
                 state, out = model.state(), model.state()
                 solver.step(state, out, None, None, 0.01)
                 self.assertEqual(provider.calls, ["prepare", "finish"])
@@ -52,7 +53,7 @@ class TestResponseProvider(unittest.TestCase):
                 np.testing.assert_allclose(out.joint_qd.numpy(), provider.result.numpy(), atol=1e-6)
                 self.assertAlmostEqual(float(out.joint_q.numpy()[0]), 0.0025, places=6)
                 with self.assertRaises(AttributeError):
-                    solver.response_provider = None
+                    solver._response_provider = None
                 solver = SolverSteel(model)
                 solver.step(state, out, None, None, 0.01)
                 self.assertEqual(len(provider.calls), 2)
@@ -77,7 +78,7 @@ class TestResponseProvider(unittest.TestCase):
         provider = Coupled(model)
         L = np.array([[2, 0], [1, 1]], dtype=np.float32)
         provider.factor = wp.array(L[None], device=model.device)
-        solver = SolverSteel(model, response_provider=provider, enable_joint_velocity_limits=True)
+        solver = SolverSteel(model, _response_provider=provider, enable_joint_velocity_limits=True)
         state, out = model.state(), model.state()
         solver.step(state, out, None, None, 0.01)
         # H^-1 e_x = (0.5, -0.5). Limiting x transfers velocity to y.
@@ -87,8 +88,6 @@ class TestResponseProvider(unittest.TestCase):
         self.assertEqual(provider.calls, ["prepare", "finish"])
 
     def test_empty_propagation_workspace(self):
-        from newton._src.solvers.steel.provider_response import ProviderPropagation
-
         model = newton.ModelBuilder().finalize(device=wp.get_device())
         workspace = ProviderPropagation(SimpleNamespace(model=model, _size_groups={}))
         self.assertEqual(workspace.W.shape, (0, 6, 1))
@@ -101,7 +100,7 @@ class TestResponseProvider(unittest.TestCase):
         model = builder.finalize(device=wp.get_device())
         SolverSteel(model)
         with self.assertRaisesRegex(ValueError, "kinematic DOFs"):
-            SolverSteel(model, response_provider=_Impulse(model))
+            SolverSteel(model, _response_provider=_Impulse(model))
 
     def test_incompatible_passes(self):
         b = newton.ModelBuilder()
@@ -115,7 +114,7 @@ class TestResponseProvider(unittest.TestCase):
             {"enable_sleeping": True},
         ):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
-                SolverSteel(model, response_provider=_Impulse(model), **settings)
+                SolverSteel(model, _response_provider=_Impulse(model), **settings)
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA propagation")
     def test_provider_impulse_across_branches(self):
@@ -143,7 +142,7 @@ class TestResponseProvider(unittest.TestCase):
                 p.factor = wp.array(np.array([[[2, 0], [1, 1]]], dtype=np.float32), device=model.device)
                 solver = SolverSteel(
                     model,
-                    response_provider=p,
+                    _response_provider=p,
                     articulated_contact_response="propagation",
                     solve_mode=mode,
                     iterations=12,
@@ -175,7 +174,7 @@ class TestResponseProvider(unittest.TestCase):
             model,
             30,
             24,
-            response_provider=Identity(),
+            _response_provider=Identity(),
             propagation_same_articulation_rows=False,
             nesterov_momentum=False,
         )

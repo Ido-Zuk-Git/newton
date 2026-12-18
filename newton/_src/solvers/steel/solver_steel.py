@@ -2565,7 +2565,11 @@ class SolverSteel(SolverBase, CouplingInterface):
     )
 
     # Constructor options. Most are fixed at construction; the _StepOption ones are read at every step.
-    response_provider = _ConstructionOption()
+    @property
+    def _response_provider(self):
+        """Private, construction-only extension. No cross-version compatibility guarantee."""
+        return self._installed_response
+
     solve_mode = _ConstructionOption()
     iterations = _ConstructionOption()
     baumgarte = _StepOption(lambda name, value: float(value))
@@ -2886,7 +2890,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self,
         model: Model,
         *,
-        response_provider=None,
+        _response_provider=None,
         solve_mode: Literal["serial", "colored"] = "serial",
         iterations: int = 12,
         baumgarte: float = 0.2,
@@ -3010,7 +3014,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Args:
             model: Model to simulate.
-            response_provider: Internal extension point with a version-specific ABI. Its ``prepare(solver, state_in, state_aug,
+            _response_provider: Internal extension point with a version-specific ABI. Its ``prepare(solver, state_in, state_aug,
                 control, contacts, dt)`` may update the free velocity and matching response factors
                 in place before constraint assembly. Its ``finish`` receives the same arguments
                 after the velocity solve and before integration. Only the lower triangles of
@@ -4167,7 +4171,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_compliance = bool(contact_compliance)
         self._compliance = None
         super().__init__(model)
-        self._response_provider = response_provider
+        self._installed_response = _response_provider
         self._solve_mode = solve_mode
         if model.requires_grad:
             raise NotImplementedError("SolverSteel does not support gradients (model.requires_grad=True).")
@@ -4537,7 +4541,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         bool(enable_sleeping)
                         and not colored
                         and (
-                            response_provider is None
+                            _response_provider is None
                             or self._contact_torsion_enabled
                             or self._propagation_same_articulation_rows
                         ),
@@ -4683,11 +4687,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Fully kinematic free bodies are removed from the response mapping; their
         # prescribed motion enters the contact targets of the rows that touch them.
         self._model_plan = _SteelModelPlan.build(
-            model, self._kinematic_dof_mask_host, dense_response=response_provider is not None
+            model, self._kinematic_dof_mask_host, dense_response=_response_provider is not None
         )
-        if response_provider is not None:
-            if not all(callable(getattr(response_provider, name, None)) for name in ("prepare", "finish")):
-                raise TypeError("response_provider must implement prepare and finish")
+        if _response_provider is not None:
+            if not all(callable(getattr(_response_provider, name, None)) for name in ("prepare", "finish")):
+                raise TypeError("_response_provider must implement prepare and finish")
             for condition, option in (
                 # Providers address raw joint velocities. Prescribed roots can be
                 # omitted from the factored response, invalidating that indexing.
@@ -4696,7 +4700,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (self._enable_bilateral_preelimination, "bilateral pre-elimination"),
                 (self._velocity_iterations, "velocity iterations"),
                 (
-                    self._enable_sleeping and not callable(getattr(response_provider, "mark_awake", None)),
+                    self._enable_sleeping and not callable(getattr(_response_provider, "mark_awake", None)),
                     "sleeping without mark_awake",
                 ),
                 (self._propagation_same_articulation_rows, "tree path refinement"),
@@ -4706,7 +4710,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (np.any(self._model_plan.loop_joint_articulation >= 0), "loop joints"),
             ):
                 if condition:
-                    raise ValueError(f"response_provider is incompatible with {option}")
+                    raise ValueError(f"_response_provider is incompatible with {option}")
         if self._color_immediate:
             # With one responding articulation per world, each contact conflicts
             # with every other contact in that world. Its colors are singletons
@@ -4895,7 +4899,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._articulation_constraint_max = self._requested_dense_max_constraints
         if self._response_provider is not None and self._connect_count:
-            raise ValueError("response_provider is incompatible with loop closures")
+            raise ValueError("_response_provider is incompatible with loop closures")
         self._setup_diagonal_mass(model)
         self._setup_sparse_diagonal(model)
         self._setup_sparse_mass_matrix(model)
@@ -5163,7 +5167,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._no_torsion_radius = wp.zeros(1, dtype=wp.float32, device=model.device)
         self._allocate_propagation_buffers(model)
         self._provider_propagation = None
-        if self._propagation_active and response_provider is not None:
+        if self._propagation_active and _response_provider is not None:
             self._provider_propagation = ProviderPropagation(self)
         if (
             self._rod_material is not None
