@@ -98,3 +98,68 @@ class TestResponseProvider(unittest.TestCase):
         ):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 SolverSteel(model, response_provider=_Impulse(model), **settings)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA propagation")
+    def test_provider_impulse_across_branches(self):
+        # The first slider has no contacts and no common moving ancestor
+        # with the second. Only the published factor couples the two.
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        joints = []
+        for axis in (newton.Axis.X, newton.Axis.Z):
+            body = b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            joints.append(b.add_joint_prismatic(-1, body, axis=axis))
+        b.add_articulation(joints)
+        b.add_shape_sphere(body, radius=0.1, cfg=b.ShapeConfig(mu=0.0))
+        b.add_ground_plane(height=-0.1)
+        model = b.finalize(device="cuda:0")
+
+        class Coupled(_Impulse):
+            def prepare(self, solver, *args):
+                super().prepare(solver, *args)
+                wp.copy(solver._L_by_size[2], self.factor)
+
+        for mode in ("serial", "colored"):
+            with self.subTest(mode=mode):
+                p = Coupled(model)
+                p.velocity.assign(np.array([0, -0.25], dtype=np.float32))
+                p.factor = wp.array(np.array([[[2, 0], [1, 1]]], dtype=np.float32), device=model.device)
+                solver = SolverSteel(
+                    model,
+                    response_provider=p,
+                    articulated_contact_response="propagation",
+                    solve_mode=mode,
+                    iterations=12,
+                    nesterov_momentum=False,
+                )
+                a, out = model.state(), model.state()
+                newton.eval_fk(model, a.joint_q, a.joint_qd, a)
+                pipe = newton.CollisionPipeline(model)
+                contacts = pipe.contacts()
+                pipe.collide(a, contacts)
+                solver.step(a, out, None, contacts, 0.01)
+                self.assertGreater(solver._propagation_constraint_count.numpy()[0], 0)
+                # H^-1 e_z = (-0.5, 1). Stopping z must change x too.
+                np.testing.assert_allclose(p.result.numpy(), [-0.125, 0.0], atol=2e-4)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA propagation")
+    def test_provider_pinch_block(self):
+        from newton.tests.steel.test_pinch_blocks import _blocks, _build, _settle  # noqa: PLC0415
+
+        class Identity:
+            def prepare(self, *args):
+                pass
+
+            def finish(self, *args):
+                pass
+
+        model, expected = _build("cuda:0", "free_box")
+        solver, state = _settle(
+            model,
+            30,
+            24,
+            response_provider=Identity(),
+            propagation_same_articulation_rows=False,
+            nesterov_momentum=False,
+        )
+        self.assertEqual(_blocks(solver, "propagation"), expected)
+        self.assertTrue(np.isfinite(state.body_q.numpy()).all())

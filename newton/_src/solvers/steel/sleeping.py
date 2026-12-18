@@ -68,6 +68,7 @@ class _SleepState:
         self.quiet_age = wp.zeros(count, dtype=float, device=device)
         self.root_awake = wp.zeros(count, dtype=int, device=device)
         self.root_veto = wp.zeros(count, dtype=int, device=device)
+        self.provider_wake = wp.empty_like(self.root_veto) if solver.response_provider is not None else None
         self.root_supported = wp.zeros(count, dtype=int, device=device)
         self.root_ready = wp.ones(count, dtype=int, device=device)
         self.old_group_wake = wp.zeros(count, dtype=int, device=device)
@@ -385,6 +386,10 @@ class _SleepState:
             ],
             device=device,
         )
+        if self.provider_wake is not None:
+            self.provider_wake.zero_()
+            self.solver.response_provider.mark_awake(self.solver, self.provider_wake)
+            wp.launch(_veto_pinned, self.parent.size, [self.parent, self.provider_wake, self.root_veto], device=device)
         wp.launch(_veto_pinned, self.parent.size, [self.parent, self.pinned, self.root_veto], device=device)
         wp.launch(_veto_pinned, self.parent.size, [self.parent, self.changed, self.root_veto], device=device)
         self.changed.zero_()

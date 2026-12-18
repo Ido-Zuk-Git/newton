@@ -336,6 +336,7 @@ from .kernels import (
     zero_unattached_parent_wrenches,
 )
 from .propagation_block import PropagationBlock
+from .provider_response import ProviderPropagation
 from .rod import RodMaterial, build_propagation_rod_loop_rows
 from .sleeping import _publish_body_awake, _SleepState
 from .sparse_contact import (
@@ -3016,8 +3017,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``solver._L_by_size`` (positive Cholesky factors) and ``solver._v_hat`` may
                 be modified in prepare. Read ``solver._v_out`` in finish. All other solver,
                 state and augmented arrays are borrowed, read-only and valid only during
-                the call. Requires fresh dense factors, immediate response, no sleeping,
-                loop closures, pre-elimination or subsequent velocity passes. The
+                the call. Requires fresh dense factors and no loop closures,
+                pre-elimination or subsequent velocity passes. For sleeping, implement
+                ``mark_awake(solver, mask)`` to flag every articulation with an incoming
+                load in a cleared int32 array before island selection. Propagation
+                projects the new factor to body space instead of using tree inertia. The
                 provider owns its buffers, must support the selected solver configuration, and
                 must enqueue capture-safe operations on the current stream during graph capture.
             solve_mode: Gauss-Seidel sweep order of the matrix-free solve, which never assembles
@@ -4526,9 +4530,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                         "contact torsion with contact_compliance=True",
                         self._contact_torsion_enabled and self._contact_compliance and colored,
                     ),
-                    # Sleeping is tested only with the colored sweep, not with the serial sweep's
-                    # torsion and same-articulation rows.
-                    ("enable_sleeping=True", bool(enable_sleeping) and not colored),
+                    # The provider's serial projection uses ordinary body rows only.
+                    # Native serial tree paths and torsion still require separate validation.
+                    (
+                        "enable_sleeping=True",
+                        bool(enable_sleeping)
+                        and not colored
+                        and (
+                            response_provider is None
+                            or self._contact_torsion_enabled
+                            or self._propagation_same_articulation_rows
+                        ),
+                    ),
                     (f"friction_mode={self._friction_mode!r}", self._friction_mode != "fixed_normal" and not colored),
                 )
                 if requested
@@ -4679,8 +4692,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (self._ivt_buffers is not None, "implicit velocity terms"),
                 (self._enable_bilateral_preelimination, "bilateral pre-elimination"),
                 (self._velocity_iterations, "velocity iterations"),
-                (self._articulated_contact_response != "immediate", "propagation"),
-                (self._enable_sleeping, "sleeping"),
+                (
+                    self._enable_sleeping and not callable(getattr(response_provider, "mark_awake", None)),
+                    "sleeping without mark_awake",
+                ),
+                (self._propagation_same_articulation_rows, "tree path refinement"),
+                (self._propagation_interval != 1, "deferred propagation"),
                 (self._update_mass_matrix_interval != 1, "cached mass factors"),
                 (self._mass_solve != "cholesky", "articulated-body response"),
                 (np.any(self._model_plan.loop_joint_articulation >= 0), "loop joints"),
@@ -5142,6 +5159,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_torsion_next = wp.full(propagation_torsion_shape, -1, dtype=wp.int32, device=model.device)
         self._no_torsion_radius = wp.zeros(1, dtype=wp.float32, device=model.device)
         self._allocate_propagation_buffers(model)
+        self._provider_propagation = None
+        if self._propagation_active and response_provider is not None:
+            self._provider_propagation = ProviderPropagation(self)
         if (
             self._rod_material is not None
             and self._propagation_active
@@ -8950,6 +8970,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._paired_response_secondary_groups = None
         self._paired_factor_coordinates = False
         self._factor_coordinate_contact_triples = False
+        if self._response_provider is not None:
+            # Paired solves cache inverse factors before prepare replaces L.
+            return
         candidate_sizes = frozenset(
             size
             for size in self._size_groups
@@ -17390,7 +17413,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._propagation_serial_units:
             self._propagation_needs_body_map = True
 
-        if self._propagation_cached_response and model.device.is_cuda:
+        if self._response_provider is None and self._propagation_cached_response and model.device.is_cuda:
             cache_bodies = min(self._max_propagation_bodies, self._propagation_cached_response_body_max)
             for size in self._propagation_tree_sizes:
                 # The cached-response setup kernel covers 0/1-DOF and free-root trees only.
@@ -18578,6 +18601,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._propagation_joint_S_flat],
             device=model.device,
         )
+        if self._provider_propagation is not None:
+            # Kinematics above still drive the native twist refresh.
+            return
         material = None
         if self._rod_material is not None:
             material = self._rod_material.scatter_joint_blocks(model)
@@ -18805,7 +18831,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._propagation_body_split_seen, self._propagation_joint_split],
             device=model.device,
         )
-        for size in self._propagation_tree_sizes:
+        tree_sizes = self._propagation_tree_sizes
+        if self._provider_propagation is not None:
+            self._provider_propagation.project(self, state_aug)
+            tree_sizes = ()
+        for size in tree_sizes:
             arts = self._propagation_tree_arts[size]
             n_arts = self._propagation_tree_art_count[size]
             factor_inputs = [
@@ -19216,6 +19246,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Worlds on the cached path apply the cached responses; the tree walk skips them.
         """
+        if self._provider_propagation is not None:
+            self._provider_propagation.apply(self)
+            return
         model = self.model
         if self._propagation_cached_gemv_kernel is not None:
             wpb = _PROPAGATION_WORLDS_PER_BLOCK
@@ -20101,6 +20134,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._sparse_diagonal_contact_solve
             # Its row passes take no global torsion lists.
             and self._mfgs_torsion_link_rows is None
+            and self._provider_propagation is None  # The fused tree walk assumes the original inertia.
             and bool(self._kernel_overrides.get("propagation_latency_fused", True))
             and 0 < self._world_count <= model.device.sm_count
             # Ordered (deterministic) rows step the momentum in row order, which the loop does not.
