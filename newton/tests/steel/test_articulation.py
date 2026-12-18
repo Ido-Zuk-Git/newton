@@ -145,7 +145,7 @@ def test_loop_closure_is_enforced(test, device):
 def test_open_closure_at_a_singular_pose_closes(test, device, overrides=None, dense=None):
     """Close a loop authored 1.9 m open along the axis of a straight chain, which the tree cannot move to first order.
 
-    ``overrides`` selects the sparse direct solve, whose rows kernel clamps the error separately; ``dense`` is its route.
+    ``overrides`` selects the sparse direct solve, which builds its rows in its own kernel; ``dense`` is its route.
     """
     model = _tree(device, 7, loop=True)
     for preelimination in (False, True) if overrides is None else (False,):
@@ -184,10 +184,66 @@ def test_far_open_hinge_closure_closes(test, device):
             test.assertLess(_loop_anchor_gap(model, state_0, newton.JointType.REVOLUTE), 1.0e-3)
 
 
+def test_open_closure_errors_saturate_together(test, device, overrides=None, dense=None):
+    """Scale an open closure's normalized errors by one factor, so its correction keeps its direction.
+
+    A world anchor 0.3 m along x and 0.25 m along y from the tip of two hinged links leaves point rows above
+    ``CONNECT_PHI_MAX`` by different amounts; clamping each row instead would change the ratio between them.
+    """
+    for basis in ("world", "eig"):
+        with test.subTest(closure_row_basis=basis):
+            b = newton.ModelBuilder()
+            links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)) for _ in range(2)]
+            joints = [
+                b.add_joint_revolute(
+                    -1 if i == 0 else links[0],
+                    link,
+                    axis=(0.0, 1.0, 0.0) if i == 0 else (1.0, 0.0, 0.0),
+                    parent_xform=wp.transform((0.0, 0.0, 1.5) if i == 0 else (0.0, 0.0, -0.1), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
+                )
+                for i, link in enumerate(links)
+            ]
+            b.add_articulation(joints)
+            parent_anchor, child_anchor = np.array([0.3, 0.25, 1.2]), np.array([0.0, 0.0, -0.1])
+            b.add_joint_ball(
+                -1,
+                links[1],
+                parent_xform=wp.transform(wp.vec3(*parent_anchor), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(*child_anchor), wp.quat_identity()),
+            )
+            model = b.finalize(device=device)
+            with kernel_overrides(overrides or {}):
+                solver = SolverSteel(model, closure_row_basis=basis)
+            if overrides is not None:
+                test.assertEqual(solver._closure_direct_sparse.dense, dense)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            tip = state_0.body_q.numpy()[links[1]].astype(np.float64)
+            gap = parent_anchor - (tip[:3] + _quat_rotate_np(tip[3:], child_anchor))
+            solver.step(state_0, state_1, model.control(), None, DT)
+            slot, world = int(solver._connect_slot.numpy()[0]), int(solver._connect_world.numpy()[0])
+            inv_norm = solver._connect_row_inv_norm.numpy()[0, :3].astype(np.float64)
+            dirs = solver._connect_row_dir.numpy()[0, :3].astype(np.float64)
+            raw = (dirs @ gap) * inv_norm
+            peak = np.abs(raw).max()
+            test.assertGreater(peak, steel_kernels.CONNECT_PHI_MAX)
+            test.assertGreater(np.sort(np.abs(raw))[-2], steel_kernels.CONNECT_PHI_MAX)
+            phi = solver._phi.numpy()[world, slot : slot + 3]
+            np.testing.assert_allclose(phi, raw * (steel_kernels.CONNECT_PHI_MAX / peak), rtol=1.0e-4, atol=1.0e-6)
+
+
+def _quat_rotate_np(q_xyzw, v):
+    """Rotate ``v`` by the unit quaternion ``q_xyzw`` (float64)."""
+    xyz, w = np.asarray(q_xyzw[:3]), float(q_xyzw[3])
+    t = 2.0 * np.cross(xyz, v)
+    return v + w * t + np.cross(xyz, t)
+
+
 def test_nan_world_anchor_reaches_the_state(test, device, overrides=None, dense=None):
     """Carry a NaN in a world-parent closure anchor into the state, where finiteness checks see it.
 
-    The closure error is clamped only when finite, so the NaN does not turn into a finite pull. A BALL closure's NaN
+    The closure error is saturated only when finite, so the NaN does not turn into a finite pull. A BALL closure's NaN
     anchor position reaches its point rows; a REVOLUTE closure's NaN child anchor rotation reaches only its hinge rows.
     """
     nan = float("nan")
@@ -1450,6 +1506,7 @@ for _name in (
 for _name in (
     "test_open_closure_at_a_singular_pose_closes",
     "test_far_open_hinge_closure_closes",
+    "test_open_closure_errors_saturate_together",
     "test_nan_world_anchor_reaches_the_state",
     "test_nan_closure_jacobian_leaves_the_row_inert",
     "test_nan_error_along_an_inert_row_stays_out_of_the_live_rows",
@@ -9675,6 +9732,7 @@ for _name in (
 for _route, _dense, _max_dofs in (("block", False, 0), ("dense", True, 7)):
     for _name in (
         "test_open_closure_at_a_singular_pose_closes",
+        "test_open_closure_errors_saturate_together",
         "test_nan_world_anchor_reaches_the_state",
         "test_nan_closure_jacobian_leaves_the_row_inert",
         "test_nan_error_along_an_inert_row_stays_out_of_the_live_rows",

@@ -311,6 +311,7 @@ from .kernels import (
     restore_body_velocities,
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
+    saturate_connect_phi,
     scale_propagation_split_response,
     scale_shape_friction,
     scatter_augmented_drive_dof_K,
@@ -8258,6 +8259,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                         ],
                         device=model.device,
                     )
+            wp.launch(
+                saturate_connect_phi,
+                dim=self._connect_count,
+                inputs=[
+                    self._connect_slot,
+                    self._connect_art,
+                    self._connect_rows,
+                    self._art_group_idx,
+                    self._art_to_world,
+                ],
+                outputs=[self._phi],
+                device=model.device,
+            )
 
     def _setup_shared_articulation_model(self) -> None:
         """Detect articulations that share one layout and gather the layout of the first.

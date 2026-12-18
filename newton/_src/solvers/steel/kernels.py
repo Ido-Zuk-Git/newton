@@ -6395,9 +6395,9 @@ def rebasis_connect_rows_for_size(
     and the relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only
     through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8``, when its norm is NaN, or when
     the norm of its responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
-    as :func:`populate_connect_J_for_size` normalizes them, and a live row's finite normalized ``phi`` is clamped to
-    ``CONNECT_PHI_MAX`` (a non-finite one passes through). ``phi`` and the target rotate by :func:`_rotate_rows`, so a
-    NaN along a direction a row does not weigh stays out of it. ``connect_row_dir`` keeps each row's direction for the
+    as :func:`populate_connect_J_for_size` normalizes them, and :func:`saturate_connect_phi` then saturates each
+    closure's normalized errors. ``phi`` and the target rotate by :func:`_rotate_rows`, so a NaN along a direction a
+    row does not weigh stays out of it. ``connect_row_dir`` keeps each row's direction for the
     force report.
 
     The rows are read and written only on the closure's support: the sorted local DOFs of the two bodies' ancestor
@@ -6503,8 +6503,6 @@ def rebasis_connect_rows_for_size(
             t_i = float(0.0)
             if inv[i] > 0.0:
                 p_i = phi[i] * inv[i]
-                if wp.isfinite(p_i):
-                    p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
                 t_i = tgt[i] * inv[i]
             world_phi[world, s0 + i] = p_i
             world_target_velocity[world, s0 + i] = t_i
@@ -6594,8 +6592,6 @@ def rebasis_connect_rows_for_size(
             t_i = float(0.0)
             if hinv[i] > 0.0:
                 p_i = hphi[i] * hinv[i]
-                if wp.isfinite(p_i):
-                    p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
                 t_i = htgt[i] * hinv[i]
             world_phi[world, s3 + i] = p_i
             world_target_velocity[world, s3 + i] = t_i
@@ -6620,8 +6616,7 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    A finite normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A row with ``|J|^2 <= 1e-8`` or a NaN norm is left
-    inert and returns zero.
+    A row with ``|J|^2 <= 1e-8`` or a NaN norm is left inert and returns zero.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
@@ -6634,9 +6629,6 @@ def _finish_connect_row(
         for d in range(n_dofs):
             J_group[group_idx, slot, d] *= inv_norm
         row_phi *= inv_norm
-        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
-        if wp.isfinite(row_phi):
-            row_phi = wp.clamp(row_phi, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
         row_target *= inv_norm
     else:
         for d in range(n_dofs):
@@ -6649,6 +6641,18 @@ def _finish_connect_row(
     world_phi[world, slot] = row_phi
     world_target_velocity[world, slot] = row_target
     return inv_norm
+
+
+@wp.func
+def _saturate_closure_phi(world: int, base_slot: int, rows: int, peak: float, world_phi: wp.array2d[float]):
+    """Scale a closure's finite normalized errors together when the largest, ``peak``, exceeds ``CONNECT_PHI_MAX``."""
+    if peak > CONNECT_PHI_MAX:
+        scale = CONNECT_PHI_MAX / peak
+        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
+        for i in range(rows):
+            phi = world_phi[world, base_slot + i]
+            if wp.isfinite(phi):
+                world_phi[world, base_slot + i] = phi * scale
 
 
 @wp.func
@@ -6818,24 +6822,27 @@ def populate_connect_J_for_size(
     ``phi`` and target). ``connect_row_inv_norm`` keeps each row's factor (zero when
     inert) so a solved impulse maps back to a force. The normalized error is ``phi / |J|``;
     near a singular configuration ``|J|`` is small, and an open gap along that row asks for a
-    joint-space speed of ``baumgarte * phi / (dt |J|)``. ``CONNECT_PHI_MAX`` saturates the
-    finite normalized error of every closure row (point, hinge and weld rows alike), which bounds
-    the row's position correction (the Baumgarte bias, or the spring term of the implicit direct
-    bias); ``J``, the target velocity and the force mapping are unchanged. On a row that is not
-    degenerate, a non-finite normalized error passes through the clamp unchanged.
+    joint-space speed of ``baumgarte * phi / (dt |J|)``. :func:`saturate_connect_phi` then
+    saturates each closure's finite normalized errors together at ``CONNECT_PHI_MAX``: all of its
+    rows (point, hinge and weld rows alike) are scaled by one factor so the largest is at most that
+    bound, which bounds the closure's position correction (the Baumgarte bias, or the spring term
+    of the implicit direct bias) and keeps its direction; ``J``, the target velocity and the force
+    mapping are unchanged. On a row that is not degenerate, a non-finite normalized error passes
+    through unscaled.
 
     The gap and lever arms are measured from the articulation's reference point
     ``articulation_ref_t`` (see :func:`eval_body_relative_poses`), not from world positions.
     Each anchor is a reference plus a small offset: a body of an articulation (the closure's, or
     a kinematic parent's) takes that articulation's reference and its root-relative position
     ``body_rel_t``; the world anchor of a world-parent closure is its own reference; a body
-    outside every articulation takes its ``body_q`` position. The large parts are subtracted first, which is exact for nearby points,
-    and only then the offsets are added. The world poses of an articulation far from the origin
-    carry the float32 rounding of its position, which the gap of two nearby anchors would
-    inherit and the normalization above would amplify. A rotation DOF turns the anchors about its
-    joint's pivot from the same relative poses (``joint_pivot_rel_t``, or the child COM for FREE
-    and DISTANCE joints), so an anchor on a hinge axis stays inert there too. ``connect_lever``
-    keeps the parent and child anchors relative to each body's COM, for the force report.
+    outside every articulation takes its ``body_q`` position. The large parts are subtracted
+    first, which is exact for nearby points, and only then the offsets are added. The world poses
+    of an articulation far from the origin carry the float32 rounding of its position, which the
+    gap of two nearby anchors would inherit and the normalization above would amplify. A rotation
+    DOF turns the anchors about its joint's pivot from the same relative poses
+    (``joint_pivot_rel_t``, or the child COM for FREE and DISTANCE joints), so an anchor on a hinge
+    axis stays inert there too. ``connect_lever`` keeps the parent and child anchors relative to
+    each body's COM, for the force report.
     With ``defer`` nonzero every row is written unnormalized (the point rows and a FIXED
     closure's rotation rows along the world axes), and :func:`rebasis_connect_rows_for_size`
     rotates each row group into its eigenbasis and normalizes it. ``connect_row_dir`` keeps each
@@ -7036,6 +7043,38 @@ def populate_connect_J_for_size(
         world_phi,
         world_target_velocity,
     )
+
+
+@wp.kernel
+def saturate_connect_phi(
+    connect_slot: wp.array[int],
+    connect_art: wp.array[int],
+    connect_rows: wp.array[int],
+    art_group_idx: wp.array[int],
+    art_to_world: wp.array[int],
+    # outputs
+    world_phi: wp.array2d[float],
+):
+    """Scale each closure's finite normalized errors together so the largest is at most ``CONNECT_PHI_MAX``.
+
+    Runs after the row builder (and :func:`rebasis_connect_rows_for_size`, or the sparse direct row builder) has written
+    and normalized every row of the closure. One thread per closure.
+    """
+    k = wp.tid()
+    base_slot = connect_slot[k]
+    if base_slot < 0:
+        return
+    art = connect_art[k]
+    if art_group_idx[art] < 0:
+        return
+    world = art_to_world[art]
+    rows = connect_rows[k]
+    peak = float(0.0)
+    for i in range(rows):
+        a = wp.abs(world_phi[world, base_slot + i])
+        if wp.isfinite(a) and a > peak:
+            peak = a
+    _saturate_closure_phi(world, base_slot, rows, peak, world_phi)
 
 
 # =============================================================================

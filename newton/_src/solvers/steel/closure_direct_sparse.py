@@ -42,13 +42,12 @@ from functools import cache
 import numpy as np
 import warp as wp
 
+from ...sim import JointType
 from .closure_direct_symbolic import SparseCholeskyPlan
 from .friction_patches import WARP_DETERMINISM_OFF
-from ...sim import JointType
 from .kernels import (
     CONNECT_BASIS_WORLD,
     CONNECT_MAX_ROWS,
-    CONNECT_PHI_MAX,
     CONNECT_ROW_REL_TOL,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -60,6 +59,7 @@ from .kernels import (
     _closure_dof_pivot,
     _connect_rotation_rows,
     _walk_has_free_dof,
+    saturate_connect_phi,
 )
 
 # Steel orders its own data paths; Warp's deterministic lowering would only add cost (see kernels.py).
@@ -1184,8 +1184,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             world_row_type.data[wr] = {PGS_CONSTRAINT_TYPE_CONNECT};
             world_row_parent.data[wr] = -1;
             world_row_mu.data[wr] = 0.0f;
-            const float phi = {scaled("ph[r]")};
-            world_phi.data[wr] = wp::isfinite(phi) ? fminf(fmaxf(phi, -{CONNECT_PHI_MAX}f), {CONNECT_PHI_MAX}f) : phi;
+            world_phi.data[wr] = {scaled("ph[r]")};
             world_target_velocity.data[wr] = {scaled("tg[r]")};
             connect_row_inv_norm.data[k * {CONNECT_MAX_ROWS} + r] = inv;
             float* dr = (float*)&connect_row_dir.data[k * {CONNECT_MAX_ROWS} + r];
@@ -1390,6 +1389,19 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             solver._connect_row_dir,
         ],
         block_dim=32 * ROWS_WPB,
+        device=model.device,
+    )
+    wp.launch(
+        saturate_connect_phi,
+        dim=nk,
+        inputs=[
+            solver._connect_slot,
+            solver._connect_art,
+            solver._connect_rows,
+            solver._art_group_idx,
+            solver._art_to_world,
+        ],
+        outputs=[solver._phi],
         device=model.device,
     )
 
