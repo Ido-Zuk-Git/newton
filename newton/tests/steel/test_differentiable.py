@@ -199,6 +199,7 @@ def test_rejects_unsupported_configs(test, device):
         {"contact_compliance": True},
         {"row_schedule": "phased"},
         {"friction_mode": "bisection"},
+        {"friction_anchor_beta": 0.3, "friction_patch_limit_surface": "ellipsoid"},
         {"velocity_iterations": 2},
         {"nesterov_momentum": True},
     ):

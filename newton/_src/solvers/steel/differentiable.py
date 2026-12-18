@@ -177,6 +177,8 @@ def validate_differentiable_options(model: Model, production_forward: bool, opti
         (options["enable_joint_friction"], "enable_joint_friction=False"),
         (options["row_schedule"] != "interleaved", 'row_schedule="interleaved"'),
         (options["friction_mode"] != "fixed_normal", 'friction_mode="fixed_normal"'),
+        # The backward bounds each patch anchor by its own friction disk, not by the patch ellipsoid.
+        (options["friction_patch_limit_surface"] == "ellipsoid", 'friction_patch_limit_surface="anchors"'),
         (options["velocity_iterations"] != 0, "velocity_iterations=0"),
         (mirrored and options["parallel_tree"], "parallel_tree=False"),
         (mirrored and options["nesterov_momentum"], "nesterov_momentum=False"),
