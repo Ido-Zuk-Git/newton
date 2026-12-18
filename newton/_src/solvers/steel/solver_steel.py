@@ -3812,7 +3812,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``solver.step(states[i], states[i + 1], ...)``. Every step rewrites the buffers it
                 reads, so optimizer loops may reuse one solver and one list of states without :meth:`reset`.
                 Gradients reach ``State.joint_q``, ``State.joint_qd``, ``State.body_f``, ``Control.joint_f``,
-                ``Control.joint_target_q`` and ``Control.joint_target_qd``; model parameters are not validated
+                ``Control.joint_target_q``, ``Control.joint_target_qd``, ``Model.joint_target_ke``,
+                ``Model.joint_target_kd`` and ``Model.joint_X_p``; other model parameters are not validated
                 gradient inputs. Free-joint quaternion gradients are meaningful along tangent directions of
                 the unit quaternion. Unlike the default step, it does not refresh ``state_in.body_q`` in place.
                 Solver observables are computed from the taped impulses.
@@ -3848,10 +3849,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the default step's memory per environment and step.
 
                 Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
-                particles or loop-closing joints, and the solver uses ``row_schedule="interleaved"``,
-                ``friction_mode="fixed_normal"``, ``friction_patch_limit_surface="anchors"``, no joint friction,
-                compliance, adhesion, velocity iterations, fused drive velocity limits, bilateral pre-elimination
-                or hydroelastic shapes with contact torsion. The production forward also requires ``reuse_kinematics=False``. The mirrored forward
+                particles, rod joints, loop-closing joints or DISTANCE joint limits, and the solver uses
+                ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``,
+                ``friction_patch_limit_surface="anchors"``, ``velocity_terms_theta=0``, no joint friction,
+                compliance, adhesion, velocity iterations, fused drive velocity limits, bilateral pre-elimination,
+                articulated rolling friction or hydroelastic shapes with contact torsion. The production forward also requires ``reuse_kinematics=False``. The mirrored forward
                 (``DifferentiableOptions(forward="mirrored")``) requires ``solve_mode="serial"``, immediate
                 response, ``update_mass_matrix_interval=1``, no warm start, ``nesterov_momentum=True`` or
                 ``parallel_tree``, and ``velocity_limit_mode="stateless"`` with velocity limits, and with

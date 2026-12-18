@@ -5180,7 +5180,7 @@ class _StepBuffers:
         self.body_fnet_s = zeros(bodies, wp.spatial_vector)
         self.tau_rigid = zeros(dofs)
         self.tau = zeros(dofs)
-        self.drive_K = wp.zeros(dofs, dtype=wp.float32, device=device)
+        self.drive_K = zeros(dofs)
         self.joint_qdd = zeros(dofs)
         self.joint_qdd_out = zeros(dofs)
         self.v_hat = zeros(dofs)

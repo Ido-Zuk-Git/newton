@@ -522,6 +522,140 @@ def test_gradient_matches_analytic_pendulum(test, device):
     np.testing.assert_allclose(initial.joint_q.grad.numpy(), [1.0], rtol=1.0e-6)
 
 
+def _build_bending_cantilever(device, *, driven_mount, requires_grad=True):
+    """Four thin links on 3-axis angular D6 drive springs, held at 0.3 rad by a fixed or a stiffly driven root joint."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    length, radius, links, mount = 0.17, 0.002, 4, 0.3
+    segment = length / links
+    mass = 1500.0 * math.pi * radius**2 * segment
+    inertia = wp.mat33(np.diag([0.5 * mass * radius**2, mass * segment**2 / 12.0, mass * segment**2 / 12.0]))
+    bodies = [builder.add_link(mass=mass, inertia=inertia) for _ in range(links)]
+    child_xform = wp.transform(wp.vec3(-0.5 * segment, 0.0, 0.0), wp.quat_identity())
+    if driven_mount:
+        root = builder.add_joint_revolute(
+            -1,
+            bodies[0],
+            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()),
+            child_xform=child_xform,
+            axis=(0.0, 1.0, 0.0),
+            target_ke=200.0,
+            target_kd=2.0,
+            target_q=mount,
+        )
+    else:
+        tilt = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), mount)
+        root = builder.add_joint_fixed(
+            -1, bodies[0], parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), tilt), child_xform=child_xform
+        )
+    joints = [root]
+    bend = [
+        newton.ModelBuilder.JointDofConfig(axis=axis, target_ke=2.0e-3, target_kd=2.0e-5, armature=1.0e-7)
+        for axis in range(3)
+    ]
+    for i in range(1, links):
+        joints.append(
+            builder.add_joint_d6(
+                bodies[i - 1],
+                bodies[i],
+                angular_axes=bend,
+                parent_xform=wp.transform(wp.vec3(0.5 * segment, 0.0, 0.0), wp.quat_identity()),
+                child_xform=child_xform,
+            )
+        )
+    builder.add_articulation(joints)
+    return builder.finalize(device=device, requires_grad=requires_grad)
+
+
+def _quat_mul(a, b):
+    """Product of two xyzw quaternions."""
+    return np.array(
+        [
+            a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+            a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+            a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+            a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+        ]
+    )
+
+
+def test_model_parameter_gradients_match_finite_difference(test, device):
+    """Tape against central differences for the drive gains and the joint parent frames."""
+    steps, eps = 4, 1.0e-2
+    scenes = {
+        "chain": lambda: _build_chain(device, drives=True),
+        "cantilever_fixed_mount": lambda: _build_bending_cantilever(device, driven_mount=False),
+        "cantilever_driven_mount": lambda: _build_bending_cantilever(device, driven_mount=True),
+    }
+    configs = [(name, "implicit", {"differentiable_options": steel.DifferentiableOptions()}) for name in scenes]
+    # Augmented drives put part of each gain on the mass-matrix diagonal; drive rows carry it in PGS rows.
+    configs.append(("chain", "mirrored_drive_rows", {"drive_mode": "rows"}))
+    for scene, mode, options in configs:
+        model = scenes[scene]()
+        rng = np.random.default_rng(3)
+        control = model.control()
+        inputs = {
+            "joint_q": (model.joint_q.numpy() + 0.2 * rng.normal(size=model.joint_coord_count)).astype(np.float32),
+            "joint_qd": rng.normal(size=model.joint_dof_count).astype(np.float32),
+            "joint_f": np.zeros(model.joint_dof_count, np.float32),
+            "joint_target_q": control.joint_target_q.numpy(),
+            "joint_target_qd": control.joint_target_qd.numpy(),
+        }
+        wq = rng.normal(size=model.joint_coord_count)
+        wqd = rng.normal(size=model.joint_dof_count)
+        base = {
+            name: getattr(model, name).numpy().copy() for name in ("joint_target_ke", "joint_target_kd", "joint_X_p")
+        }
+        directions = {
+            "joint_target_ke": rng.normal(size=model.joint_dof_count) * base["joint_target_ke"],
+            "joint_target_kd": rng.normal(size=model.joint_dof_count) * base["joint_target_kd"],
+        }
+        # The stiff driven mount makes differences of the frames step-size dependent.
+        if scene != "cantilever_driven_mount":
+            frames = np.zeros_like(base["joint_X_p"])
+            for joint, frame in enumerate(base["joint_X_p"]):
+                frames[joint, :3] = 0.05 * rng.normal(size=3)
+                frames[joint, 3:] = _quat_mul(np.append(0.5 * rng.normal(size=3), 0.0), frame[3:])
+            directions["joint_X_p"] = frames
+
+        def loss_of(
+            name=None,
+            step=0.0,
+            tape=None,
+            model=model,
+            scene=scene,
+            options=options,
+            inputs=inputs,
+            wq=wq,
+            wqd=wqd,
+            base=base,
+            directions=directions,
+        ):
+            evaluated = scenes[scene]() if tape is None else model
+            if name is not None:
+                value = base[name] + step * directions[name]
+                if name == "joint_X_p":
+                    value[:, 3:] /= np.linalg.norm(value[:, 3:], axis=1, keepdims=True)
+                getattr(evaluated, name).assign(value.astype(np.float32))
+            solver = SolverSteel(evaluated, differentiable=True, **options)
+            final, _, _ = _rollout(evaluated, solver, inputs, steps, tape=tape)
+            return final, float(wq @ final.joint_q.numpy() + wqd @ final.joint_qd.numpy())
+
+        tape = wp.Tape()
+        final, _ = loss_of(tape=tape)
+        tape.backward(
+            grads={
+                final.joint_q: wp.array(wq.astype(np.float32), dtype=float, device=device),
+                final.joint_qd: wp.array(wqd.astype(np.float32), dtype=float, device=device),
+            }
+        )
+        for name, direction in directions.items():
+            analytic = float(np.sum(getattr(model, name).grad.numpy() * direction))
+            fd = (loss_of(name, eps)[1] - loss_of(name, -eps)[1]) / (2.0 * eps)
+            tolerance = 1.0e-2 if name == "joint_X_p" else 5.0e-3
+            with test.subTest(scene=scene, mode=mode, parameter=name):
+                test.assertAlmostEqual(analytic, fd, delta=tolerance * max(abs(fd), 0.1))
+
+
 def test_linear_damping_matches_default_and_scales_adjoint(test, device):
     """Linear damping matches the default step, and the adjoint carries its ``1 - d dt`` per step."""
     damping, steps = 3.0, 10
@@ -3226,6 +3360,7 @@ for _device in get_test_devices():
         test_forward_matches_default,
         test_gradient_matches_finite_difference,
         test_gradient_matches_analytic_pendulum,
+        test_model_parameter_gradients_match_finite_difference,
         test_linear_damping_matches_default_and_scales_adjoint,
         test_repeated_backward_is_stable,
         test_contact_forward_matches_default,
