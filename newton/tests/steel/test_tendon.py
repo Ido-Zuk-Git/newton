@@ -1471,11 +1471,15 @@ def test_tendon_host_side_notifications_refuse_capture(test, device):
     servo = f"""<mujoco>{_HEAD}<worldbody>{_frame(_slider("n", "0.5 0 1"))}</worldbody>
       <tendon><fixed name="t"><joint joint="n" coef="1"/></fixed></tendon>
       <actuator><position tendon="t" kp="30" dampratio="1"/></actuator></mujoco>"""
+    # A tendon without terms is not enforced yet, but a tendon notification would still rebuild the tables.
+    idle = f"""<mujoco>{_HEAD}<worldbody>{_frame(_slider("n", "0.5 0 1"))}</worldbody>
+      <tendon><fixed name="idle"><joint joint="n" coef="1"/></fixed></tendon></mujoco>"""
     joint_flags = newton.ModelFlags.JOINT_DOF_PROPERTIES | newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
     for mjcf, flags, message in (
         (spring, joint_flags, "tendon 'spring' has an automatic springlength"),
         (servo, newton.ModelFlags.BODY_INERTIAL_PROPERTIES, "dampratio gains"),
         (spring, newton.ModelFlags.TENDON_PROPERTIES, "rebuild the tendon tables"),
+        (idle, newton.ModelFlags.TENDON_PROPERTIES, "rebuild the tendon tables"),
     ):
         with test.subTest(message=message):
             run = _Run(mjcf, device, ctrl=[0.1] if mjcf is servo else None)

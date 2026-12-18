@@ -7755,7 +7755,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         cannot record.
         """
         tendon = self._tendon
-        if not tendon.count:
+        if not self._model_has_tendons:
             return
         dof_inertial = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
         reason = None
