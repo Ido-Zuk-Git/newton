@@ -2140,6 +2140,7 @@ def eval_body_relative_poses_shared(
     # outputs
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
+    joint_pivot_rel_t: wp.array[wp.vec3],
 ):
     """:func:`eval_body_relative_poses` for articulations that all share one layout.
 
@@ -2166,14 +2167,17 @@ def eval_body_relative_poses_shared(
     )
     X_pj = joint_X_p[joint_base]
     X_cinv = wp.transform_inverse(joint_X_c[source_joint])
-    ref_t = wp.transform_get_translation(X_pj) + wp.quat_rotate(
-        wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j)
-    )
-    root_rel = wp.quat_rotate(
+    frame_t = wp.transform_get_translation(X_pj)
+    move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j))
+    ref_t = frame_t + move_t
+    move_rounded = ref_t - frame_t
+    residual = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+    root_rel = residual + wp.quat_rotate(
         wp.transform_get_rotation(X_pj) * wp.transform_get_rotation(X_j), wp.transform_get_translation(X_cinv)
     )
     articulation_ref_t[art] = ref_t
     body_rel_t[t_joint_child[0] + body_base] = root_rel
+    joint_pivot_rel_t[joint_base] = residual
     for k in range(1, template_joint_count):
         p = t_joint_parent[k]
         X_wpj = joint_X_p[shared_joint_frame_index(k, joint_base, source_joint)]
@@ -2191,6 +2195,7 @@ def eval_body_relative_poses_shared(
             joint_q,
             t_joint_q_start[k] + q_base,
         )
+        joint_pivot_rel_t[joint_base + k] = wp.transform_point(X_wpj, wp.transform_get_translation(X_j))
         body_rel_t[t_joint_child[k] + body_base] = wp.transform_get_translation(
             X_wpj * X_j * wp.transform_inverse(joint_X_c[source_joint + k])
         )
@@ -2215,6 +2220,7 @@ def eval_body_relative_poses(
     # outputs
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
+    joint_pivot_rel_t: wp.array[wp.vec3],
 ):
     """Compose each articulation's body positions relative to a reference point of its root joint.
 
@@ -2223,14 +2229,16 @@ def eval_body_relative_poses(
     carries the float32 rounding of its world position (about ``|x| * 6e-8`` per composition), and
     the difference of two nearby points, such as a loop closure's gap, inherits it in full.
     Composing from the reference keeps those differences at the precision of the articulation's
-    own size. The reference is a point the model or state holds exactly: for a root joint to the
-    world, its parent frame origin moved by the joint's own translation (``joint_X_p`` for a fixed
-    or hinged base, the free joint's position for a floating base); for a root joint to a body
-    outside the tree, that body's position. World anchors and other articulations' bodies then
-    subtract it without rounding a far-away position. Rotations do not depend on the world
-    position, so the chain takes them from ``body_q`` and only the translations are stored. Joints
-    run in articulation order, parents before children, as in :func:`eval_rigid_fk_kinematics`.
-    One thread per articulation.
+    own size. The reference is near a point the model or state holds exactly: for a root joint to
+    the world, its parent frame origin moved by the joint's own translation (``joint_X_p`` for a
+    fixed or hinged base, the free joint's position for a floating base), rounded once, with the
+    rounding residual kept in the offsets; for a root joint to a body outside the tree, that
+    body's position. World anchors and other articulations' bodies then subtract it without
+    rounding a far-away position. Rotations do not depend on the world position, so the chain
+    takes them from ``body_q`` and only the translations are stored. ``joint_pivot_rel_t[j]`` is
+    the point joint ``j``'s rotation axes pass through, after its own translation, measured the
+    same way. Joints run in articulation order, parents before children, as in
+    :func:`eval_rigid_fk_kinematics`. One thread per articulation.
     """
     art = wp.tid()
     start = articulation_start[art]
@@ -2250,21 +2258,28 @@ def eval_body_relative_poses(
     X_pj = joint_X_p[start]
     X_cinv = wp.transform_inverse(joint_X_c[start])
     if root_parent < 0:
-        ref_t = wp.transform_get_translation(X_pj) + wp.quat_rotate(
-            wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j)
-        )
-        # The root body's offset from the reference: only the child-frame lever, rotated by the parent frame and joint.
-        root_rel = wp.quat_rotate(
+        frame_t = wp.transform_get_translation(X_pj)
+        move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j))
+        ref_t = frame_t + move_t
+        # Two-sum: frame_t + move_t == ref_t + residual exactly, so a small joint translation that the
+        # rounded reference loses far from the origin stays in the offsets.
+        move_rounded = ref_t - frame_t
+        residual = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+        pivot_rel = residual
+        # The root body's offset from the reference: the residual plus the child-frame lever, rotated by the
+        # parent frame and joint.
+        root_rel = residual + wp.quat_rotate(
             wp.transform_get_rotation(X_pj) * wp.transform_get_rotation(X_j), wp.transform_get_translation(X_cinv)
         )
     else:
         X_parent = body_q[root_parent]
         ref_t = wp.transform_get_translation(X_parent)
-        root_rel = wp.quat_rotate(
-            wp.transform_get_rotation(X_parent), wp.transform_get_translation(X_pj * X_j * X_cinv)
-        )
+        R_parent = wp.transform_get_rotation(X_parent)
+        pivot_rel = wp.quat_rotate(R_parent, wp.transform_point(X_pj, wp.transform_get_translation(X_j)))
+        root_rel = wp.quat_rotate(R_parent, wp.transform_get_translation(X_pj * X_j * X_cinv))
     articulation_ref_t[art] = ref_t
     body_rel_t[joint_child[start]] = root_rel
+    joint_pivot_rel_t[start] = pivot_rel
     for i in range(start + 1, end):
         parent = joint_parent[i]
         X_wpj = joint_X_p[i]
@@ -2273,10 +2288,16 @@ def eval_body_relative_poses(
             in_tree = body_to_articulation[parent] == art
         if in_tree:
             X_wpj = wp.transform(body_rel_t[parent], wp.transform_get_rotation(body_q[parent])) * X_wpj
+        elif parent >= 0:
+            # Another root joint under a body outside the tree: take that body's position from the reference
+            # before composing, so the joint offset is not rounded at the body's world position.
+            X_parent = body_q[parent]
+            X_wpj = (
+                wp.transform(wp.transform_get_translation(X_parent) - ref_t, wp.transform_get_rotation(X_parent))
+                * X_wpj
+            )
         else:
-            # Another root joint: its parent (the world or a body outside the tree) is in world coordinates.
-            if parent >= 0:
-                X_wpj = body_q[parent] * X_wpj
+            # Another root joint to the world: its parent frame is held exactly in world coordinates.
             X_wpj = wp.transform(wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj))
         X_j = jcalc_transform(
             joint_type[i],
@@ -2287,6 +2308,7 @@ def eval_body_relative_poses(
             joint_q,
             joint_q_start[i],
         )
+        joint_pivot_rel_t[i] = wp.transform_point(X_wpj, wp.transform_get_translation(X_j))
         body_rel_t[joint_child[i]] = wp.transform_get_translation(X_wpj * X_j * wp.transform_inverse(joint_X_c[i]))
 
 
@@ -4093,6 +4115,7 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
         # outputs
         body_rel_t: wp.array[wp.vec3],
         articulation_ref_t: wp.array[wp.vec3],
+        joint_pivot_rel_t: wp.array[wp.vec3],
     ):
         block, lane = wp.tid()
         group = block * (32 // lanes) + lane // lanes
@@ -4108,6 +4131,7 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
         # the serial kernel.
         ref_t = wp.vec3()
         root_rel = wp.vec3()
+        root_pivot = wp.vec3()
         if active:
             X_j0 = jcalc_transform(
                 joint_type[start],
@@ -4121,19 +4145,21 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
             X_pj0 = joint_X_p[start]
             X_cinv0 = wp.transform_inverse(joint_X_c[start])
             if joint_parent[start] < 0:
-                ref_t = wp.transform_get_translation(X_pj0) + wp.quat_rotate(
-                    wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0)
-                )
-                root_rel = wp.quat_rotate(
+                frame_t = wp.transform_get_translation(X_pj0)
+                move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0))
+                ref_t = frame_t + move_t
+                move_rounded = ref_t - frame_t
+                root_pivot = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+                root_rel = root_pivot + wp.quat_rotate(
                     wp.transform_get_rotation(X_pj0) * wp.transform_get_rotation(X_j0),
                     wp.transform_get_translation(X_cinv0),
                 )
             else:
                 X_parent = body_q[joint_parent[start]]
                 ref_t = wp.transform_get_translation(X_parent)
-                root_rel = wp.quat_rotate(
-                    wp.transform_get_rotation(X_parent), wp.transform_get_translation(X_pj0 * X_j0 * X_cinv0)
-                )
+                R_parent = wp.transform_get_rotation(X_parent)
+                root_pivot = wp.quat_rotate(R_parent, wp.transform_point(X_pj0, wp.transform_get_translation(X_j0)))
+                root_rel = wp.quat_rotate(R_parent, wp.transform_get_translation(X_pj0 * X_j0 * X_cinv0))
             if local == 0:
                 articulation_ref_t[art] = ref_t
         for level in range(max_levels):
@@ -4150,9 +4176,15 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
                             in_tree = body_to_articulation[parent] == art
                         if in_tree:
                             X_wpj = wp.transform(body_rel_t[parent], wp.transform_get_rotation(body_q[parent])) * X_wpj
+                        elif parent >= 0:
+                            X_parent = body_q[parent]
+                            X_wpj = (
+                                wp.transform(
+                                    wp.transform_get_translation(X_parent) - ref_t, wp.transform_get_rotation(X_parent)
+                                )
+                                * X_wpj
+                            )
                         else:
-                            if parent >= 0:
-                                X_wpj = body_q[parent] * X_wpj
                             X_wpj = wp.transform(
                                 wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj)
                             )
@@ -4167,10 +4199,12 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
                         )
                         if i == start:
                             body_rel_t[joint_child[i]] = root_rel
+                            joint_pivot_rel_t[i] = root_pivot
                         else:
                             body_rel_t[joint_child[i]] = wp.transform_get_translation(
                                 X_wpj * X_j * wp.transform_inverse(joint_X_c[i])
                             )
+                            joint_pivot_rel_t[i] = wp.transform_point(X_wpj, wp.transform_get_translation(X_j))
                     segment += lanes
             if wp.static(lanes > 1):
                 _tree_warp_sync()
@@ -4484,6 +4518,7 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
         # outputs
         body_rel_t: wp.array[wp.vec3],
         articulation_ref_t: wp.array[wp.vec3],
+        joint_pivot_rel_t: wp.array[wp.vec3],
     ):
         block, lane = wp.tid()
         group = block * (32 // lanes) + lane // lanes
@@ -4504,6 +4539,7 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
             source_joint = source_joint_base[art]
         ref_t = wp.vec3()
         root_rel = wp.vec3()
+        root_pivot = wp.vec3()
         if active:
             X_j0 = jcalc_transform(
                 t_joint_type[0],
@@ -4516,10 +4552,12 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
             )
             X_pj0 = joint_X_p[joint_base]
             X_cinv0 = wp.transform_inverse(joint_X_c[source_joint])
-            ref_t = wp.transform_get_translation(X_pj0) + wp.quat_rotate(
-                wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0)
-            )
-            root_rel = wp.quat_rotate(
+            frame_t = wp.transform_get_translation(X_pj0)
+            move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0))
+            ref_t = frame_t + move_t
+            move_rounded = ref_t - frame_t
+            root_pivot = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+            root_rel = root_pivot + wp.quat_rotate(
                 wp.transform_get_rotation(X_pj0) * wp.transform_get_rotation(X_j0),
                 wp.transform_get_translation(X_cinv0),
             )
@@ -4552,9 +4590,13 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
                         )
                         if k == 0:
                             body_rel_t[t_joint_child[k] + body_base] = root_rel
+                            joint_pivot_rel_t[joint_base] = root_pivot
                         else:
                             body_rel_t[t_joint_child[k] + body_base] = wp.transform_get_translation(
                                 X_wpj * X_j * wp.transform_inverse(joint_X_c[source_joint + k])
+                            )
+                            joint_pivot_rel_t[joint_base + k] = wp.transform_point(
+                                X_wpj, wp.transform_get_translation(X_j)
                             )
                     segment += lanes
             if wp.static(lanes > 1):
@@ -5399,6 +5441,7 @@ def accumulate_connect_wrenches_from_impulses(
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     connect_at_midpoint: wp.array[int],
+    connect_lever: wp.array2d[wp.vec3],
     connect_row_inv_norm: wp.array2d[float],
     connect_row_dir: wp.array2d[wp.vec3],
     art_to_world: wp.array[int],
@@ -5417,8 +5460,11 @@ def accumulate_connect_wrenches_from_impulses(
     The row builder stores each row's world direction ``e`` (``connect_row_dir``) and the normalization factor it
     applied, so a row impulse maps back to the force ``e * lambda * inv_norm / dt``: ``+`` on the parent and ``-`` on
     the child, at the points the row's Jacobian uses (the anchors' midpoint where the row builder set
-    ``connect_at_midpoint``, otherwise each body's own anchor). A REVOLUTE closure's two hinge rows
-    and a FIXED closure's three rotation rows map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
+    ``connect_at_midpoint``, otherwise each body's own anchor). A body of the closure's
+    articulation takes the row builder's lever arm ``connect_lever``, so the reported torque is
+    the one the solved row applied; a prescribed parent outside it takes its world anchor. A
+    REVOLUTE closure's two hinge rows and a FIXED closure's three rotation rows map back to the
+    couple ``e_i * lambda * inv_norm / dt`` the same way.
     """
     k = wp.tid()
     base_slot = connect_slot[k]
@@ -5435,6 +5481,7 @@ def accumulate_connect_wrenches_from_impulses(
     if connect_at_midpoint[k] != 0:
         p_a = 0.5 * (p_a + p_b)
         p_b = p_a
+    parent_in_articulation = body_p >= 0 and body_to_articulation[body_p] == connect_art[k]
     for axis in range(3):
         slot = base_slot + axis
         if slot >= world_constraint_count[world] or world_row_type[world, slot] != PGS_CONSTRAINT_TYPE_CONNECT:
@@ -5443,8 +5490,11 @@ def accumulate_connect_wrenches_from_impulses(
         if inv_norm == 0.0:
             continue
         force = connect_row_dir[k, axis] * (world_impulses[world, slot] * inv_dt * inv_norm)
-        _add_point_force(body_p, force, p_a, body_to_articulation, articulation_origin, body_contact_wrench)
-        _add_point_force(body_c, -force, p_b, body_to_articulation, articulation_origin, body_contact_wrench)
+        if parent_in_articulation:
+            wp.atomic_add(body_contact_wrench, body_p, wp.spatial_vector(force, wp.cross(connect_lever[k, 0], force)))
+        else:
+            _add_point_force(body_p, force, p_a, body_to_articulation, articulation_origin, body_contact_wrench)
+        wp.atomic_add(body_contact_wrench, body_c, wp.spatial_vector(-force, wp.cross(connect_lever[k, 1], -force)))
     rows = connect_rows[k]
     if rows < 5:
         return
@@ -6628,6 +6678,24 @@ def _closure_anchor_parts(
     return wp.transform_get_translation(X), offset
 
 
+@wp.func
+def _closure_dof_point_velocity(S: wp.spatial_vector, joint_type: int, pivot: wp.vec3, point: wp.vec3) -> wp.vec3:
+    """Velocity [m/s per unit qd] of ``point`` from one DOF with motion subspace ``S``.
+
+    ``point`` and ``pivot`` (the joint's rotation center) are relative to the articulation origin.
+    A rotation DOF turns ``point`` about ``pivot`` taken from root-relative poses: ``S`` places its
+    axis at the world position rounded to float32, which far from the origin would not match a
+    root-relative ``point``. FREE and DISTANCE twists are referenced at the origin itself.
+    """
+    lin = wp.vec3(S[0], S[1], S[2])
+    ang = wp.vec3(S[3], S[4], S[5])
+    if (
+        joint_type == JointType.REVOLUTE or joint_type == JointType.BALL or joint_type == JointType.D6
+    ) and wp.length_sq(ang) > 0.0:
+        return wp.cross(ang, point - pivot)
+    return lin + wp.cross(ang, point)
+
+
 CONNECT_MAX_ROWS = 6
 """Rows of the largest closure (FIXED); the connect kernel runs this many threads per closure."""
 
@@ -6659,6 +6727,8 @@ def populate_connect_J_for_size(
     joint_S_s: wp.array[wp.spatial_vector],
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
+    joint_pivot_rel_t: wp.array[wp.vec3],
+    joint_type: wp.array[int],
     articulation_start: wp.array[int],
     joint_child: wp.array[int],
     defer: int,
@@ -6672,6 +6742,7 @@ def populate_connect_J_for_size(
     connect_row_inv_norm: wp.array2d[float],
     connect_at_midpoint: wp.array[int],
     connect_row_dir: wp.array2d[wp.vec3],
+    connect_lever: wp.array2d[wp.vec3],
 ):
     """Fill the Jacobian and metadata of the connect rows of one size group.
 
@@ -6720,7 +6791,10 @@ def populate_connect_J_for_size(
     ``body_q`` position. The large parts are subtracted first, which is exact for nearby points,
     and only then the offsets are added. The world poses of an articulation far from the origin
     carry the float32 rounding of its position, which the gap of two nearby anchors would
-    inherit and the normalization above would amplify.
+    inherit and the normalization above would amplify. A rotation DOF turns the anchors about its
+    joint's pivot from the same relative poses (``joint_pivot_rel_t``), so an anchor on a hinge
+    axis stays inert there too. ``connect_lever`` keeps the parent and child lever arms, relative
+    to the articulation origin, for the force report.
     With ``defer`` nonzero every row is written unnormalized (the point rows and a FIXED
     closure's rotation rows along the world axes), and :func:`rebasis_connect_rows_for_size`
     rotates each row group into its eigenbasis and normalizes it. ``connect_row_dir`` keeps each
@@ -6774,13 +6848,15 @@ def populate_connect_J_for_size(
         and _walk_has_free_dof(body_p, body_to_joint, joint_ancestor, joint_qd_start, kinematic_dof_mask)
         and _walk_has_free_dof(body_c, body_to_joint, joint_ancestor, joint_qd_start, kinematic_dof_mask)
     )
-    if r == 0:
-        connect_at_midpoint[k] = int(at_midpoint)
     if at_midpoint:
         # Both walks take their lever arm from the anchors' midpoint, so the impulse pair
         # is not a couple across an open closure.
         rel_a = rel_a - 0.5 * delta
         rel_b = rel_a
+    if r == 0:
+        connect_at_midpoint[k] = int(at_midpoint)
+        connect_lever[k, 0] = rel_a
+        connect_lever[k, 1] = rel_b
 
     if r < 3:
         axis = r
@@ -6795,19 +6871,17 @@ def populate_connect_J_for_size(
         else:
             curr = body_to_joint[body_p]
             while curr != -1:
+                pivot = joint_pivot_rel_t[curr] - origin
                 for d in range(joint_qd_start[curr], joint_qd_start[curr + 1]):
-                    S = joint_S_s[d]
-                    lin = wp.vec3(S[0], S[1], S[2])
-                    ang = wp.vec3(S[3], S[4], S[5])
-                    J_group[group_idx, slot, d - dof_start] += wp.dot(e, lin + wp.cross(ang, rel_a))
+                    v = _closure_dof_point_velocity(joint_S_s[d], joint_type[curr], pivot, rel_a)
+                    J_group[group_idx, slot, d - dof_start] += wp.dot(e, v)
                 curr = joint_ancestor[curr]
         curr = body_to_joint[body_c]
         while curr != -1:
+            pivot = joint_pivot_rel_t[curr] - origin
             for d in range(joint_qd_start[curr], joint_qd_start[curr + 1]):
-                S = joint_S_s[d]
-                lin = wp.vec3(S[0], S[1], S[2])
-                ang = wp.vec3(S[3], S[4], S[5])
-                J_group[group_idx, slot, d - dof_start] -= wp.dot(e, lin + wp.cross(ang, rel_b))
+                v = _closure_dof_point_velocity(joint_S_s[d], joint_type[curr], pivot, rel_b)
+                J_group[group_idx, slot, d - dof_start] -= wp.dot(e, v)
             curr = joint_ancestor[curr]
 
         connect_row_dir[k, axis] = e

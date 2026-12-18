@@ -631,6 +631,7 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
             inv_norm = wp.zeros((1, 3), dtype=float, device=device)
             at_midpoint = wp.zeros(1, dtype=wp.int32, device=device)
             dirs = wp.zeros((1, 6), dtype=wp.vec3, device=device)
+            lever_arms = wp.zeros((1, 2), dtype=wp.vec3, device=device)
             wp.launch(
                 populate_connect_J_for_size,
                 dim=CONNECT_MAX_ROWS,
@@ -660,11 +661,13 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
                     motion,
                     wp.zeros(2, dtype=wp.vec3, device=device),  # body_rel_t: body_q sits at the origin
                     wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_ref_t
+                    wp.array([(0.0, 0.0, 0.0), (1.0 - lever, 0.0, 0.0)], dtype=wp.vec3, device=device),  # pivots
+                    ints([int(newton.JointType.REVOLUTE)] * 2),  # joint_type
                     wp.zeros(1, dtype=wp.int32, device=device),  # articulation_start
                     wp.zeros(1, dtype=wp.int32, device=device),  # joint_child
                     0,  # defer
                 ],
-                outputs=[J, row_type, row_parent, *row_fields, inv_norm, at_midpoint, dirs],
+                outputs=[J, row_type, row_parent, *row_fields, inv_norm, at_midpoint, dirs, lever_arms],
                 device=device,
             )
             wrench = wp.zeros(2, dtype=wp.spatial_vector, device=device)
@@ -682,6 +685,7 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
                     anchor_xform,
                     anchor_xform,
                     at_midpoint,
+                    lever_arms,
                     inv_norm,
                     dirs,
                     zero,  # art_to_world
@@ -728,6 +732,7 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
             row_type = wp.zeros((1, 3), dtype=wp.int32, device=device)
             at_midpoint = wp.zeros(1, dtype=wp.int32, device=device)
             dirs = wp.zeros((1, 6), dtype=wp.vec3, device=device)
+            lever_arms = wp.zeros((1, 2), dtype=wp.vec3, device=device)
             wp.launch(
                 populate_connect_J_for_size,
                 dim=CONNECT_MAX_ROWS,
@@ -757,6 +762,8 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     wp.array([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]] * n_dofs, dtype=wp.spatial_vector, device=device),
                     wp.zeros(2, dtype=wp.vec3, device=device),  # body_rel_t: body_q sits at the origin
                     wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_ref_t
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # joint pivots: both hinges at the origin
+                    ints([int(newton.JointType.REVOLUTE)] * 2),  # joint_type
                     ints([0]),  # articulation_start
                     ints([0]),  # joint_child
                     0,  # defer
@@ -768,6 +775,7 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     *[wp.zeros((1, 3), dtype=float, device=device) for _ in range(4)],
                     at_midpoint,
                     dirs,
+                    lever_arms,
                 ],
                 device=device,
             )
@@ -785,6 +793,7 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     parent_xform,
                     child_xform,
                     at_midpoint,
+                    lever_arms,
                     wp.array([[1.0, 0.0, 0.0]], dtype=float, device=device),  # connect_row_inv_norm
                     dirs,
                     zero,  # art_to_world
