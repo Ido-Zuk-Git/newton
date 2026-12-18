@@ -35,6 +35,28 @@ For floating-base articulations, the root ``FREE`` joint usually has the world
 as parent, so this parent-frame twist matches the world-frame body twist in
 practice.
 
+For example, consider a free pelvis with identity joint frames. The position
+in ``joint_q`` tracks the pelvis frame origin. The first three entries of its
+``joint_qd`` slice track the velocity of the **pelvis body's center of mass**.
+The whole articulation's COM velocity is a separate mass-weighted average
+over all bodies.
+
+Let ``R`` rotate body vectors into world axes and let ``c`` be the local
+:attr:`Model.body_com` offset. With angular velocity ``omega`` in world axes,
+the two pelvis velocities satisfy
+
+.. code-block:: text
+
+   v_com    = v_origin + cross(omega, R @ c)
+   v_origin = v_com    - cross(omega, R @ c)
+
+For an upright pelvis with its COM 0.1 m below the origin, angular velocity
+(0, 2, 0) rad/s and origin velocity (1, 0, 0) m/s give COM velocity
+(0.8, 0, 0) m/s. When converting raw MuJoCo free-joint ``qvel`` manually,
+rotate its body-frame angular velocity into world axes before shifting the
+origin velocity to the COM. :class:`~newton.solvers.SolverMuJoCo` handles
+these conversions internally. See :ref:`Twist conventions`.
+
 To convert between these two representations, we use forward and inverse kinematics:
 forward kinematics (:func:`newton.eval_fk`) converts generalized coordinates to maximal coordinates, and inverse kinematics (:func:`newton.eval_ik`) converts maximal coordinates to generalized coordinates.
 
@@ -166,6 +188,17 @@ structural rest. After editing rest rotations in
 :attr:`newton.Model.joint_rest_q`, call
 :meth:`newton.solvers.SolverVBD.notify_model_changed` with
 :attr:`newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`.
+
+:func:`newton.eval_fk` reconstructs Rod body state from ``joint_q`` and
+``joint_qd`` like free joints. :class:`newton.solvers.SolverVBD` advances
+bodies in maximal coordinates without updating these arrays, so they are stale
+during a simulation. Before calling ``eval_fk``, update them with
+:func:`newton.eval_ik`, or exclude the affected articulations with
+``mask``/``indices``; :func:`newton.eval_fk` describes editing only some joints
+with ``joint_mask``. After moving bodies discontinuously, call
+:meth:`~newton.solvers.SolverVBD.reset` with ``flags=0`` before the next step.
+VBD then rebaselines its pose history from the edited state instead of reading
+the jump as velocity; the call also clears its rigid solver history.
 
 :class:`newton.solvers.SolverSteel` supports rod joints on CUDA with
 ``articulated_contact_response="immediate"`` and either ``solve_mode="serial"`` or
@@ -1548,11 +1581,8 @@ the scalar joint helpers::
 ``stiffness`` defaults to zero and has units N/m for linear axes and
 N·m/rad for angular axes. The effective scalar rest coordinate defaults to zero
 and is in meters or radians. ``JointDofConfig.rest_q=None`` leaves the coordinate
-unspecified; finalization resolves it to zero unless a legacy spring input
-supplies it. An explicitly configured zero takes precedence over a legacy
-default and conflicts with an explicitly authored, different legacy rest.
-``target_q`` and ``target_qd`` configure drives;
-``target_pos`` and ``target_vel`` are deprecated aliases since Newton 1.8.
+unspecified; finalization resolves it to zero. ``target_q`` and ``target_qd``
+configure drives.
 
 The stiffness array is DOF-sized. The rest array always has the same
 coordinate layout as :attr:`newton.Model.joint_q`, including identity
@@ -1588,8 +1618,8 @@ require MuJoCo solver registration. NewtonJointAPI spring authoring
 properties are tracked separately in `issue #4516 <https://github.com/newton-physics/newton/issues/4516>`_; no unregistered
 Newton USD attributes are introduced here.
 
-See :ref:`mujoco-joint-spring-migration` for reference-coordinate conversion,
-legacy attribute compatibility, and migration of runtime spring edits.
+See :ref:`mujoco-joint-spring-migration` for reference-coordinate conversion
+and runtime spring edits.
 
 After runtime spring edits, call ``solver.notify_model_changed`` with
 :attr:`newton.ModelFlags.JOINT_DOF_PROPERTIES`, or use

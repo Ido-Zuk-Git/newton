@@ -545,7 +545,84 @@ def test_default_step_reads_nothing_back(test, device):
     test.assertEqual(calls, dict.fromkeys(names, 0))
 
 
+def _box_pile(device, layers, worlds=1, deterministic=None):
+    """Square layers of 0.1 m boxes, each layer centered on the one below, at the builder's default contact gap."""
+    template = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    for level, count in enumerate(layers):
+        offset = 0.05 * (layers[0] - count)
+        for i in range(count):
+            for j in range(count):
+                position = wp.vec3(offset + 0.1 * i, offset + 0.1 * j, 0.0505 + 0.1005 * level)
+                body = template.add_body(xform=wp.transform(position, wp.quat_identity()))
+                template.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    for _ in range(worlds):
+        builder.add_world(template)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
+    return model, pipeline, pipeline.contacts()
+
+
+def _settle(solver, model, pipeline, contacts, steps):
+    """Collide and step at 60 Hz; return the final body poses."""
+    states = [model.state(), model.state()]
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+    for _ in range(steps):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    return states[0].body_q.numpy()
+
+
+def test_default_free_body_capacity_holds_a_box_pile(test, device):
+    """Size the default free-body capacity from the contact estimate so that a 14-box pile keeps every row.
+
+    The pile requests about 800 free-body rows per world at the default contact gap; a capacity of 512 drops
+    about 280 of them in every step, and on the CPU the top box falls through the pile within ten steps.
+    """
+    model, pipeline, contacts = _box_pile(device, (3, 2, 1))
+    solver = SolverSteel(model, warn_constraint_overflow=False)
+    # 91 box pairs and 14 ground pairs at 5 estimated contacts and 3 rows each, 1575 rows, capped.
+    test.assertEqual(solver.free_body_constraint_max, 1024)
+    start = model.body_q.numpy()[-1, 2]
+    body_q = _settle(solver, model, pipeline, contacts, steps=20)
+    solver.check_constraint_capacity()
+    test.assertLess(abs(float(body_q[-1, 2] - start)), 0.005)
+
+
+def test_default_free_body_capacity_keeps_small_scenes(test, device):
+    """Keep 512 free-body rows when the estimate is smaller, under the propagation response and when given."""
+    model = _box_pile(device, (2,), worlds=2)[0]
+    test.assertEqual(SolverSteel(model).free_body_constraint_max, 512)
+    model = _box_pile(device, (3, 2, 1))[0]
+    test.assertEqual(SolverSteel(model, articulated_contact_response="propagation").free_body_constraint_max, 512)
+    test.assertEqual(SolverSteel(model, free_body_constraint_max=64).free_body_constraint_max, 64)
+
+
+def test_free_body_capacity_does_not_change_results_without_overflow(test, device):
+    """Step a pile that fits in 512 rows bitwise identically at its automatic capacity and at 512."""
+    run_to_run = wp.DeterministicMode.RUN_TO_RUN
+    model, pipeline, contacts = _box_pile(device, (2, 2), deterministic=run_to_run)
+    solver = SolverSteel(model, deterministic=run_to_run)
+    # 28 box pairs and 8 ground pairs at 5 estimated contacts and 3 rows each; the pile uses about 280.
+    test.assertEqual(solver.free_body_constraint_max, 540)
+    automatic = _settle(solver, model, pipeline, contacts, steps=30)
+    solver.check_constraint_capacity()
+    model, pipeline, contacts = _box_pile(device, (2, 2), deterministic=run_to_run)
+    solver = SolverSteel(model, free_body_constraint_max=512, deterministic=run_to_run)
+    explicit = _settle(solver, model, pipeline, contacts, steps=30)
+    solver.check_constraint_capacity()
+    np.testing.assert_array_equal(automatic, explicit)
+
+
 for name, function in (
+    ("test_default_free_body_capacity_holds_a_box_pile", test_default_free_body_capacity_holds_a_box_pile),
+    ("test_default_free_body_capacity_keeps_small_scenes", test_default_free_body_capacity_keeps_small_scenes),
+    (
+        "test_free_body_capacity_does_not_change_results_without_overflow",
+        test_free_body_capacity_does_not_change_results_without_overflow,
+    ),
     ("test_default_capacity_keeps_every_pad_contact", test_default_capacity_keeps_every_pad_contact),
     ("test_explicit_capacity_drops_rows_and_names_it", test_explicit_capacity_drops_rows_and_names_it),
     ("test_auto_capacity_counts_joint_rows", test_auto_capacity_counts_joint_rows),
@@ -1744,9 +1821,16 @@ def test_dense_row_offsets_do_not_wrap_at_large_world_counts(test, device):
             declarations += [d for d in found if d not in declarations]
 
         row = rows - 3
-        rows_by_name = {"i": row, "sib": row + 1, "parent_idx": row, "i_t1": row + 1, "i_t2": row + 2}
+        rows_by_name = {
+            "i": row,
+            "sib": row + 1,
+            "parent_idx": row,
+            "i_t1": row + 1,
+            "i_t2": row + 2,
+            "next_dense_row": row + 1,
+        }
         lines = [
-            "const int i = row, sib = row + 1, parent_idx = row, i_t1 = row + 1, i_t2 = row + 2;",
+            "const int i = row, sib = row + 1, parent_idx = row, i_t1 = row + 1, i_t2 = row + 2, next_dense_row = row + 1;",
             f"{base[0]} jy_world_base = {base[1]};",
             'static_assert(sizeof(jy_world_base) == sizeof(long long), "jy_world_base formed in 32 bits");',
             "out.data[0] = jy_world_base;",

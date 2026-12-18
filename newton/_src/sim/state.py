@@ -96,8 +96,9 @@ class State:
 
         self.body_qd: wp.array | None = None
         """Rigid body velocities (spatial) [m/s, rad/s], shape (body_count,), dtype :class:`spatial_vector`.
-        First three entries: linear velocity [m/s] relative to the body's center of mass in world frame;
-        last three: angular velocity [rad/s] in world frame.
+        The first three entries give the world velocity of the body's center of mass (COM) [m/s].
+        The last three give its angular velocity in world axes [rad/s].
+        The translation in :attr:`body_q` locates the body origin, which can be offset from the COM.
         See :ref:`Twist conventions in Newton <Twist conventions>` for more information."""
 
         self.body_f: wp.array | None = None
@@ -118,7 +119,11 @@ class State:
 
         self.joint_qd: wp.array | None = None
         """Generalized joint velocity coordinates [m/s or rad/s, depending on joint type], shape (joint_dof_count,), dtype float.
-        For FREE, DISTANCE, and ROD joints, the linear entries are child-COM velocity in the joint parent frame and the angular entries are angular velocity in that same frame."""
+        For FREE, DISTANCE, and ROD joints, the linear entries give the velocity of the child body's
+        COM and the angular entries give its angular velocity, both expressed in the joint parent frame.
+        For a world-aligned free root with identity joint frames, :attr:`joint_q` locates the body origin.
+        Recover its velocity with ``v_origin = v_com - cross(omega, R @ body_com)``, where ``R`` rotates
+        body vectors into world axes. See :ref:`Articulation parameterization`."""
 
     def clear_forces(self) -> None:
         """

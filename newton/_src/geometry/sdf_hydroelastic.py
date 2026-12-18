@@ -29,6 +29,7 @@ See Also:
 
 from __future__ import annotations
 
+import enum
 import warnings
 from copy import copy
 from dataclasses import dataclass
@@ -117,7 +118,13 @@ def _hydro_rsqrt_approx(value: float) -> float:
 # 0 for the normal/voxel reduction source. Face fingerprints are shifted left
 # by one during export, so they must stay below bit 21.
 _MAX_FACE_FINGERPRINT = 0x200000
-_MAX_DETERMINISTIC_ISO_VOXELS = _MAX_FACE_FINGERPRINT // MAX_MC_FACES_PER_VOXEL
+# In deterministic mode a face fingerprint counts voxels from the first iso
+# voxel of its shape pair. Sort keys and reduction slots already contain the
+# shape pair, so this limit applies to one shape pair, not to the whole buffer.
+_MAX_DETERMINISTIC_PAIR_ISO_VOXELS = _MAX_FACE_FINGERPRINT // MAX_MC_FACES_PER_VOXEL
+
+# Order of the stage counters that verify_collision_step() keeps for the host warning.
+_OVERFLOW_STAGES = ("broad phase blocks", "iso subblock L0", "iso subblock L1", "iso subblock L2", "iso voxels")
 
 # Empirical per-level bounds relative to the narrow-band subgrids of the SDF
 # traversed by each pair. Hydroelastic traversal must inspect the full dense
@@ -130,6 +137,69 @@ _ISO_REFINEMENT_MULTIPLIERS = (8, 32, 128, 256)
 # contact surfaces without making all face-storage allocations five times the
 # already conservative voxel capacity.
 _FACE_CONTACTS_PER_ISO_VOXEL = 2
+
+
+def _check_speculative_stiffness(config: Any) -> _SpeculativeStiffness:
+    """Validate ``config.speculative_stiffness`` against the rest of the config; return it as the enum."""
+    try:
+        mode = _SpeculativeStiffness(config.speculative_stiffness)
+    except ValueError:
+        raise ValueError(
+            "HydroelasticSDF.Config.speculative_stiffness must be a HydroelasticSDF.SpeculativeStiffness, "
+            f"got {config.speculative_stiffness!r}"
+        ) from None
+    if mode is not _SpeculativeStiffness.CONSTANT and not config.reduce_contacts:
+        raise ValueError(f"HydroelasticSDF.Config.speculative_stiffness={mode.value!r} requires reduce_contacts=True")
+    return mode
+
+
+class _SpeculativeStiffness(enum.Enum):
+    """Activation stiffness of speculative hydroelastic contacts (in the gap band, not yet penetrating).
+
+    ``CONSTANT`` is the default because the fixed activation area keeps fast or newly
+    touching bodies from tunneling, and ``PATCH`` still fails in three measured cases
+    (listed below); ``PATCH`` is therefore an opt-in mode for compliant contact laws that
+    need the pressure field to carry the load.
+
+    .. experimental::
+    """
+
+    CONSTANT = "constant"
+    """The pair's series hydroelastic stiffness times a fixed activation area of 0.01 m^2,
+    on every speculative contact. This area is much larger than a typical contact patch,
+    so under a compliant contact law (for example ``SolverSteel(contact_compliance=True)``)
+    the speculative contacts form a stiff layer at first touch and a light or slowly
+    loaded body can rest on it: the solver's normal force then far exceeds the pressure
+    integral of the contact surface."""
+
+    PATCH = "patch"
+    """Make the contact layer no stiffer than the pressure field once the body is on it.
+    Every speculative contact of a pair that has penetrating contacts takes its own face
+    area times the series stiffness, and a penetrating contact whose centroid carries no
+    pressure yet (a face that only grazes, by nanometres) takes the same face-area
+    stiffness instead of zero, which a compliant solver would treat as a rigid contact
+    holding the body at first touch. Before any contact of the pair penetrates, the
+    speculative contacts keep the fixed area, which stops a fast approach. This
+    first-touch guard ends as soon as one face of the pair penetrates, even by
+    nanometres; in that frame the grazing faces and the speculative ring each take only
+    one reduced face's area, so the pair can be much softer than the field (a 10 mm cube
+    grazing a ``kh`` = 3e8 N/m^3 pad by 5 nm gets rows that sum to about 700 N/m, against
+    15,000 N/m for the series stiffness times the face area), and a body that arrives
+    fast can sink far past the field depth (a 20 g cube dropped 5 cm onto a ``kh`` =
+    1e8 N/m^3 pad sinks about 3 mm, and settles at 0.045 mm). Under a
+    compliant law the body then settles where the pressure integral balances the load.
+    Known limits: when the field's depth is far below the SDF voxel and the field is
+    stiff for the body's mass and the time step (for example a 0.5 kg cube on a
+    ``kh`` = 2.7e9 N/m^3 pad under 1 N, a 7 um field depth; or ``kh`` = 1e10 with 2 to
+    10 um), the body rests short of the field depth or up to twice as deep; a soft pad can let a fast body pass through it (as the
+    pressure field would); a second face of a touching pair that approaches from another
+    direction gets no extra protection. If the reduction hashtable overflows, a pair's
+    penetrating entry can be missing and its speculative contacts keep the fixed area
+    (counted in the hashtable-failure warning)."""
+
+
+_SpeculativeStiffness.__name__ = "SpeculativeStiffness"
+_SpeculativeStiffness.__qualname__ = "HydroelasticSDF.SpeculativeStiffness"
 
 
 @wp.func
@@ -425,6 +495,9 @@ class HydroelasticSDF:
         :class:`HydroelasticSDF.Config`: Configuration options for this class.
     """
 
+    SpeculativeStiffness = _SpeculativeStiffness
+    """Activation stiffness modes of speculative contacts; see :attr:`Config.speculative_stiffness`."""
+
     @dataclass
     class Config:
         """Controls properties of SDF hydroelastic collision handling."""
@@ -444,10 +517,11 @@ class HydroelasticSDF:
         buffers from their default estimated capacities before applying stage
         multipliers. Lower values reduce memory usage and may cause overflows in
         dense scenes. Overflows are bounds-safe and emit warnings; increase this
-        value when warnings appear. In deterministic mode, the final iso-voxel
-        capacity has a hard fingerprint-safe limit that buffer fractions and
-        multipliers cannot raise. If that limit overflows, reduce the SDF
-        resolution or disable deterministic mode.
+        value when warnings appear. In deterministic mode, one shape pair can
+        hold at most 419,430 iso voxels and the face-contact buffer at most
+        1,048,575 contacts; buffer fractions and multipliers cannot raise these
+        limits. If one overflows, reduce the SDF resolution or the number of
+        worlds, or disable deterministic mode.
         """
         buffer_mult_broad: int = 1
         """Multiplier for the preallocated broadphase buffer that stores overlapping
@@ -455,7 +529,7 @@ class HydroelasticSDF:
         buffer_mult_iso: int = 1
         """Multiplier for preallocated iso-surface extraction buffers used during
         hierarchical octree refinement (subblocks and voxels). Increase only if an iso buffer overflow warning is issued.
-        The final voxel buffer remains subject to the deterministic fingerprint-safe limit."""
+        In deterministic mode, one shape pair can hold at most 419,430 iso voxels."""
         buffer_mult_contact: int = 1
         """Multiplier for the preallocated face contact buffer that stores contact
         positions, normals, depths, and areas. Increase only if a face contact overflow warning is issued."""
@@ -563,16 +637,23 @@ class HydroelasticSDF:
         """Fraction of the face contact buffer estimate to allocate for the pressure faces
         when ``output_pressure_faces`` is True. Range: (0, 1].
 
-        The estimate, ``2 * buffer_mult_contact`` faces per iso-voxel of capacity, bounds
-        what any scene can write and is far above what scenes write in practice: a pad
-        pressed flat over its whole 24 x 24 mm face wrote 2.1 % of it, a sphere or a cube
-        pressed into a pad 0.1 to 0.2 %. Faces past the buffer are dropped and the
-        pipeline warns periodically; raise this fraction, or ``buffer_mult_contact``,
-        when :attr:`PressureFaceData.count` exceeds :attr:`PressureFaceData.capacity`.
+        The estimate is ``2 * buffer_mult_contact`` faces per iso-voxel of capacity. It is
+        not a hard bound: marching cubes emits up to 5 faces per voxel, so only
+        ``5 * buffer_mult_contact`` faces per voxel of capacity would be one. In practice
+        the voxels a scene uses are far fewer than the capacity: a pad pressed flat over
+        its whole 24 x 24 mm face wrote 2.1 % of the estimate, a sphere or a cube pressed
+        into a pad 0.1 to 0.2 %. Faces past the buffer are dropped and the pipeline warns
+        periodically; raise this fraction, or ``buffer_mult_contact``, when
+        :attr:`PressureFaceData.count` exceeds :attr:`PressureFaceData.capacity`.
+
         Only applied when ``output_pressure_faces`` is True.
 
         .. experimental::
         """
+        speculative_stiffness: HydroelasticSDF.SpeculativeStiffness = _SpeculativeStiffness.CONSTANT
+        """Activation stiffness of speculative contacts (in the gap band, not yet penetrating);
+        see :class:`HydroelasticSDF.SpeculativeStiffness`. Requires ``reduce_contacts=True``
+        when not ``CONSTANT``."""
 
         def __post_init__(self):
             # NaN fails both bounds (NaN comparisons return False) and lands here too.
@@ -580,6 +661,7 @@ class HydroelasticSDF:
                 raise ValueError(
                     f"HydroelasticSDF.Config.mc_edge_clamp_min must be in [0.0, 0.5], got {self.mc_edge_clamp_min}"
                 )
+            self.speculative_stiffness = _check_speculative_stiffness(self)
             if not float(self.contact_reduction_hashtable_size_factor) > 0.0:
                 raise ValueError(
                     "HydroelasticSDF.Config.contact_reduction_hashtable_size_factor "
@@ -635,6 +717,10 @@ class HydroelasticSDF:
         (the pipeline also warns about it periodically)."""
         capacity: int
         """Buffer size."""
+        shape_transform: wp.array[wp.transform]
+        """World transform of each shape in the pass that wrote the faces, shape ``(shape_count,)``.
+        The faces are in world space at these poses, which can differ from the state a solver
+        step leaves behind."""
 
     def __init__(
         self,
@@ -668,6 +754,8 @@ class HydroelasticSDF:
             config.pre_prune_contacts = False
 
         self.config = config
+        # Validate again here: a field changed after construction skips ``__post_init__``.
+        speculative_stiffness = _check_speculative_stiffness(config)
         if device is None:
             device = wp.get_device()
         self.device = device
@@ -699,11 +787,6 @@ class HydroelasticSDF:
         # Output buffer sizes for each octree level (subblocks 8x8x8 -> 4x4x4 -> 2x2x2 -> voxels)
         refinement_base = self.config.buffer_mult_iso * self.total_num_active_tiles * frac
         iso_max_dims = [max(int(mult * refinement_base), 64) for mult in _ISO_REFINEMENT_MULTIPLIERS]
-        if deterministic:
-            # A face fingerprint is ``voxel_id * MAX_MC_FACES_PER_VOXEL + face_id``.
-            # Bound the final refinement buffer so every generated face remains
-            # below the anchor bit reserved by deterministic contact sort keys.
-            iso_max_dims[3] = min(iso_max_dims[3], _MAX_DETERMINISTIC_ISO_VOXELS)
         self.iso_max_dims = tuple(iso_max_dims)
         self.max_num_iso_voxels = self.iso_max_dims[3]
         # Input buffer sizes for each octree level
@@ -738,6 +821,17 @@ class HydroelasticSDF:
             self.num_blocks_per_pair = wp.zeros((self.max_num_shape_pairs,), dtype=wp.int32)
             self.block_broad_collide_records = self.iso_buffer_records[0]
 
+            # First iso voxel of each shape pair. Deterministic face fingerprints
+            # count voxels from it; it stays zero in the other mode, which keeps
+            # buffer-wide fingerprints.
+            self._pair_voxel_start = wp.zeros((self.max_num_shape_pairs,), dtype=wp.int32)
+            self._max_pair_iso_voxels = _MAX_DETERMINISTIC_PAIR_ISO_VOXELS if deterministic else self.max_num_iso_voxels
+            self._pair_voxel_overflow = wp.zeros((1,), dtype=wp.int32)
+            # Highest count since the last host poll of each traversal stage, of
+            # the face contacts and of the voxels over the per-pair limit, for the
+            # overflow warning.
+            self._stage_count_peak = wp.zeros((len(_OVERFLOW_STAGES) + 2,), dtype=wp.int32)
+
             # Face contacts written directly to GlobalContactReducer (no intermediate buffers)
             # When pre-pruning is active, far fewer contacts reach the buffer so we
             # scale down by contact_buffer_fraction to save memory.
@@ -745,12 +839,14 @@ class HydroelasticSDF:
             if config.reduce_contacts and config.pre_prune_contacts:
                 face_contact_budget = face_contact_budget * config.contact_buffer_fraction
             self.max_num_face_contacts = max(int(face_contact_budget), 64)
+            self._face_contacts_at_deterministic_limit = False
             if deterministic:
                 max_det_contacts = (1 << int(CONTACT_ID_BITS)) - 1
                 # Keep the conservative estimate within the 20-bit contact IDs of the
                 # default deterministic packing, which a larger buffer would widen;
                 # runtime overflow reporting still catches a scene that genuinely
                 # reaches this limit.
+                self._face_contacts_at_deterministic_limit = self.max_num_face_contacts >= max_det_contacts
                 self.max_num_face_contacts = min(self.max_num_face_contacts, max_det_contacts)
             self.grid_size = min(self.config.grid_size, self.max_num_face_contacts)
 
@@ -777,7 +873,12 @@ class HydroelasticSDF:
                 else 0
             )
             self._pressure_face_capacity = n_faces
-            self._pressure_face_count = wp.zeros((1,), dtype=wp.int32)
+            # Empty when the option is off. Only the face writes (compiled out when off), the
+            # counter reset, the overflow poll and get_pressure_faces() use these, all with the option on.
+            on = config.output_pressure_faces
+            self._pressure_face_count = wp.zeros((1 if on else 0,), dtype=wp.int32)
+            # World transform of each shape in the pass that wrote the faces.
+            self._pressure_face_shape_transform = wp.zeros((n_shapes if on else 0,), dtype=wp.transform)
             self._pressure_face_point = wp.empty((n_faces,), dtype=wp.vec3f)
             self._pressure_face_normal = wp.empty((n_faces,), dtype=wp.vec3f)
             self._pressure_face_area = wp.empty((n_faces,), dtype=wp.float32)
@@ -841,6 +942,7 @@ class HydroelasticSDF:
                     anchor_contact=self.config.anchor_contact,
                     moment_matching=self.config.moment_matching,
                     hashtable_size_factor=self.config.contact_reduction_hashtable_size_factor,
+                    speculative_patch_stiffness=speculative_stiffness is _SpeculativeStiffness.PATCH,
                 )
                 self.contact_reduction = HydroelasticContactReduction(
                     capacity=self.max_num_face_contacts,
@@ -1033,6 +1135,7 @@ class HydroelasticSDF:
             shape_pair=self._pressure_face_shape_pair,
             count=self._pressure_face_count,
             capacity=self._pressure_face_capacity,
+            shape_transform=self._pressure_face_shape_transform,
         )
 
     def launch(
@@ -1133,19 +1236,29 @@ class HydroelasticSDF:
                 self.iso_voxel_count,
                 self.max_num_iso_voxels,
                 self.contact_reduction.contact_count,
+                self.contact_reduction.reducer.buffer_overflows,
                 self.max_num_face_contacts,
+                int(self._face_contacts_at_deterministic_limit),
                 writer_data.contact_count,
                 writer_data.contact_max,
                 self.contact_reduction.reducer.ht_insert_failures,
+                self._pair_voxel_overflow,
+                self._max_pair_iso_voxels,
             ],
+            outputs=[self._stage_count_peak],
             device=self.device,
             record_tape=False,
         )
 
         # Poll infrequently to avoid per-step host sync overhead while still surfacing
         # dropped-contact conditions outside stdout-captured environments.
+        # The poll reads device memory, which a CUDA graph capture does not allow.
+        # Captured passes are not counted; the next eager poll reads their counters.
+        if wp.get_device(self.device).is_capturing:
+            return
         self._launch_counter += 1
         if self._launch_counter % self._host_warning_poll_interval == 0:
+            self._warn_buffer_overflow()
             hashtable_failures = int(self.contact_reduction.reducer.ht_insert_failures.numpy()[0])
             if hashtable_failures > 0:
                 warnings.warn(
@@ -1165,6 +1278,39 @@ class HydroelasticSDF:
                         NewtonWarning,
                         stacklevel=2,
                     )
+
+    def _warn_buffer_overflow(self) -> None:
+        """Warn once per poll when a traversal or face buffer overflowed since the last poll."""
+        peaks = self._stage_count_peak.numpy().copy()
+        self._stage_count_peak.zero_()
+        capacities = (self.max_num_blocks_broad, *self.iso_max_dims, self.max_num_face_contacts)
+        options = ("buffer_mult_broad", *("buffer_mult_iso",) * 4, "buffer_mult_contact")
+        names = (*_OVERFLOW_STAGES, "face contacts")
+        details = []
+        for name, peak, capacity, option in zip(names, peaks[:-1], capacities, options, strict=True):
+            if peak <= capacity:
+                continue
+            if name == "face contacts" and self._face_contacts_at_deterministic_limit:
+                remedy = (
+                    f"{capacity:,} is the deterministic limit; use fewer worlds or contacts, "
+                    "or deterministic=wp.DeterministicMode.NOT_GUARANTEED"
+                )
+            else:
+                remedy = f"increase HydroelasticSDF.Config.{option}"
+            details.append(f"{name}: {int(peak):,} needed, {capacity:,} allocated ({remedy})")
+        if peaks[-1] > 0:
+            details.append(
+                f"iso voxels of one shape pair: {int(peaks[-1]):,} over the deterministic limit of "
+                f"{_MAX_DETERMINISTIC_PAIR_ISO_VOXELS:,} (reduce the SDF resolution, "
+                "or use deterministic=wp.DeterministicMode.NOT_GUARANTEED)"
+            )
+        if details:
+            warnings.warn(
+                "Hydroelastic buffers overflowed and contacts were dropped. A shape pair can lose part of "
+                "its contact surface, which gives wrong forces. " + "; ".join(details) + ".",
+                NewtonWarning,
+                stacklevel=3,
+            )
 
     def _broadphase_sdfs(
         self,
@@ -1344,6 +1490,18 @@ class HydroelasticSDF:
             shape_voxel_resolution = self._empty_vec3i
         if self.config.output_pressure_faces:
             self._pressure_face_count.zero_()
+            # The faces are written in world space at these poses; keep them with the faces.
+            wp.copy(self._pressure_face_shape_transform, shape_transform)
+        if self.deterministic != wp.DeterministicMode.NOT_GUARANTEED:
+            self._pair_voxel_overflow.zero_()
+            wp.launch(
+                kernel=mark_pair_voxel_start,
+                dim=[self.grid_size],
+                inputs=[self.grid_size, self.iso_voxel_count, self.max_num_iso_voxels, self.iso_voxel_records],
+                outputs=[self._pair_voxel_start],
+                device=self.device,
+                record_tape=False,
+            )
 
         wp.launch(
             kernel=self.generate_contacts_kernel,
@@ -1362,6 +1520,9 @@ class HydroelasticSDF:
                 self.mc_tables[4],
                 shape_gap,
                 self.max_num_iso_voxels,
+                self._pair_voxel_start,
+                self._max_pair_iso_voxels,
+                self._pair_voxel_overflow,
                 reducer_data,
                 shape_local_aabb_lower,
                 shape_local_aabb_upper,
@@ -1857,6 +2018,29 @@ def scatter_iso_subblock(
                 write_idx += 1
 
 
+@wp.kernel(enable_backward=False)
+def mark_pair_voxel_start(
+    grid_size: int,
+    iso_voxel_count: wp.array[int],
+    max_num_iso_voxels: int,
+    iso_voxel_records: wp.array[wp.vec3ui],
+    # outputs
+    pair_voxel_start: wp.array[wp.int32],
+):
+    """Record the first iso voxel of each shape pair.
+
+    The traversal keeps the voxels of one shape pair together, in the order of
+    the broad-phase blocks, so a voxel starts its pair when the voxel before it
+    belongs to another pair.
+    """
+    offset = wp.tid()
+    num_voxels = wp.min(iso_voxel_count[0], max_num_iso_voxels)
+    for tid in range(offset, num_voxels, grid_size):
+        pair_idx = iso_voxel_records[tid][2]
+        if tid == 0 or iso_voxel_records[tid - 1][2] != pair_idx:
+            pair_voxel_start[wp.int32(pair_idx)] = tid
+
+
 def create_mc_iterate_voxel_vertices_func(pressure_func: Any, paired_samples: bool):
     """Specialize voxel iteration to a pressure callback and texture layout.
 
@@ -2160,6 +2344,9 @@ def get_generate_contacts_kernel(
         flat_edge_verts_table: wp.array[wp.vec2ub],
         shape_gap: wp.array[wp.float32],
         max_num_iso_voxels: int,
+        pair_voxel_start: wp.array[wp.int32],
+        max_pair_iso_voxels: int,
+        pair_voxel_overflow: wp.array[wp.int32],
         reducer_data: GlobalContactReducerData,
         # Unused — kept for signature compatibility with prior callers
         _shape_local_aabb_lower: wp.array[wp.vec3],
@@ -2184,6 +2371,12 @@ def get_generate_contacts_kernel(
         for tid in range(offset, num_voxels, grid_size):
             record = iso_voxel_records[tid]
             pair_idx = wp.int32(record[2])
+            # Face fingerprints count from the pair's first voxel (zero outside
+            # deterministic mode), so they do not depend on the other pairs.
+            voxel_in_pair = tid - pair_voxel_start[pair_idx]
+            if voxel_in_pair >= max_pair_iso_voxels:
+                wp.atomic_add(pair_voxel_overflow, 0, 1)
+                continue
             pair = normalized_shape_pairs[pair_idx]
             shape_a = pair[0]
             shape_b = pair[1]
@@ -2278,7 +2471,7 @@ def get_generate_contacts_kernel(
             best_nonpen_v1 = wp.vec3(0.0, 0.0, 0.0)
             best_nonpen_v2 = wp.vec3(0.0, 0.0, 0.0)
             for fi in range(num_faces):
-                face_fingerprint = tid * MAX_MC_FACES_PER_VOXEL + fi
+                face_fingerprint = voxel_in_pair * MAX_MC_FACES_PER_VOXEL + fi
                 force_area, geometric_area, normal, face_center, adjusted_sdf_shape_b, pair_separation, face_verts = (
                     mc_calc_face_texture(
                         flat_edge_verts_table,
@@ -2349,7 +2542,7 @@ def get_generate_contacts_kernel(
                         pair_separation,
                         stored_area,
                         face_pressure,
-                        tid * MAX_MC_FACES_PER_VOXEL + fi,
+                        voxel_in_pair * MAX_MC_FACES_PER_VOXEL + fi,
                         reducer_data,
                     )
                     if wp.static(output_vertices) and contact_id >= 0:
@@ -2508,12 +2701,29 @@ def verify_collision_step(
     num_iso_voxels: wp.array[int],
     max_num_iso_voxels: int,
     face_contact_count: wp.array[int],
+    face_contact_overflows: wp.array[int],
     max_face_contact_count: int,
+    face_contact_limit_fixed: int,
     contact_count: wp.array[int],
     max_contact_count: int,
     ht_insert_failures: wp.array[int],
+    pair_voxel_overflow: wp.array[int],
+    max_pair_iso_voxels: int,
+    # outputs
+    stage_count_peak: wp.array[int],
 ):
     # Checks if any buffer overflowed in any stage of the collision pipeline.
+    # The peaks of the stage counts are kept for the host warning.
+    # A face that finds the buffer full undoes its count and is counted as an
+    # overflow instead, so the faces generated are the sum of both.
+    num_faces = face_contact_count[0] + face_contact_overflows[0]
+    wp.atomic_max(stage_count_peak, 0, num_broad_collide[0])
+    wp.atomic_max(stage_count_peak, 1, num_iso_subblocks_0[0])
+    wp.atomic_max(stage_count_peak, 2, num_iso_subblocks_1[0])
+    wp.atomic_max(stage_count_peak, 3, num_iso_subblocks_2[0])
+    wp.atomic_max(stage_count_peak, 4, num_iso_voxels[0])
+    wp.atomic_max(stage_count_peak, 5, num_faces)
+    wp.atomic_max(stage_count_peak, 6, pair_voxel_overflow[0])
     has_overflow = False
     if num_broad_collide[0] > max_num_broad_collide:
         wp.printf(
@@ -2550,12 +2760,20 @@ def verify_collision_step(
             max_num_iso_voxels,
         )
         has_overflow = True
-    if face_contact_count[0] > max_face_contact_count:
-        wp.printf(
-            "  [hydroelastic] face contact overflow: %d > %d. Increase buffer_fraction or buffer_mult_contact.\n",
-            face_contact_count[0],
-            max_face_contact_count,
-        )
+    if num_faces > max_face_contact_count:
+        if face_contact_limit_fixed:
+            wp.printf(
+                "  [hydroelastic] face contact overflow: %d > %d, the deterministic limit. "
+                "Use fewer worlds or contacts, or disable deterministic mode.\n",
+                num_faces,
+                max_face_contact_count,
+            )
+        else:
+            wp.printf(
+                "  [hydroelastic] face contact overflow: %d > %d. Increase buffer_fraction or buffer_mult_contact.\n",
+                num_faces,
+                max_face_contact_count,
+            )
         has_overflow = True
     if contact_count[0] > max_contact_count:
         wp.printf(
@@ -2569,6 +2787,14 @@ def verify_collision_step(
             "  [hydroelastic] reduction hashtable full: %d insert failures. "
             "Increase contact_reduction_hashtable_size_factor or rigid_contact_max.\n",
             ht_insert_failures[0],
+        )
+        has_overflow = True
+    if pair_voxel_overflow[0] > 0:
+        wp.printf(
+            "  [hydroelastic] %d iso voxels over the deterministic limit of %d per shape pair. "
+            "Reduce the SDF resolution or disable deterministic mode.\n",
+            pair_voxel_overflow[0],
+            max_pair_iso_voxels,
         )
         has_overflow = True
 

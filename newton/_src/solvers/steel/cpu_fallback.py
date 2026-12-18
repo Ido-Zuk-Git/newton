@@ -16,8 +16,8 @@ free-rigid angular friction or Nesterov momentum.
 
 import warp as wp
 
-from .friction import friction_pair_candidate
-from .friction_patches import WARP_DETERMINISM_OFF, patch_normal_load
+from .friction import friction_pair_candidate, patch_ellipsoid_solve
+from .friction_patches import WARP_DETERMINISM_OFF, coupled_patch_partner, patch_normal_load
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -107,6 +107,94 @@ def _mf_apply(
             v[world, dof_b + k] = v[world, dof_b + k] + MiJt_b[world, row, k] * delta
 
 
+@wp.func
+def _dense_patch_ellipsoid(
+    J_world: wp.array3d[float],
+    Y_world: wp.array3d[float],
+    rhs_bias: wp.array2d[float],
+    mu: wp.array2d[float],
+    impulses: wp.array2d[float],
+    v: wp.array2d[float],
+    world: int,
+    rows: wp.vec4i,
+    load: float,
+    omega: float,
+    dofs: int,
+):
+    """Solve a coupled patch's four dense tangent rows on its ellipsoid; return whether an impulse changed."""
+    A = wp.mat44(0.0)
+    r = wp.vec4(0.0)
+    x = wp.vec4(0.0)
+    for a in range(4):
+        r[a] = rhs_bias[world, rows[a]] + _dense_dot(J_world, world, rows[a], v, dofs)
+        x[a] = impulses[world, rows[a]]
+        for b in range(4):
+            s = float(0.0)
+            for d in range(dofs):
+                s += J_world[world, rows[a], d] * Y_world[world, rows[b], d]
+            A[a, b] = s
+    total = mu[world, rows[0]] + mu[world, rows[2]]
+    share = float(0.5)
+    if total > 0.0:
+        share = mu[world, rows[0]] / total
+    out = patch_ellipsoid_solve(A, r, x, share, 1.0 - share, -mu[world, rows[1]], wp.max(total * load, 0.0), omega)
+    changed = int(0)
+    for a in range(4):
+        delta = out[a] - x[a]
+        impulses[world, rows[a]] = out[a]
+        if delta != 0.0:
+            changed = 1
+            _dense_apply(Y_world, world, rows[a], delta, v, dofs)
+    return changed
+
+
+@wp.func
+def _mf_patch_ellipsoid(
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    MiJt_a: wp.array3d[float],
+    MiJt_b: wp.array3d[float],
+    rhs: wp.array2d[float],
+    mu: wp.array2d[float],
+    impulses: wp.array2d[float],
+    v: wp.array2d[float],
+    world: int,
+    rows: wp.vec4i,
+    dof_a: int,
+    dof_b: int,
+    load: float,
+    omega: float,
+):
+    """Solve a coupled patch's four free-body tangent rows on its ellipsoid; return whether an impulse changed."""
+    A = wp.mat44(0.0)
+    r = wp.vec4(0.0)
+    x = wp.vec4(0.0)
+    for a in range(4):
+        r[a] = rhs[world, rows[a]] + _mf_dot(J_a, J_b, world, rows[a], dof_a, dof_b, v)
+        x[a] = impulses[world, rows[a]]
+        for b in range(4):
+            s = float(0.0)
+            for k in range(6):
+                if dof_a >= 0:
+                    s += J_a[world, rows[a], k] * MiJt_a[world, rows[b], k]
+                if dof_b >= 0:
+                    s += J_b[world, rows[a], k] * MiJt_b[world, rows[b], k]
+            A[a, b] = s
+    total = mu[world, rows[0]] + mu[world, rows[2]]
+    share = float(0.5)
+    if total > 0.0:
+        share = mu[world, rows[0]] / total
+    out = patch_ellipsoid_solve(A, r, x, share, 1.0 - share, -mu[world, rows[1]], wp.max(total * load, 0.0), omega)
+    changed = int(0)
+    for a in range(4):
+        delta = out[a] - x[a]
+        impulses[world, rows[a]] = out[a]
+        if delta != 0.0:
+            changed = 1
+            _mf_apply(MiJt_a, MiJt_b, world, rows[a], dof_a, dof_b, delta, v)
+    return changed
+
+
 @wp.kernel(enable_backward=False)
 def pgs_solve_mf_gs_cpu(
     max_world_dofs: int,
@@ -121,6 +209,7 @@ def pgs_solve_mf_gs_cpu(
     world_row_parent: wp.array2d[int],
     has_drive_rows: int,
     fuse_vel_limits: int,
+    stateless_velocity_limits: int,
     drive_target_vel_bias: wp.array2d[float],
     drive_vel_multiplier: wp.array2d[float],
     drive_impulse_multiplier: wp.array2d[float],
@@ -224,6 +313,27 @@ def pgs_solve_mf_gs_cpu(
                 # The pair solve at the first friction row also writes the second.
                 if i != parent + 1:
                     continue
+                # Coupled patch anchors: the lower one solves both anchors' rows on the patch ellipsoid.
+                partner = coupled_patch_partner(world_row_parent, world_row_mu, world, parent)
+                if partner >= 0:
+                    if partner > parent:
+                        load = patch_normal_load(world_row_parent, world_impulses, world, parent)
+                        rows = wp.vec4i(i, i + 1, partner + 1, partner + 2)
+                        if _dense_patch_ellipsoid(
+                            J_world,
+                            Y_world,
+                            rhs_bias,
+                            world_row_mu,
+                            world_impulses,
+                            v_scratch,
+                            world,
+                            rows,
+                            load,
+                            omega,
+                            D,
+                        ):
+                            changed = 1
+                    continue
             denom = world_diag[world, i]
             if denom <= 0.0 and row_type != PGS_CONSTRAINT_TYPE_FRICTION:
                 continue
@@ -313,6 +423,31 @@ def pgs_solve_mf_gs_cpu(
                 continue
             if rt == PGS_CONSTRAINT_TYPE_FRICTION and cur != parent + 1:
                 continue
+            if rt == PGS_CONSTRAINT_TYPE_FRICTION:
+                # Coupled patch anchors: the lower one solves both anchors' rows on the patch ellipsoid.
+                partner = coupled_patch_partner(mf_row_parent, mf_row_mu, world, parent)
+                if partner >= 0:
+                    if partner > parent:
+                        load = patch_normal_load(mf_row_parent, mf_impulses, world, parent)
+                        rows = wp.vec4i(cur, cur + 1, partner + 1, partner + 2)
+                        if _mf_patch_ellipsoid(
+                            mf_J_a,
+                            mf_J_b,
+                            mf_MiJt_a,
+                            mf_MiJt_b,
+                            mf_rhs,
+                            mf_row_mu,
+                            mf_impulses,
+                            v_scratch,
+                            world,
+                            rows,
+                            mf_dof_a[world, cur],
+                            mf_dof_b[world, cur],
+                            load,
+                            omega,
+                        ):
+                            changed = 1
+                    continue
             mf_diag = mf_eff_mass_inv[world, cur]
             if mf_diag <= 0.0 and rt != PGS_CONSTRAINT_TYPE_FRICTION:
                 continue
@@ -397,13 +532,20 @@ def pgs_solve_mf_gs_cpu(
                 denom = world_diag[world, i]
                 if denom <= 0.0:
                     continue
-                # Stateless projection onto the velocity box: each visit applies only the
-                # impulse needed for the current overshoot.
                 residual = _dense_dot(J_world, world, i, v_scratch, D) + rhs_bias[world, i]
                 delta_impulse = float(0.0)
-                if residual < 0.0:
-                    delta_impulse = -residual / denom
-                world_impulses[world, i] = delta_impulse
+                if stateless_velocity_limits != 0:
+                    # Stateless projection onto the velocity box: each visit applies only the
+                    # impulse needed for the current overshoot.
+                    if residual < 0.0:
+                        delta_impulse = -residual / denom
+                    world_impulses[world, i] = delta_impulse
+                else:
+                    # Unrelaxed projection of the accumulated impulse, which a satisfied row releases.
+                    old_impulse = world_impulses[world, i]
+                    new_impulse = wp.max(old_impulse - residual / denom, 0.0)
+                    delta_impulse = new_impulse - old_impulse
+                    world_impulses[world, i] = new_impulse
                 if delta_impulse != 0.0:
                     changed = 1
                     _dense_apply(Y_world, world, i, delta_impulse, v_scratch, D)
@@ -433,9 +575,15 @@ def pgs_solve_mf_gs_cpu(
                 dof_b = mf_dof_b[world, i]
                 residual = _mf_dot(mf_J_a, mf_J_b, world, i, dof_a, dof_b, v_scratch) + mf_rhs[world, i]
                 delta_impulse = float(0.0)
-                if residual < 0.0:
-                    delta_impulse = -residual * mf_diag
-                mf_impulses[world, i] = delta_impulse
+                if stateless_velocity_limits != 0:
+                    if residual < 0.0:
+                        delta_impulse = -residual * mf_diag
+                    mf_impulses[world, i] = delta_impulse
+                else:
+                    old_impulse = mf_impulses[world, i]
+                    new_impulse = wp.max(old_impulse - residual * mf_diag, 0.0)
+                    delta_impulse = new_impulse - old_impulse
+                    mf_impulses[world, i] = new_impulse
                 if delta_impulse != 0.0:
                     changed = 1
                     _mf_apply(mf_MiJt_a, mf_MiJt_b, world, i, dof_a, dof_b, delta_impulse, v_scratch)

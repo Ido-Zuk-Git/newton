@@ -7,6 +7,7 @@ import functools
 import itertools
 import math
 import unittest
+import unittest.mock
 import warnings
 
 import numpy as np
@@ -14,7 +15,12 @@ import warp as wp
 
 import newton
 from newton._src.solvers.steel._testing import kernel_overrides
-from newton._src.solvers.steel.friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
+from newton._src.solvers.steel.friction import (
+    FRICTION_PAIR_CUDA,
+    PATCH_ELLIPSOID_CUDA,
+    coupled_contact_cuda,
+    patch_ellipsoid_solve,
+)
 from newton._src.solvers.steel.friction_patches import (
     _pose_motion,
     finish_patch_impulses,
@@ -28,6 +34,7 @@ from newton._src.solvers.steel.kernels import (
     compute_mf_effective_mass_and_rhs,
     compute_mf_velocity_rhs,
     compute_world_contact_velocity_bias,
+    momentum_beta,
     prepare_world_dense_rows,
 )
 from newton._src.solvers.steel.solver_steel import (
@@ -277,7 +284,10 @@ class TestSteelFrictionAnchors(unittest.TestCase):
             abs(flat_on), 0.03 * abs(drift_off), f"anchored flat pinch drifted {flat_on:.2e} m vs {drift_off:.2e} m"
         )
         self.assertLess(abs(flat_on), 5.0e-5, f"anchored flat pinch drifted {flat_on:.2e} m")
-        self.assertLess(abs(flat_off), 0.25 * abs(drift_off))
+        if not momentum:
+            # Without anchors only the tilt should leak drift. Momentum shrinks the tilted reference and leaks some
+            # drift of its own (4.3e-4 and 1.9e-4 m at 8 iterations), so the ratio holds for plain sweeps only.
+            self.assertLess(abs(flat_off), 0.25 * abs(drift_off))
 
     def test_anchors_hold_a_pinched_box_at_a_coarse_timestep(self):
         """Hold the tilted pinch at 60 Hz without re-anchoring below the Baumgarte equilibrium separation."""
@@ -423,6 +433,109 @@ class TestSteelFrictionAnchors(unittest.TestCase):
         bq = s0.body_q.numpy()
         self.assertTrue(np.all(np.isfinite(bq)))
         self.assertLess(abs(bq[box][2] - bq[jaws[0]][2]), 0.01)
+
+    def test_compact_history_matches_the_full_frame(self):
+        """Carry the anchor history as a packed table of live locations without changing the solve."""
+        steps = int(1.5 / 0.005)
+        drift_full, solver_full, state_full = _run_squeeze(5.0, steps, friction_anchor_beta=0.05)
+        drift_compact, solver_compact, state_compact = _run_squeeze(
+            5.0, steps, friction_anchor_beta=0.05, friction_history_compact=True
+        )
+        np.testing.assert_array_equal(state_compact.body_q.numpy(), state_full.body_q.numpy())
+        self.assertEqual(drift_compact, drift_full)
+        self.assertEqual(solver_full.friction_history_status(), {})
+        status = solver_compact.friction_history_status()
+        pool = solver_compact._friction_patches.capacity
+        self.assertEqual(status["friction_history_max"], pool)
+        self.assertGreater(status["friction_history_high_water"], 0)
+        self.assertEqual(status["friction_history_dropped"], 0)
+        # The packed table has one key per record; the mirrored frame keeps the sort's second key half.
+        self.assertEqual(solver_compact._friction_patches.previous.keys.shape[0], pool)
+        self.assertEqual(solver_full._friction_patches.previous.keys.shape[0], 2 * pool)
+
+    def test_compact_history_budget_counts_dropped_records(self):
+        """A table smaller than the live friction locations drops the excess, counted, never silently."""
+        steps = int(1.0 / 0.005)
+        _drift, solver, state = _run_squeeze(
+            5.0, steps, friction_anchor_beta=0.05, friction_history_compact=True, friction_locations_max=1
+        )
+        self.assertTrue(np.all(np.isfinite(state.body_q.numpy())))
+        status = solver.friction_history_status()
+        self.assertEqual(status["friction_history_max"], 1)
+        self.assertGreater(status["friction_history_high_water"], 1)
+        self.assertGreater(status["friction_history_dropped"], 0)
+        model, _jaws, _box = _build_v_jaws(5.0)
+        with self.assertRaises(ValueError):
+            newton.solvers.SolverSteel(model, **_SQUEEZE_SOLVER, friction_anchor_beta=0.05, friction_locations_max=4)
+        model.rigid_contact_max = 256
+        with self.assertRaises(ValueError):
+            newton.solvers.SolverSteel(
+                model,
+                **_SQUEEZE_SOLVER,
+                friction_anchor_beta=0.05,
+                friction_history_compact=True,
+                friction_locations_max=0,
+            )
+
+    def test_compact_history_graph_capture_replays(self):
+        """Replay the packed history store (flags, scan, compact store) under a CUDA graph with pose parity."""
+
+        def captured_run(compact):
+            model, jaws, box = _build_v_jaws(5.0)
+            solver = newton.solvers.SolverSteel(
+                model, friction_anchor_beta=0.05, friction_history_compact=compact, **_SQUEEZE_SOLVER
+            )
+            pipeline = newton.CollisionPipeline(
+                model, rigid_contact_max=256, broad_phase="nxn", contact_matching="latest"
+            )
+            contacts = pipeline.contacts()
+            s0, s1 = model.state(), model.state()
+            control = model.control()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
+
+            def step():
+                nonlocal s0, s1
+                pipeline.collide(s0, contacts)
+                s0.clear_forces()
+                solver.step(s0, s1, control, contacts, 0.005)
+                s0, s1 = s1, s0
+
+            for _ in range(4):
+                step()
+            with wp.ScopedCapture(device=model.device) as capture:
+                step()
+                step()
+            for _ in range(200):
+                wp.capture_launch(capture.graph)
+            return s0.body_q.numpy(), solver, jaws, box
+
+        mirrored, _, _, _ = captured_run(False)
+        packed, solver, jaws, box = captured_run(True)
+        self.assertTrue(np.all(np.isfinite(packed)))
+        self.assertLess(abs(packed[box][2] - packed[jaws[0]][2]), 0.01)
+        self.assertEqual(solver.friction_history_status()["friction_history_dropped"], 0)
+        np.testing.assert_array_equal(packed, mirrored)
+
+    def test_compact_history_geometry_invalidation_follows_the_table(self):
+        """Retire packed records whose supporting shape changed, as the mirrored frame does."""
+        counts = {}
+        for compact in (False, True):
+            _drift, solver, _state = _run_squeeze(
+                5.0, int(0.8 / 0.005), friction_anchor_beta=0.05, friction_history_compact=compact
+            )
+            patches = solver._friction_patches
+            before = int(patches.previous.valid.numpy().sum())
+            self.assertGreater(before, 0)
+            # Move the box's collision shape: every carried record touches the box, so all retire.
+            model = solver.model
+            transforms = model.shape_transform.numpy()
+            transforms[-1][0] += 0.01
+            model.shape_transform.assign(transforms)
+            patches.update_geometry(model)
+            counts[compact] = (before, int(patches.previous.valid.numpy().sum()))
+        self.assertEqual(counts[True][1], 0)
+        self.assertEqual(counts[False][1], 0)
+        self.assertEqual(counts[True][0], counts[False][0])
 
 
 def _position_rhs(family: str, *, phi, baumgarte, friction_anchor_beta, dt, device):
@@ -2371,8 +2484,8 @@ class TestFrictionPatchHistory(unittest.TestCase):
         """Gate a large pair's separated members on the warp flood exactly as the serial flood does."""
         floor = [[x, 0, 0] for x in np.linspace(-0.1, 0.1, 41)]
         wall = [[0.15, 0, 0.05], [0.15, 0, 0.1]]
-        # The floor's end contacts lie beyond the touching tolerance; the wall region is speculative.
-        gaps = [0.003] + [0] * 39 + [0.003] + [0.003] * 2
+        # The floor's end contacts lie 10 mm above the shared ground plane (> 0.04 * r), exercising the witness-plane rule in _FLOOD_CUDA; the wall region is speculative.
+        gaps = [0.010] + [0] * 39 + [0.010] + [0.003] * 2
         normals = [[0, 0, -1]] * 41 + [[-1, 0, 0]] * 2
         model, state, contacts, patches = _patch_fixture(floor + wall, normals=normals, gaps=gaps)
         results = []
@@ -2391,17 +2504,19 @@ class TestFrictionPatchHistory(unittest.TestCase):
     def test_separated_carry_region_ignores_nearer_partner_history(self):
         """Carry a separated region's own anchor history without interpolating a nearer partner anchor's."""
         model, state, contacts, patches = _patch_fixture([[-0.1, 0, 0], [0.1, 0, 0]])
+        self.assertEqual(int(patches.current.owner.numpy()[0]), int(patches.current.owner.numpy()[1]))
         patches.store(state)
         displacement = patches.previous.displacement.numpy()
         displacement[:2] = [[1.0e-3, 0, 0], [-1.0e-3, 0, 0]]
         patches.previous.displacement.assign(displacement)
-        # Tilt the body about the touching end, lifting the other end 10 mm, inside and beyond the friction gap limit.
+        # Tilt the body and step the lifted contact onto a 5 mm ledge (> 0.02 * r) on rebuild so it forms a separate region while retaining the shared two-anchor history.
         angle = math.asin(0.05)
         pivot = wp.vec3(0.1, 0, 0)
         rotation = wp.quat_from_axis_angle(wp.vec3(0, 1, 0), angle)
-        lifted = wp.quat_rotate(rotation, wp.vec3(-0.2, 0, 0)) + pivot
+        lifted = wp.quat_rotate(rotation, wp.vec3(-0.2, 0, 0.006)) + pivot
         state.body_q.assign([wp.transform(pivot - wp.quat_rotate(rotation, pivot), rotation), wp.transform_identity()])
-        contacts.rigid_contact_point1.assign([[lifted[0], 0, 0], [0.1, 0, 0]])
+        contacts.rigid_contact_point0.assign([[-0.1, 0, 0.006], [0.1, 0, 0]])
+        contacts.rigid_contact_point1.assign([[lifted[0], 0, 0.005], [0.1, 0, 0]])
         for friction_gap_limit in (math.inf, 0.005):
             with self.subTest(friction_gap_limit=friction_gap_limit):
                 displacements = []
@@ -2416,6 +2531,8 @@ class TestFrictionPatchHistory(unittest.TestCase):
                         shape_material_mu=model.shape_material_mu,
                         friction_gap_limit=friction_gap_limit,
                     )
+                    owner = patches.current.owner.numpy()
+                    self.assertNotEqual(int(owner[0]), int(owner[1]))
                     self.assertEqual(int(patches.current.source.numpy()[0]), 0)
                     displacements.append(patches.current.displacement.numpy()[0])
                 np.testing.assert_allclose(displacements[0], displacements[1], atol=1.0e-9)
@@ -3154,6 +3271,57 @@ def test_separated_contacts_of_a_touching_pair_hold_no_anchors(test, device):
         np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0, 1, 0])
 
 
+def test_lifted_contacts_on_same_witness_plane_hold_no_anchors(test, device):
+    """Keep contacts sharing a flat witness surface in one region even when separation exceeds the midpoint band."""
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder()
+        ground = builder.add_ground_plane()
+        body = builder.add_body()
+        box = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize()
+        solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+        contacts = newton.CollisionPipeline(model, rigid_contact_max=3).contacts()
+        contacts.rigid_contact_count.assign([3])
+        contacts.rigid_contact_shape0.assign([box] * 3)
+        contacts.rigid_contact_shape1.assign([ground] * 3)
+        contacts.rigid_contact_normal.assign([[0, 0, -1]] * 3)
+        # Ends lifted 8 mm (> 0.04 * r) share the z=0 ground witness plane with the touching center contact.
+        contacts.rigid_contact_point0.assign([[-0.08, 0, 0.008], [0, 0, 0], [0.08, 0, 0.008]])
+        contacts.rigid_contact_point1.assign([[-0.08, 0, 0], [0, 0, 0], [0.08, 0, 0]])
+        solver.step(model.state(), model.state(), model.control(), contacts, 0.005)
+        np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0, 1, 0])
+
+        # Contacts on a genuinely stepped witness plane (z=0.02) remain a separate region.
+        contacts.rigid_contact_point0.assign([[-0.08, 0, 0.02], [0, 0, 0], [0.08, 0, 0.02]])
+        contacts.rigid_contact_point1.assign([[-0.08, 0, 0.02], [0, 0, 0], [0.08, 0, 0.02]])
+        solver.step(model.state(), model.state(), model.control(), contacts, 0.005)
+        np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0.5, 1.0, 0.5])
+
+
+def test_band_boundary_contacts_group_alike_on_every_device(test, device):
+    """Split two contacts a rounding step from the coplanarity band edge alike on every device and flood path."""
+    f = np.float32
+    n = np.array([0.6, 0, 0.8], dtype=f)
+    m0 = np.zeros(3, dtype=f)
+    m1 = np.nextafter(f(0.014), f(np.inf)) * n - f(0.05) * np.array([0.8, 0, -0.6], dtype=f)
+    pa = np.stack([m0 + f(0.005) * n, m1 + f(0.015) * n])
+    pb = np.stack([m0 - f(0.005) * n, m1 - f(0.015) * n])
+    # Far, mutually separate fillers push the pair past the warp flood's contact threshold.
+    for fillers in (0, 31):
+        far = np.array([[10.0 + i, 0, 0] for i in range(fillers)], dtype=f).reshape(-1, 3)
+        points0 = np.concatenate([pa, far + f(0.001) * n])
+        points1 = np.concatenate([pb, far - f(0.001) * n])
+        normals = np.tile(-n, (len(points1), 1))
+        model, state, contacts, patches = _patch_fixture(points1, normals=normals, device=device)
+        contacts.rigid_contact_point0.assign(points0)
+        for device_flood in (True, False):
+            with test.subTest(fillers=fillers, device_flood=device_flood):
+                patches.device_flood = device_flood
+                patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
+                np.testing.assert_array_equal(patches.current.owner.numpy()[:2], [0, 1])
+                np.testing.assert_array_equal(patches.view.weight.numpy()[:2], [1, 1])
+
+
 def test_separated_contacts_without_touch_keep_nearest_anchors(test, device):
     """Keep friction on the nearest contacts of a region that is only speculatively in contact."""
     with wp.ScopedDevice(device):
@@ -3219,16 +3387,703 @@ def test_separated_region_leaves_touching_anchor_history(test, device):
             np.testing.assert_allclose(patches.current.displacement.numpy()[1, :2], [1.0e-3, 0.0], atol=1.0e-6)
 
 
+@wp.kernel(enable_backward=False, module="unique")
+def _anchor_momentum_probe(beta: wp.array[float]):
+    # Orthogonal residuals of equal norm at a loaded equilibrium. The retained
+    # tangential impulse contributes the same component to both directions.
+    i = wp.tid()
+    residual_sq = 1.0 / 1048576.0
+    anchor_sq = float(i) * 15.0 * residual_sq
+    beta[i] = momentum_beta(4, 0.0, residual_sq, residual_sq, 0.0, 0.0, anchor_sq)
+
+
+def test_anchor_traction_regularizes_momentum(test, device):
+    """Isolate the traction term from the device-dependent stability of a stack of cards."""
+    beta = wp.empty(2, dtype=float, device=device)
+    wp.launch(_anchor_momentum_probe, dim=2, outputs=[beta], device=device)
+    # At age four the scheduled beta is 1/2. The cosine is zero without
+    # traction and 15/16 with it. Both results are exact in float32.
+    np.testing.assert_array_equal(beta.numpy(), [0.0, 0.5 * (15.0 / 16.0) ** 2])
+
+
 class TestSteelFrictionAnchorGaps(unittest.TestCase):
     pass
 
 
 for _fn in (
+    test_anchor_traction_regularizes_momentum,
     test_separated_contacts_of_a_touching_pair_hold_no_anchors,
+    test_lifted_contacts_on_same_witness_plane_hold_no_anchors,
+    test_band_boundary_contacts_group_alike_on_every_device,
     test_separated_contacts_without_touch_keep_nearest_anchors,
     test_separated_region_leaves_touching_anchor_history,
 ):
     add_function_test(TestSteelFrictionAnchorGaps, _fn.__name__, _fn, devices=get_test_devices())
+
+
+def _cylinder_on_ground(device, velocity=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)):
+    """A cylinder standing on the ground plane: collision gives three rim contacts, an isotropic footprint."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, density=1000.0)
+    builder.add_ground_plane(cfg=cfg)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()))
+    builder.add_shape_cylinder(body, radius=0.05, half_height=0.02, cfg=cfg)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    solver._default_angular_damping.fill_(0.0)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+    for _ in range(12):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
+        states.reverse()
+    states[0].joint_qd.assign(np.array(velocity, dtype=np.float32))
+    states[0].body_qd.assign(np.array([velocity], dtype=np.float32))
+    return model, solver, pipeline, contacts, states
+
+
+def test_isotropic_footprint_anchors_straddle_the_centroid(test, device):
+    """Put an odd footprint's two anchors on a line through its contacts' centroid."""
+    _model, solver, pipeline, contacts, states = _cylinder_on_ground(device)
+    pipeline.collide(states[0], contacts)
+    solver.step(states[0], states[1], _model.control(), contacts, 1.0 / 240.0)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertEqual(count, 3)
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    anchors = solver._friction_patches.view.point_a.numpy()[:count][weights > 0.0]
+    test.assertEqual(len(anchors), 2)
+    centroid = np.mean(contacts.rigid_contact_point1.numpy()[:count], axis=0)
+    np.testing.assert_allclose(anchors.mean(axis=0)[:2], centroid[:2], atol=1.0e-6)
+
+
+def test_cylinder_pushed_straight_slides_without_spin(test, device):
+    """A cylinder sliding on its face decelerates at mu g and gains no spin about the normal."""
+    model, solver, pipeline, contacts, states = _cylinder_on_ground(device, velocity=(0.5, 0, 0, 0, 0, 0))
+    steps = 6
+    for _ in range(steps):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
+        states.reverse()
+    qd = states[0].body_qd.numpy()[0]
+    deceleration = (0.5 - qd[0]) / (steps / 240.0)
+    test.assertAlmostEqual(deceleration / (0.5 * 9.81), 1.0, delta=0.01)
+    test.assertLess(abs(qd[1]), 1.0e-4)
+    # Off-centre chord anchors spun it to -0.88 rad/s within these 25 ms and pushed it sideways.
+    test.assertLess(abs(qd[5]), 1.0e-3)
+
+
+def test_square_footprint_anchors_stay_at_its_corners(test, device):
+    """A box face's diagonal corner pair already straddles the centroid and keeps its contact points."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    s0, s1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
+    pipeline.collide(s0, contacts)
+    solver.step(s0, s1, model.control(), contacts, 1.0 / 240.0)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    anchors = solver._friction_patches.view.point_a.numpy()[:count][weights > 0.0]
+    corners = contacts.rigid_contact_point1.numpy()[:count][weights > 0.0]
+    np.testing.assert_array_equal(anchors[:, :2], corners[:, :2])
+    np.testing.assert_allclose(anchors[0, :2], -anchors[1, :2])
+
+
+class TestSteelFrictionAnchorCentering(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_isotropic_footprint_anchors_straddle_the_centroid,
+    test_cylinder_pushed_straight_slides_without_spin,
+    test_square_footprint_anchors_stay_at_its_corners,
+):
+    add_function_test(TestSteelFrictionAnchorCentering, _fn.__name__, _fn, devices=get_test_devices())
+
+
+def _end_loaded_plate(device, gravity=(0.0, 0.0, -9.81), velocity=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)):
+    """A light 1 m x 0.1 m plate with a heavy block at its +x end, flat on the ground: its center of pressure is
+    0.43 m from the middle of its footprint, where equal anchor shares put the friction resultant."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=gravity)
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5))
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.5, hy=0.05, hz=0.02, cfg=newton.ModelBuilder.ShapeConfig(density=100.0, mu=0.5))
+    builder.add_shape_box(
+        body,
+        xform=wp.transform(wp.vec3(0.45, 0.0, 0.0), wp.quat_identity()),
+        hx=0.05,
+        hy=0.05,
+        hz=0.02,
+        cfg=newton.ModelBuilder.ShapeConfig(density=20000.0, mu=0.5),
+    )
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    states[0].joint_qd.assign(np.array(velocity, dtype=np.float32))
+    newton.eval_fk(model, model.joint_q, states[0].joint_qd, states[0])
+    return model, solver, pipeline, contacts, states
+
+
+def _yaw_degrees(q):
+    return math.degrees(2.0 * math.atan2(float(q[5]), float(q[6])))
+
+
+def test_end_loaded_body_slides_without_turning(test, device):
+    """A pure slide stays a pure slide: friction acts at the center of pressure, under the center of mass."""
+    model, solver, pipeline, contacts, states = _end_loaded_plate(device, velocity=(0.0, 1.0, 0.0, 0.0, 0.0, 0.0))
+    for _ in range(15):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    q = states[0].body_q.numpy()[0]
+    # Equal shares turned it 9.8 deg in these 0.25 s.
+    test.assertLess(abs(_yaw_degrees(q)), 0.05)
+    test.assertLess(abs(float(q[0])), 1.0e-4)
+
+
+def test_end_loaded_body_holds_on_a_slope(test, device):
+    """Hold an end-loaded body on a slope at 0.8 of the friction angle, as Coulomb friction does."""
+    slope = math.atan(0.8 * 0.5)
+    gravity = (0.0, -9.81 * math.sin(slope), -9.81 * math.cos(slope))
+    model, solver, pipeline, contacts, states = _end_loaded_plate(device, gravity=gravity)
+    for _ in range(60):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    q = states[0].body_q.numpy()[0]
+    # Equal shares cap the loaded end at mu N / 2: it slid 0.29 m in this second, from 0.54 of the friction angle.
+    test.assertLess(abs(float(q[1])), 1.0e-4)
+    test.assertLess(abs(_yaw_degrees(q)), 0.01)
+
+
+def test_end_loaded_anchor_shares_follow_the_center_of_pressure(test, device):
+    """Split the region's budget by the lever rule at the center of pressure; a symmetric box keeps equal shares."""
+    model, solver, pipeline, contacts, states = _end_loaded_plate(device)
+    for _ in range(3):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    shares = solver._friction_patches.view.share.numpy()[:count][weights > 0.0]
+    anchors = solver._friction_patches.view.point_a.numpy()[:count][weights > 0.0]
+    com_x = float(model.body_com.numpy()[0][0])
+    test.assertAlmostEqual(float(shares.sum()), 1.0, places=6)
+    # The shares' lever-rule point along the plate is the center of mass.
+    np.testing.assert_allclose(float(shares @ anchors[:, 0]), com_x, atol=1.0e-3)
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    s0, s1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
+    for _ in range(3):
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, model.control(), contacts, 1.0 / 60.0)
+        s0, s1 = s1, s0
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    np.testing.assert_array_equal(solver._friction_patches.view.share.numpy()[:count][weights > 0.0], [0.5, 0.5])
+
+
+class TestSteelFrictionAnchorLoadSplit(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_end_loaded_body_slides_without_turning,
+    test_end_loaded_body_holds_on_a_slope,
+    test_end_loaded_anchor_shares_follow_the_center_of_pressure,
+):
+    add_function_test(TestSteelFrictionAnchorLoadSplit, _fn.__name__, _fn, devices=get_test_devices())
+
+
+def _uniform_footprint(shape, count=40):
+    """Return sample points (in units of the footprint's half length L) and equal weights of a uniformly pressed face.
+
+    ``"square"`` is 2L x 2L, ``"bar"`` 2L x 0.2L and ``"disc"`` has radius L.
+    """
+    grid = (np.arange(count) + 0.5) / count * 2.0 - 1.0
+    x, y = np.meshgrid(grid, grid, indexing="ij")
+    if shape == "bar":
+        y = 0.1 * y
+    points = np.stack([x.ravel(), y.ravel()], axis=1)
+    if shape == "disc":
+        points = points[np.linalg.norm(points, axis=1) <= 1.0]
+    return points, np.full(len(points), 1.0 / len(points))
+
+
+def _exact_limit_extent(points, weights, direction):
+    """Largest s with s * direction = (f_x, f_y, tau) / (mu N, mu N, mu N L) inside the exact limit surface.
+
+    The admissible friction wrenches of a face with pressure weights ``weights`` have the support function
+    ``h(g, gamma) = sum_i w_i |g + gamma J r_i|`` (Coulomb's law at every point, maximum dissipation), so the extent
+    along ``direction`` is the minimum of ``h(u) / (u . direction)`` over unit ``u`` (a pattern search on the sphere).
+    """
+
+    def ratio(polar, azimuth):
+        u = np.array([np.sin(polar) * np.cos(azimuth), np.sin(polar) * np.sin(azimuth), np.cos(polar)])
+        along = float(u @ direction)
+        if along <= 1.0e-9:
+            return np.inf
+        slip = np.stack([u[0] - u[2] * points[:, 1], u[1] + u[2] * points[:, 0]], axis=1)
+        return float(weights @ np.linalg.norm(slip, axis=1)) / along
+
+    best, best_polar, best_azimuth = np.inf, 0.0, 0.0
+    for polar in np.linspace(0.0, np.pi, 31):
+        for azimuth in np.linspace(-np.pi, np.pi, 61):
+            value = ratio(polar, azimuth)
+            if value < best:
+                best, best_polar, best_azimuth = value, polar, azimuth
+    step = 0.1
+    while step > 1.0e-5:
+        moved = False
+        for d_polar, d_azimuth in ((step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)):
+            value = ratio(best_polar + d_polar, best_azimuth + d_azimuth)
+            if value < best:
+                best, best_polar, best_azimuth, moved = value, best_polar + d_polar, best_azimuth + d_azimuth, True
+        if not moved:
+            step *= 0.5
+    return best
+
+
+def test_exact_limit_extent_matches_closed_forms(test, device):
+    """The reference helper reproduces the closed forms: pure slide mu N, pure twist of a square and a disc."""
+    square = _uniform_footprint("square", 80)
+    disc = _uniform_footprint("disc", 80)
+    test.assertAlmostEqual(_exact_limit_extent(*square, np.array([1.0, 0.0, 0.0])), 1.0, delta=1.0e-3)
+    # (sqrt(2) + ln(1 + sqrt(2))) / 3 for a square of half side L, 2 / 3 for a disc of radius L.
+    test.assertAlmostEqual(
+        _exact_limit_extent(*square, np.array([0.0, 0.0, 1.0])),
+        (np.sqrt(2.0) + np.log(1.0 + np.sqrt(2.0))) / 3.0,
+        delta=2.0e-3,
+    )
+    test.assertAlmostEqual(_exact_limit_extent(*disc, np.array([0.0, 0.0, 1.0])), 2.0 / 3.0, delta=3.0e-3)
+
+
+def _flat_body(device, shape, limit_surface):
+    """A body resting on one flat face on the ground (mu 0.5); returns its model, a stepper, its states, L and h."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=1000.0)
+    builder.add_ground_plane(cfg=cfg)
+    half_length, half_height = {"square": (0.05, 0.05), "disc": (0.05, 0.02), "bar": (0.1, 0.01)}[shape]
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, half_height), wp.quat_identity()))
+    if shape == "disc":
+        builder.add_shape_cylinder(body, radius=half_length, half_height=half_height, cfg=cfg)
+    else:
+        half_width = half_length if shape == "square" else 0.1 * half_length
+        builder.add_shape_box(body, hx=half_length, hy=half_width, hz=half_height, cfg=cfg)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, friction_patch_limit_surface=limit_surface)
+    solver._default_angular_damping.fill_(0.0)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+
+    def step(dt, wrench=None):
+        pipeline.collide(states[0], contacts)
+        states[0].clear_forces()
+        if wrench is not None:
+            states[0].body_f.assign(np.array([wrench], dtype=np.float32))
+        solver.step(states[0], states[1], control, contacts, dt)
+        states.reverse()
+
+    return model, step, states, half_length, half_height
+
+
+def _yaw(q):
+    return 2.0 * math.atan2(float(q[5]), float(q[6]))
+
+
+def _slip_under_wrench(device, shape, limit_surface, direction, factor):
+    """Footprint slip [m] in 0.5 s under a constant wrench ``factor`` times the exact limit along ``direction``.
+
+    The force acts in the contact plane (a moment cancels its lever about the center of mass), so the pressure stays
+    uniform.
+    """
+    model, step, states, half_length, half_height = _flat_body(device, shape, limit_surface)
+    extent = _exact_limit_extent(*_uniform_footprint(shape), direction)
+    budget = 0.5 * float(model.body_mass.numpy()[0]) * 9.81
+    force = factor * extent * budget * direction[:2]
+    torque = factor * extent * budget * half_length * direction[2]
+    for _ in range(36):
+        step(1.0 / 120.0)
+    start = states[0].body_q.numpy()[0].copy()
+    wrench = [force[0], force[1], 0.0, half_height * force[1], -half_height * force[0], torque]
+    for _ in range(60):
+        step(1.0 / 120.0, wrench)
+    q = states[0].body_q.numpy()[0]
+    return float(np.linalg.norm(q[:2] - start[:2])) + half_length * abs(_yaw(q) - _yaw(start))
+
+
+# (shape, direction (f_x, f_y, tau) normalized by (mu N, mu N, mu N L)): pure twist and slide with twist at 45 deg of
+# the twist limit, along x (a bar's long axis) and along y.
+_LIMIT_SURFACE_CASES = (
+    ("square", (0.0, 0.0, 1.0)),
+    ("square", (1.0, 0.0, 0.7652)),
+    ("disc", (0.0, 0.0, 1.0)),
+    ("disc", (0.0, 1.0, 0.6667)),
+    ("bar", (0.0, 0.0, 1.0)),
+    ("bar", (1.0, 0.0, 0.5061)),
+    ("bar", (0.0, 1.0, 0.5061)),
+)
+
+
+def test_ellipsoid_holds_and_slips_at_the_exact_limit_surface(test, device):
+    """Under ``"ellipsoid"`` a flat face holds 0.85 and slips at 1.25 of the exact uniform-pressure limit, for pure twist
+    and slide with twist of a square, a disk and a bar. The two-anchor default holds a square's pure twist at 1.25."""
+    for shape, ray in _LIMIT_SURFACE_CASES:
+        direction = np.array(ray) / np.linalg.norm(ray)
+        with test.subTest(shape=shape, direction=ray):
+            test.assertLess(_slip_under_wrench(device, shape, "ellipsoid", direction, 0.85), 1.0e-3)
+            test.assertGreater(_slip_under_wrench(device, shape, "ellipsoid", direction, 1.25), 1.0e-2)
+    test.assertLess(_slip_under_wrench(device, "square", "anchors", np.array([0.0, 0.0, 1.0]), 1.25), 1.0e-3)
+
+
+def test_ellipsoid_sliding_spinning_box_stops_both_motions_together(test, device):
+    """A box launched with v = 0.5 m/s and w a = 0.5 m/s stops sliding and spinning together after turning ~40 deg.
+
+    With independent anchor disks the twist stops first and the box turns only ~21 deg (uniform pressure: 43 deg;
+    49 deg with the pressure's forward shift while it slides).
+    """
+    hz = 240
+    _model, step, states, half_length, _ = _flat_body(device, "square", "ellipsoid")
+    for _ in range(72):
+        step(1.0 / hz)
+    yaw0 = _yaw(states[0].body_q.numpy()[0])
+    qd = np.array([[0.5, 0.0, 0.0, 0.0, 0.0, 0.5 / half_length]], dtype=np.float32)
+    states[0].body_qd.assign(qd)
+    states[0].joint_qd.assign(qd[0])
+    stop_v = stop_w = None
+    for k in range(hz):
+        step(1.0 / hz)
+        velocity = states[0].body_qd.numpy()[0]
+        if stop_v is None and np.linalg.norm(velocity[:2]) < 2.0e-3:
+            stop_v = k
+        if stop_w is None and abs(velocity[5]) * half_length < 2.0e-3:
+            stop_w = k
+    test.assertIsNotNone(stop_v)
+    test.assertIsNotNone(stop_w)
+    test.assertLessEqual(abs(stop_v - stop_w), 1)
+    test.assertGreater(math.degrees(abs(_yaw(states[0].body_q.numpy()[0]) - yaw0)), 33.0)
+
+
+def _jointed_box(device, axes):
+    """A 0.16 x 0.08 x 0.1 m box on a D6 joint with the linear ``axes`` free, resting on the ground (mu 0.5)."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=1000.0)
+    builder.add_ground_plane(cfg=cfg)
+    xform = wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity())
+    body = builder.add_link(xform=xform)
+    builder.add_shape_box(body, hx=0.08, hy=0.04, hz=0.05, cfg=cfg)
+    joint = builder.add_joint_d6(
+        parent=-1,
+        child=body,
+        parent_xform=xform,
+        linear_axes=[newton.ModelBuilder.JointDofConfig(axis=axis) for axis in axes],
+    )
+    builder.add_articulation([joint])
+    return builder.finalize(device=device)
+
+
+def _jointed_box_travel(device, limit_surface, axes, steps=90):
+    """Travel [m] of :func:`_jointed_box` pushed along x at half its Coulomb limit for ``steps`` steps at 120 Hz."""
+    model = _jointed_box(device, axes)
+    solver = SolverSteel(model, friction_patch_limit_surface=limit_surface)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+    push = 0.25 * float(model.body_mass.numpy()[0]) * 9.81
+    start = states[0].body_q.numpy()[0, :3].copy()
+    for _ in range(steps):
+        pipeline.collide(states[0], contacts)
+        states[0].clear_forces()
+        states[0].body_f.assign(np.array([[push, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+        solver.step(states[0], states[1], control, contacts, 1.0 / 120.0)
+        states.reverse()
+    return float(np.linalg.norm(states[0].body_q.numpy()[0, :2] - start[:2]))
+
+
+def test_ellipsoid_holds_a_box_jointed_without_a_tangent(test, device):
+    """A box whose joint frees x and z but not y holds under half its Coulomb limit as with ``"anchors"``: the patch
+    operator has no response along y or in twist, and the ellipsoid still bounds the friction along x."""
+    X, Y, Z = newton.Axis.X, newton.Axis.Y, newton.Axis.Z
+    for limit_surface in ("anchors", "ellipsoid"):
+        for axes in ((X, Z), (X, Y, Z)):
+            with test.subTest(limit_surface=limit_surface, axes=axes):
+                test.assertLess(_jointed_box_travel(device, limit_surface, axes), 1.0e-3)
+
+
+def test_ellipsoid_without_anchors_warns(test, device):
+    """``"ellipsoid"`` with ``friction_anchor_beta=0`` is point friction: the solver says the option has no effect."""
+    model = _jointed_box(device, (newton.Axis.X, newton.Axis.Z))
+    with test.assertWarnsRegex(newton.NewtonWarning, "no effect"):
+        solver = SolverSteel(model, friction_patch_limit_surface="ellipsoid", friction_anchor_beta=0.0)
+    test.assertFalse(solver._friction_patch_ellipsoid)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        SolverSteel(model, friction_patch_limit_surface="ellipsoid")
+        SolverSteel(model, friction_patch_limit_surface="anchors", friction_anchor_beta=0.0)
+
+
+def test_patch_ellipsoid_sweep_keeps_one_world_per_warp(test, device):
+    """The packed general sweep has no patch ellipsoid: "auto" keeps one world per warp where it would pack, an
+    explicit ``general_sweep_worlds_per_warp`` raises and names the option, and the default limit surface packs."""
+    from newton._src.solvers.steel import solver_steel  # noqa: PLC0415
+
+    model = _jointed_box(device, (newton.Axis.X, newton.Axis.Z))
+    with unittest.mock.patch.object(solver_steel, "_auto_mfgs_worlds_per_warp", return_value=2):
+        test.assertEqual(SolverSteel(model)._mfgs_worlds_per_warp, 2)
+        test.assertEqual(SolverSteel(model, friction_patch_limit_surface="ellipsoid")._mfgs_worlds_per_warp, 1)
+    with kernel_overrides({"general_sweep_worlds_per_warp": 2}):
+        test.assertEqual(SolverSteel(model)._mfgs_worlds_per_warp, 2)
+        with test.assertRaisesRegex(ValueError, "ellipsoid"):
+            SolverSteel(model, friction_patch_limit_surface="ellipsoid")
+
+
+def test_patch_ellipsoid_solve_bounds_friction_with_a_null_direction(test, device):
+    """Two anchors of a body that moves only along x (no y, no twist): the sweep holds or slides along x at the bound,
+    and an impulse left along y, where the body cannot move, never grows and gives way to the friction along x."""
+
+    @wp.kernel
+    def sweep(A: wp.mat44, r0: wp.vec4, x0: wp.vec4, out: wp.array[wp.vec4]):
+        x = x0
+        for k in range(out.shape[0]):
+            x = patch_ellipsoid_solve(A, r0 + A * (x - x0), x, 0.5, 0.5, 3.0, 1.0, 1.0)
+            out[k] = x
+
+    # Rows (t_x, t_y) of each anchor; unit mass along x, no motion along y or in twist.
+    J = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]])
+    A = J @ np.diag([1.0, 0.0]) @ J.T
+    for push, stale in ((0.5, 0.0), (0.5, 0.5), (2.0, 0.5)):
+        with test.subTest(push=push, stale=stale):
+            x0 = np.array([0.0, stale, 0.0, stale])
+            r0 = J @ (np.array([-push, 0.0]) + np.diag([1.0, 0.0]) @ J.T @ x0)
+            out = wp.zeros(500, dtype=wp.vec4, device=device)
+            wp.launch(sweep, 1, [wp.mat44(*A.ravel()), wp.vec4(*r0), wp.vec4(*x0)], [out], device=device)
+            x = out.numpy().astype(float)
+            force = np.stack([x[:, 0] + x[:, 2], x[:, 1] + x[:, 3]], axis=1)
+            np.testing.assert_array_less(np.linalg.norm(force, axis=1), 1.0 + 1.0e-5)
+            np.testing.assert_array_less(np.abs(force[:, 1]), 2.0 * stale + 1.0e-5)
+            test.assertAlmostEqual(force[-1, 0], min(push, 1.0), delta=1.0e-5)
+
+
+def test_patch_ellipsoid_solve_matches_a_reference(test, device):
+    """The joint anchor solve equals a float64 trust-region solve of the patch's force and twist rows."""
+
+    @wp.kernel
+    def solve(
+        A: wp.array[wp.mat44], r: wp.array[wp.vec4], x: wp.array[wp.vec4], p: wp.array[wp.vec4], out: wp.array[wp.vec4]
+    ):
+        i = wp.tid()
+        out[i] = patch_ellipsoid_solve(A[i], r[i], x[i], p[i][0], p[i][1], p[i][2], p[i][3], 1.0)
+
+    rng = np.random.default_rng(3)
+    cases = []
+    for _ in range(64):
+        inverse_mass = np.diag([1.0 / rng.uniform(0.1, 2.0)] * 2 + [1.0 / rng.uniform(1.0e-4, 1.0e-2)])
+        half = rng.uniform(0.005, 0.1)
+        angle = rng.uniform(0.0, np.pi)
+        axis = np.array([np.cos(angle), np.sin(angle)])
+        share = rng.uniform(0.0, 1.0)
+        com = rng.normal(0.0, 0.02, 2)
+        first = -2.0 * half * share * axis
+        rows = []
+        for point in (first, first + 2.0 * half * axis):
+            lever = point - com
+            for t in ((1.0, 0.0), (0.0, 1.0)):
+                rows.append([t[0], t[1], lever[0] * t[1] - lever[1] * t[0]])
+        J = np.array(rows)
+        A = J @ inverse_mass @ J.T
+        radius = rng.uniform(0.3, 1.0) * half
+        kappa = 2.0 * half / radius
+        x = rng.normal(0.0, 0.3, 4)
+        r = J @ rng.normal(0.0, 1.0, 3)
+        bound = rng.uniform(0.1, 2.0)
+        # Reference in y = (F, tau / radius): slide rows at the center, twist row radius * omega.
+        perp = np.array([-axis[1], axis[0]])
+        T = np.vstack(
+            [
+                np.hstack([(1.0 - share) * np.eye(2), share * np.eye(2)]),
+                radius / (2.0 * half) * np.hstack([-perp, perp]),
+            ]
+        )
+        Ay, ry = T @ A @ T.T, T @ r
+        couple = (1.0 - share) * x[2:] - share * x[:2]
+        y_old = np.array([x[0] + x[2], x[1] + x[3], kappa * perp @ couple])
+        c = Ay @ y_old - ry
+        y = np.linalg.solve(Ay, c)
+        if np.linalg.norm(y) > bound:
+            lo, hi = 0.0, np.linalg.norm(c) / bound
+            for _ in range(200):
+                nu = 0.5 * (lo + hi)
+                y = np.linalg.solve(Ay + nu * np.eye(3), c)
+                lo, hi = (nu, hi) if np.linalg.norm(y) > bound else (lo, nu)
+        g = (y[2] / kappa) * perp
+        expected = np.concatenate([(1.0 - share) * y[:2] - g, share * y[:2] + g])
+        cases.append((A, r, x, [1.0 - share, share, kappa, bound], expected))
+
+    def array(values, dtype):
+        return wp.array(np.array(values, dtype=np.float32), dtype=dtype, device=device)
+
+    out = wp.zeros(len(cases), dtype=wp.vec4, device=device)
+    columns = list(zip(*cases, strict=True))
+    wp.launch(
+        solve,
+        len(cases),
+        [
+            array(columns[0], wp.mat44),
+            array(columns[1], wp.vec4),
+            array(columns[2], wp.vec4),
+            array(columns[3], wp.vec4),
+        ],
+        [out],
+        device=device,
+    )
+    expected = np.array(columns[4])
+    bounds = np.array(columns[3])[:, 3:4]
+    np.testing.assert_array_less(np.abs(out.numpy() - expected) / bounds, 1.0e-4)
+
+
+class TestSteelFrictionPatchEllipsoid(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_exact_limit_extent_matches_closed_forms,
+    test_ellipsoid_holds_and_slips_at_the_exact_limit_surface,
+    test_ellipsoid_sliding_spinning_box_stops_both_motions_together,
+    test_ellipsoid_holds_a_box_jointed_without_a_tangent,
+    test_ellipsoid_without_anchors_warns,
+    test_patch_ellipsoid_solve_bounds_friction_with_a_null_direction,
+    test_patch_ellipsoid_solve_matches_a_reference,
+):
+    add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=get_test_devices())
+
+
+def test_native_patch_ellipsoid_solve_matches_warp(test, device):
+    """The CUDA snippet of the joint anchor solve equals the Warp function on random rigid-body patches."""
+    snippet = (
+        "#if defined(__CUDA_ARCH__)\n"
+        + PATCH_ELLIPSOID_CUDA
+        + """
+    const int b = i * 16;
+    const float a[10] = {A.data[b + 0], A.data[b + 1], A.data[b + 2], A.data[b + 3], A.data[b + 5], A.data[b + 6],
+                         A.data[b + 7], A.data[b + 10], A.data[b + 11], A.data[b + 15]};
+    float r[4], x[4], o[4];
+    for (int k = 0; k < 4; ++k) { r[k] = R.data[i * 4 + k]; x[k] = X.data[i * 4 + k]; }
+    patch_ellipsoid_solve(a, r, x, P.data[i * 4], P.data[i * 4 + 1], P.data[i * 4 + 2], P.data[i * 4 + 3], 1.0f, o);
+    for (int k = 0; k < 4; ++k) out.data[i * 4 + k] = o[k];
+#endif
+"""
+    )
+
+    @wp.func_native(snippet)
+    def native(
+        i: int, A: wp.array[float], R: wp.array[float], X: wp.array[float], P: wp.array[float], out: wp.array[float]
+    ): ...
+
+    @wp.kernel
+    def run_native(
+        A: wp.array[float], R: wp.array[float], X: wp.array[float], P: wp.array[float], out: wp.array[float]
+    ):
+        native(wp.tid(), A, R, X, P, out)
+
+    @wp.kernel
+    def run_warp(
+        A: wp.array[wp.mat44], r: wp.array[wp.vec4], x: wp.array[wp.vec4], p: wp.array[wp.vec4], out: wp.array[wp.vec4]
+    ):
+        i = wp.tid()
+        out[i] = patch_ellipsoid_solve(A[i], r[i], x[i], p[i][0], p[i][1], p[i][2], p[i][3], 1.0)
+
+    rng = np.random.default_rng(5)
+    count = 256
+    A, r, x, p = [], [], [], []
+    for _ in range(count):
+        inverse_mass = np.diag([1.0 / rng.uniform(0.1, 2.0)] * 2 + [1.0 / rng.uniform(1.0e-4, 1.0e-2)])
+        half = rng.uniform(0.005, 0.1)
+        angle = rng.uniform(0.0, np.pi)
+        axis = np.array([np.cos(angle), np.sin(angle)])
+        share = rng.uniform(0.0, 1.0)
+        com = rng.normal(0.0, 0.02, 2)
+        first = -2.0 * half * share * axis
+        rows = []
+        for point in (first, first + 2.0 * half * axis):
+            lever = point - com
+            for t in ((1.0, 0.0), (0.0, 1.0)):
+                rows.append([t[0], t[1], lever[0] * t[1] - lever[1] * t[0]])
+        J = np.array(rows)
+        A.append(J @ inverse_mass @ J.T)
+        r.append(J @ rng.normal(0.0, 1.0, 3))
+        x.append(rng.normal(0.0, 0.3, 4))
+        p.append([1.0 - share, share, 2.0 / rng.uniform(0.3, 1.0), rng.uniform(0.1, 2.0)])
+
+    def flat(values):
+        return wp.array(np.array(values, dtype=np.float32).ravel(), dtype=float, device=device)
+
+    def typed(values, dtype):
+        return wp.array(np.array(values, dtype=np.float32), dtype=dtype, device=device)
+
+    out_native = wp.zeros(4 * count, dtype=float, device=device)
+    wp.launch(run_native, count, [flat(A), flat(r), flat(x), flat(p)], [out_native], device=device)
+    out_warp = wp.zeros(count, dtype=wp.vec4, device=device)
+    wp.launch(
+        run_warp,
+        count,
+        [typed(A, wp.mat44), typed(r, wp.vec4), typed(x, wp.vec4), typed(p, wp.vec4)],
+        [out_warp],
+        device=device,
+    )
+    bounds = np.array(p)[:, 3:4]
+    error = np.abs(out_native.numpy().reshape(count, 4) - out_warp.numpy()) / bounds
+    np.testing.assert_array_less(error, 1.0e-4)
+
+
+def test_patch_ellipsoid_sweep_compiles_in_every_shape(test, device):
+    """The matrix-free sweep with the patch ellipsoid builds with shared or streamed row metadata, the pair cache,
+    Nesterov momentum, streamed free-body impulses and the local-solve skip."""
+    for shared, cache, momentum, stream in itertools.product((True, False), repeat=4):
+        with test.subTest(shared=shared, cache=cache, momentum=momentum, stream=stream):
+            kernel = _get_pgs_solve_mf_gs_kernel(
+                96,
+                128,
+                12,
+                device.arch,
+                has_dense_velocity_limit_rows=False,
+                shared_metadata=shared,
+                pair_cache=cache,
+                nesterov_momentum=momentum,
+                stream_mf_lambda=stream,
+                skip_local_internal_worlds=stream,
+                patch_ellipsoid=True,
+            )
+            kernel.module.load(device)
+
+
+for _fn in (
+    test_native_patch_ellipsoid_solve_matches_warp,
+    test_patch_ellipsoid_sweep_compiles_in_every_shape,
+    test_patch_ellipsoid_sweep_keeps_one_world_per_warp,
+):
+    add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=get_cuda_test_devices())
 
 
 def _check_notified_friction_edit(test, device, replace, capture):
@@ -3612,6 +4467,892 @@ for _fn in (
     test_colored_modes_keep_the_coupled_restrictions,
 ):
     add_function_test(TestSteelColoredFrictionMode, _fn.__name__, _fn, devices=get_cuda_test_devices())
+
+
+def _build_loaded_mfgs_model(
+    device,
+    *,
+    num_worlds: int = 2,
+    num_arms: int = 4,
+    links_per_arm: int = 2,
+    num_boxes: int = 4,
+) -> newton.Model:
+    """Build a ground-loaded articulated (+ optional free-box) scene with active friction from step 0."""
+    wb = newton.ModelBuilder()
+    # Root box rests slightly penetrating z = 0 (hz = 0.06, center z = 0.059) for immediate dense contacts.
+    root = wb.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.059), wp.quat_identity()))
+    wb.add_shape_box(root, hx=0.16, hy=0.14, hz=0.06)
+    joints = [wb.add_joint_free(root)]
+    for bi in range(num_arms):
+        ang = 2.0 * np.pi * bi / float(num_arms)
+        dx, dy = float(np.cos(ang)), float(np.sin(ang))
+        parent = root
+        for li in range(links_per_arm):
+            # Vertical capsules (radius=0.025, half_height=0.035 -> half-extent 0.06). Keep at most the
+            # distal 2 links per arm near the ground (inner links at z=0.25 > rigid_gap + 0.06) so large
+            # articulated-only scenes stay comfortably under 256 rows without overflow warnings.
+            z_link = 0.059 if li >= links_per_arm - 2 else 0.25
+            pos = wp.vec3(dx * (0.20 + 0.09 * li), dy * (0.20 + 0.09 * li), z_link)
+            body = wb.add_link(xform=wp.transform(pos, wp.quat_identity()))
+            wb.add_shape_capsule(body, radius=0.025, half_height=0.035)
+            prev_z = 0.059 if (li == 0 or (li - 1) >= links_per_arm - 2) else 0.25
+            p_off = wp.vec3(dx * (0.16 if li == 0 else 0.09), dy * (0.16 if li == 0 else 0.09), z_link - prev_z)
+            joints.append(
+                wb.add_joint_revolute(
+                    parent=parent,
+                    child=body,
+                    parent_xform=wp.transform(p_off, wp.quat_identity()),
+                    child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()),
+                    axis=wp.vec3(-dy, dx, 0.0),
+                )
+            )
+            parent = body
+    wb.add_articulation(joints)
+    for bi in range(num_boxes):
+        # Free boxes (hz=0.06, z=0.059) touch ground immediately so MF friction pairs carry real normal load.
+        b = wb.add_body(xform=wp.transform(wp.vec3(0.45 + 0.18 * bi, 0.45, 0.059), wp.quat_identity()))
+        wb.add_shape_box(b, hx=0.06, hy=0.06, hz=0.06)
+
+    scene = newton.ModelBuilder()
+    scene.add_ground_plane()
+    for w in range(num_worlds):
+        scene.add_world(wb, xform=wp.transform(wp.vec3(w * 3.0, 0.0, 0.0), wp.quat_identity()))
+    return scene.finalize(device=device)
+
+
+def _init_tangential_state(model: newton.Model, robot_dofs: int, num_boxes: int) -> newton.State:
+    """Create a state with tangential velocities producing both sliding and sticking friction pairs."""
+    state = model.state()
+    qd = state.joint_qd.numpy().copy()
+    world_dofs = robot_dofs + 6 * num_boxes
+    num_worlds = qd.shape[0] // world_dofs
+    for w in range(num_worlds):
+        base = w * world_dofs
+        qd[base] = 0.45
+        qd[base + 1] = -0.20
+        for bi in range(num_boxes):
+            b_base = base + robot_dofs + 6 * bi
+            # First half slide faster; second half start near sticking threshold.
+            qd[b_base] = 0.65 if bi < num_boxes // 2 else 0.04
+            qd[b_base + 1] = 0.25 if bi < num_boxes // 2 else -0.02
+    state.joint_qd.assign(qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    return state
+
+
+def _max_friction_impulse(row_types: np.ndarray, impulses: np.ndarray, counts: np.ndarray) -> float:
+    """Return the maximum absolute friction impulse across all active rows."""
+    max_val = 0.0
+    for w, count in enumerate(counts):
+        c = int(count)
+        if c <= 0:
+            continue
+        rt = row_types[w, :c]
+        imp = impulses[w, :c]
+        mask = rt == PGS_CONSTRAINT_TYPE_FRICTION
+        if np.any(mask):
+            max_val = max(max_val, float(np.max(np.abs(imp[mask]))))
+    return max_val
+
+
+def test_mfgs_resident_and_streamed_metadata_agree_bitwise(test, device):
+    """Resident and streamed MF-GS sweeps match bit-for-bit on loaded friction contacts and agree with CPU."""
+    robot_dofs, num_boxes = 14, 4
+    model = _build_loaded_mfgs_model(device, num_boxes=num_boxes)
+    model_cpu = _build_loaded_mfgs_model("cpu", num_boxes=num_boxes)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    pipeline_cpu = newton.CollisionPipeline(model_cpu, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+    for momentum in (False, True):
+        with test.subTest(nesterov_momentum=momentum):
+            # Assert pair_cache matches so resident (256) vs streamed (512) isolates metadata storage only.
+            common = {
+                "articulated_contact_response": "immediate",
+                "iterations": 12,
+                "enable_joint_velocity_limits": True,
+                "nesterov_momentum": momentum,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            }
+            s_res = SolverSteel(model, articulation_constraint_max=256, **common)
+            s_str = SolverSteel(model, articulation_constraint_max=512, **common)
+            s_cpu = SolverSteel(model_cpu, articulation_constraint_max=256, **common) if not momentum else None
+
+            test.assertTrue(s_res._mfgs_shared_metadata)
+            test.assertFalse(s_str._mfgs_shared_metadata)
+            test.assertEqual(s_res._mfgs_pair_cache, s_str._mfgs_pair_cache)
+            test.assertGreater(s_res._max_world_dofs, 32)
+
+            contacts_res = pipeline.contacts()
+            contacts_str = pipeline.contacts()
+            contacts_cpu = pipeline_cpu.contacts() if s_cpu is not None else None
+            st_a = _init_tangential_state(model, robot_dofs, num_boxes)
+            st_b = _init_tangential_state(model, robot_dofs, num_boxes)
+            st_c = _init_tangential_state(model_cpu, robot_dofs, num_boxes) if s_cpu is not None else None
+            st_a_out, st_b_out = model.state(), model.state()
+            st_c_out = model_cpu.state() if s_cpu is not None else None
+            ctrl = model.control()
+            ctrl_cpu = model_cpu.control() if s_cpu is not None else None
+
+            max_dense_fric = 0.0
+            max_mf_fric = 0.0
+            for _ in range(16):
+                pipeline.collide(st_a, contacts_res)
+                s_res.step(st_a, st_a_out, ctrl, contacts_res, 1.0 / 240.0)
+                pipeline.collide(st_b, contacts_str)
+                s_str.step(st_b, st_b_out, ctrl, contacts_str, 1.0 / 240.0)
+                if s_cpu is not None:
+                    pipeline_cpu.collide(st_c, contacts_cpu)
+                    s_cpu.step(st_c, st_c_out, ctrl_cpu, contacts_cpu, 1.0 / 240.0)
+                    st_c, st_c_out = st_c_out, st_c
+                max_dense_fric = max(
+                    max_dense_fric,
+                    _max_friction_impulse(
+                        s_res._row_type.numpy(), s_res._impulses.numpy(), s_res._constraint_count.numpy()
+                    ),
+                )
+                max_mf_fric = max(
+                    max_mf_fric,
+                    _max_friction_impulse(
+                        s_res._mf_row_type.numpy(), s_res._mf_impulses.numpy(), s_res._mf_constraint_count.numpy()
+                    ),
+                )
+                st_a, st_a_out = st_a_out, st_a
+                st_b, st_b_out = st_b_out, st_b
+
+            test.assertGreater(max_dense_fric, 1.0e-4, "Expected non-zero dense friction impulses")
+            test.assertGreater(max_mf_fric, 1.0e-4, "Expected non-zero MF friction impulses")
+            np.testing.assert_array_equal(st_a.joint_q.numpy(), st_b.joint_q.numpy())
+            np.testing.assert_array_equal(st_a.joint_qd.numpy(), st_b.joint_qd.numpy())
+            if s_cpu is not None:
+                np.testing.assert_allclose(st_a.joint_q.numpy(), st_c.joint_q.numpy(), atol=5.0e-3, rtol=5.0e-3)
+                np.testing.assert_allclose(st_a.joint_qd.numpy(), st_c.joint_qd.numpy(), atol=2.0e-2, rtol=2.0e-2)
+
+
+def test_mfgs_phased_coupled_and_eager_rebuild_match_reference(test, device):
+    """Phased, coupled friction modes, and articulated-only eager_rebuild (m_mf=0, D>32) match reference solves."""
+    robot_dofs, num_boxes = 14, 4
+    model = _build_loaded_mfgs_model(device, num_boxes=num_boxes)
+    model_cpu = _build_loaded_mfgs_model("cpu", num_boxes=num_boxes)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    pipeline_cpu = newton.CollisionPipeline(model_cpu, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+    # 1. Phased fixed_normal matches independent CPU fallback and streamed metadata bit-for-bit.
+    with test.subTest(row_schedule="phased", friction_mode="fixed_normal"):
+        common = {
+            "articulated_contact_response": "immediate",
+            "iterations": 10,
+            "enable_joint_velocity_limits": True,
+            "nesterov_momentum": False,
+            "row_schedule": "phased",
+            "friction_mode": "fixed_normal",
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+        }
+        s_res = SolverSteel(model, articulation_constraint_max=256, **common)
+        s_str = SolverSteel(model, articulation_constraint_max=512, **common)
+        s_cpu = SolverSteel(model_cpu, articulation_constraint_max=256, **common)
+        test.assertTrue(s_res._mfgs_shared_metadata)
+        test.assertFalse(s_str._mfgs_shared_metadata)
+
+        cr, cs, cc = pipeline.contacts(), pipeline.contacts(), pipeline_cpu.contacts()
+        a0 = _init_tangential_state(model, robot_dofs, num_boxes)
+        b0 = _init_tangential_state(model, robot_dofs, num_boxes)
+        c0 = _init_tangential_state(model_cpu, robot_dofs, num_boxes)
+        a1, b1, c1 = model.state(), model.state(), model_cpu.state()
+        ctrl_gpu, ctrl_cpu = model.control(), model_cpu.control()
+
+        max_dense_fric = 0.0
+        max_mf_fric = 0.0
+        for step in range(10):
+            pipeline.collide(a0, cr)
+            s_res.step(a0, a1, ctrl_gpu, cr, 1.0 / 240.0)
+            pipeline.collide(b0, cs)
+            s_str.step(b0, b1, ctrl_gpu, cs, 1.0 / 240.0)
+            if step < 4:
+                pipeline_cpu.collide(c0, cc)
+                s_cpu.step(c0, c1, ctrl_cpu, cc, 1.0 / 240.0)
+                c0, c1 = c1, c0
+            max_dense_fric = max(
+                max_dense_fric,
+                _max_friction_impulse(
+                    s_res._row_type.numpy(), s_res._impulses.numpy(), s_res._constraint_count.numpy()
+                ),
+            )
+            max_mf_fric = max(
+                max_mf_fric,
+                _max_friction_impulse(
+                    s_res._mf_row_type.numpy(), s_res._mf_impulses.numpy(), s_res._mf_constraint_count.numpy()
+                ),
+            )
+            a0, a1 = a1, a0
+            b0, b1 = b1, b0
+            if step == 3:
+                np.testing.assert_allclose(a0.joint_q.numpy(), c0.joint_q.numpy(), atol=5.0e-4, rtol=5.0e-4)
+                np.testing.assert_allclose(a0.joint_qd.numpy(), c0.joint_qd.numpy(), atol=5.0e-3, rtol=5.0e-3)
+
+        test.assertGreater(max_dense_fric, 1.0e-4)
+        test.assertGreater(max_mf_fric, 1.0e-4)
+        np.testing.assert_array_equal(a0.joint_q.numpy(), b0.joint_q.numpy())
+        np.testing.assert_array_equal(a0.joint_qd.numpy(), b0.joint_qd.numpy())
+
+    # 2. CUDA-only coupled friction modes (bisection, coulomb_newton) agree across resident vs streamed metadata.
+    for friction_mode in ("bisection", "coulomb_newton"):
+        with test.subTest(row_schedule="interleaved", friction_mode=friction_mode):
+            common = {
+                "articulated_contact_response": "immediate",
+                "iterations": 10,
+                "enable_joint_velocity_limits": True,
+                "row_schedule": "interleaved",
+                "friction_mode": friction_mode,
+                "friction_anchor_beta": 0.0,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            }
+            s_res = SolverSteel(model, articulation_constraint_max=256, **common)
+            s_str = SolverSteel(model, articulation_constraint_max=512, **common)
+            test.assertTrue(s_res._mfgs_shared_metadata)
+            test.assertFalse(s_str._mfgs_shared_metadata)
+            test.assertEqual(s_res._mfgs_pair_cache, s_str._mfgs_pair_cache)
+
+            cr, cs = pipeline.contacts(), pipeline.contacts()
+            a0 = _init_tangential_state(model, robot_dofs, num_boxes)
+            b0 = _init_tangential_state(model, robot_dofs, num_boxes)
+            a1, b1 = model.state(), model.state()
+            ctrl_gpu = model.control()
+
+            max_dense_fric = 0.0
+            max_mf_fric = 0.0
+            for _ in range(10):
+                pipeline.collide(a0, cr)
+                s_res.step(a0, a1, ctrl_gpu, cr, 1.0 / 240.0)
+                pipeline.collide(b0, cs)
+                s_str.step(b0, b1, ctrl_gpu, cs, 1.0 / 240.0)
+                max_dense_fric = max(
+                    max_dense_fric,
+                    _max_friction_impulse(
+                        s_res._row_type.numpy(), s_res._impulses.numpy(), s_res._constraint_count.numpy()
+                    ),
+                )
+                max_mf_fric = max(
+                    max_mf_fric,
+                    _max_friction_impulse(
+                        s_res._mf_row_type.numpy(), s_res._mf_impulses.numpy(), s_res._mf_constraint_count.numpy()
+                    ),
+                )
+                a0, a1 = a1, a0
+                b0, b1 = b1, b0
+
+            test.assertGreater(max_dense_fric, 1.0e-4)
+            test.assertGreater(max_mf_fric, 1.0e-4)
+            # Resident and streamed metadata compile distinct kernels; the coupled root searches
+            # (bisection / coulomb_newton) turn 1-ULP codegen differences into bracket-level steps,
+            # so compare layouts within solver tolerance rather than bit-for-bit (cf. _MODE_TOLERANCE).
+            np.testing.assert_allclose(a0.joint_q.numpy(), b0.joint_q.numpy(), atol=_MODE_TOLERANCE, rtol=0.0)
+            np.testing.assert_allclose(a0.joint_qd.numpy(), b0.joint_qd.numpy(), atol=1.0e-3, rtol=0.0)
+
+    # 3. Articulated-only D=34 (>32), M_D>32, m_mf=0, nesterov_momentum=True exercises dense_first_sweep_scan_guard.
+    with test.subTest(case="articulated_only_eager_rebuild_scan_guard"):
+        art_dofs = 6 + 4 * 7
+        m_art = _build_loaded_mfgs_model(device, num_worlds=2, num_arms=4, links_per_arm=7, num_boxes=0)
+        p_art = newton.CollisionPipeline(m_art, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        opts_art = {
+            "articulated_contact_response": "immediate",
+            "iterations": 12,
+            "nesterov_momentum": True,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+        }
+        # Force dense MF-GS rather than sparse solve so _get_pgs_solve_mf_gs_kernel runs with m_mf == 0.
+        with kernel_overrides({"sparse_mass_matrix": False}):
+            s_res = SolverSteel(m_art, articulation_constraint_max=256, **opts_art)
+            s_str = SolverSteel(m_art, articulation_constraint_max=512, **opts_art)
+        test.assertGreater(s_res._max_world_dofs, 32)
+        test.assertGreater(s_res._articulation_constraint_max, 32)
+        test.assertTrue(s_res._mfgs_shared_metadata)
+        test.assertFalse(s_str._mfgs_shared_metadata)
+        test.assertEqual(s_res._mfgs_pair_cache, s_str._mfgs_pair_cache)
+
+        cr, cs = p_art.contacts(), p_art.contacts()
+        g0 = _init_tangential_state(m_art, art_dofs, 0)
+        h0 = _init_tangential_state(m_art, art_dofs, 0)
+        g1, h1 = m_art.state(), m_art.state()
+        ctrl_g = m_art.control()
+        max_rows = 0
+        max_fric = 0.0
+        for _ in range(10):
+            p_art.collide(g0, cr)
+            s_res.step(g0, g1, ctrl_g, cr, 1.0 / 240.0)
+            p_art.collide(h0, cs)
+            s_str.step(h0, h1, ctrl_g, cs, 1.0 / 240.0)
+            max_rows = max(max_rows, int(s_res._constraint_count.numpy().max()))
+            test.assertEqual(int(s_res._mf_constraint_count.numpy().max()), 0)
+            max_fric = max(
+                max_fric,
+                _max_friction_impulse(
+                    s_res._row_type.numpy(), s_res._impulses.numpy(), s_res._constraint_count.numpy()
+                ),
+            )
+            g0, g1 = g1, g0
+            h0, h1 = h1, h0
+        test.assertGreater(max_rows, 32, "Expected m_dense > 32 to trigger eager_rebuild support scan")
+        test.assertGreater(max_fric, 1.0e-4)
+        np.testing.assert_array_equal(g0.joint_q.numpy(), h0.joint_q.numpy())
+        np.testing.assert_array_equal(g0.joint_qd.numpy(), h0.joint_qd.numpy())
+
+
+def _launch_mfgs_unit_block(
+    device,
+    *,
+    num_dofs: int,
+    num_rows: int,
+    row_types: list[int],
+    parents: list[int],
+    rhs: list[float],
+    initial: list[float],
+    iterations: int = 1,
+    friction_start_iteration: int = 0,
+    nesterov_momentum: bool = False,
+    pair_cache: bool = False,
+    shared_metadata: bool = True,
+    capacity: int = 32,
+):
+    """Launch _get_pgs_solve_mf_gs_kernel on a synthetic unit-Jacobian block with controllable edge cases."""
+    J = np.zeros((1, capacity, num_dofs), dtype=np.float32)
+    Y = np.zeros((1, capacity, num_dofs), dtype=np.float32)
+    for r in range(num_rows):
+        J[0, r, r] = 1.0
+        Y[0, r, r] = 1.0
+    rt = np.full((1, capacity), -1, dtype=np.int32)
+    rt[0, :num_rows] = row_types
+    par = np.full((1, capacity), -1, dtype=np.int32)
+    par[0, :num_rows] = parents
+    rhs_arr = np.zeros((1, capacity), dtype=np.float32)
+    rhs_arr[0, :num_rows] = rhs
+    diag_arr = np.zeros((1, capacity), dtype=np.float32)
+    diag_arr[0, :num_rows] = 1.0
+    imp_np = np.zeros((1, capacity), dtype=np.float32)
+    imp_np[0, :num_rows] = initial
+    v_init = np.zeros((num_dofs,), dtype=np.float32)
+    v_init[:num_rows] = initial
+
+    impulses = wp.array(imp_np, dtype=float, device=device)
+    v_out = wp.array(v_init, dtype=float, device=device)
+    mom_scratch = wp.zeros((1, 2 * (capacity + 1)), dtype=float, device=device) if nesterov_momentum else None
+    kernel = _get_pgs_solve_mf_gs_kernel(
+        capacity,
+        1,
+        num_dofs,
+        wp.get_device(device).arch,
+        has_dense_velocity_limit_rows=False,
+        shared_metadata=shared_metadata,
+        pair_cache=pair_cache,
+        nesterov_momentum=nesterov_momentum,
+    )
+    wp.launch_tiled(
+        kernel,
+        dim=[1],
+        inputs=[
+            None,
+            wp.array([num_rows], dtype=int, device=device),
+            wp.array([list(range(num_dofs))], dtype=int, device=device),
+            wp.array(rhs_arr, dtype=float, device=device),
+            wp.array(diag_arr, dtype=float, device=device),
+            impulses,
+            wp.array(J, dtype=float, device=device),
+            wp.array(Y, dtype=float, device=device),
+            wp.array(rt, dtype=int, device=device),
+            wp.array(par, dtype=int, device=device),
+            wp.full((1, capacity), 0.5, dtype=float, device=device),
+            *(wp.zeros((1, 1), dtype=float, device=device) for _ in range(5)),
+            wp.full((2,), -1, dtype=int, device=device),
+            wp.zeros((2,), dtype=float, device=device),
+            wp.zeros((1,), dtype=int, device=device),
+            wp.zeros((1,), dtype=int, device=device),
+            wp.zeros((1, 4), dtype=int, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1, 1, 6), dtype=float, device=device),
+            wp.zeros((1, 1, 6), dtype=float, device=device),
+            wp.zeros((1, 1, 6), dtype=float, device=device),
+            wp.zeros((1, 1, 6), dtype=float, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.ones((1, 1), dtype=float, device=device),
+            wp.ones((1, 1), dtype=float, device=device),
+            wp.full((1, 1), -1, dtype=int, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            mom_scratch,
+            None,
+            wp.zeros((1,), dtype=int, device=device),
+            iterations,
+            1.0,
+            0,
+            0,
+            0,
+            friction_start_iteration,
+            0,
+        ],
+        outputs=[v_out],
+        block_dim=32,
+        device=device,
+    )
+    return impulses.numpy()[0, :num_rows], v_out.numpy()[:num_rows]
+
+
+def test_mfgs_fastpath_edge_branches_and_d_regimes(test, device):
+    """Cover warmstart radius==0 release, friction_start_iteration, trailing T1, and D<=32/33..128/>128 regimes."""
+    pair_types = [PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_CONSTRAINT_TYPE_FRICTION]
+    pair_parents = [-1, 0, 0]
+
+    # 1. Warm-started radius == 0 release: separating normal zeros both tangents (with +0.0 sign bits,
+    # including T2-only and -0.0 seeds) and subtracts Y @ old from v.
+    for pair_cache, shared_meta in ((False, True), (True, True), (False, False)):
+        for initial in ([0.0, 0.4, -0.3], [0.0, 0.0, -0.3], [0.0, -0.0, -0.0]):
+            with test.subTest(
+                case="warmstart_zero_radius", pair_cache=pair_cache, shared_metadata=shared_meta, initial=initial
+            ):
+                imp, vel = _launch_mfgs_unit_block(
+                    device,
+                    num_dofs=3,
+                    num_rows=3,
+                    row_types=pair_types,
+                    parents=pair_parents,
+                    rhs=[1.0, 0.0, 0.0],
+                    initial=initial,
+                    pair_cache=pair_cache,
+                    shared_metadata=shared_meta,
+                )
+                np.testing.assert_array_equal(imp.view(np.uint32), np.zeros(3, dtype=np.uint32))
+                np.testing.assert_allclose(vel, np.zeros(3, dtype=np.float32), atol=1.0e-6)
+
+    # 2. friction_start_iteration > 0 zeros both T1 and T2 impulses on the first sweep.
+    imp_fsi, _ = _launch_mfgs_unit_block(
+        device,
+        num_dofs=3,
+        num_rows=3,
+        row_types=pair_types,
+        parents=pair_parents,
+        rhs=[-2.0, 1.0, -1.0],
+        initial=[1.0, 0.25, -0.25],
+        iterations=1,
+        friction_start_iteration=2,
+    )
+    np.testing.assert_array_equal(imp_fsi[1:3], np.zeros(2, dtype=np.float32))
+
+    # 3. Trailing T1 truncated at dense_main_end (m_dense=2, no T2 row) falls back cleanly without OOB.
+    imp_trunc, vel_trunc = _launch_mfgs_unit_block(
+        device,
+        num_dofs=3,
+        num_rows=2,
+        row_types=[PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION],
+        parents=[-1, 0],
+        rhs=[-2.0, 0.5],
+        initial=[0.0, 0.0],
+    )
+    test.assertTrue(np.all(np.isfinite(imp_trunc)))
+    test.assertTrue(np.all(np.isfinite(vel_trunc)))
+    test.assertAlmostEqual(float(imp_trunc[0]), 2.0, places=5)
+
+    # 4. Momentum unroll regimes (D=3, 40, 136) and pair_cache=True/False agree on active sliding friction.
+    ref_imp, ref_vel = _launch_mfgs_unit_block(
+        device,
+        num_dofs=3,
+        num_rows=3,
+        row_types=pair_types,
+        parents=pair_parents,
+        rhs=[-2.0, 3.0, -4.0],
+        initial=[0.0, 0.0, 0.0],
+        iterations=4,
+        nesterov_momentum=True,
+    )
+    test.assertGreater(float(np.max(np.abs(ref_imp[1:3]))), 0.1)
+    imp_pc, vel_pc = _launch_mfgs_unit_block(
+        device,
+        num_dofs=3,
+        num_rows=3,
+        row_types=pair_types,
+        parents=pair_parents,
+        rhs=[-2.0, 3.0, -4.0],
+        initial=[0.0, 0.0, 0.0],
+        iterations=4,
+        pair_cache=True,
+        nesterov_momentum=True,
+    )
+    np.testing.assert_allclose(imp_pc, ref_imp, atol=1.0e-6)
+    np.testing.assert_allclose(vel_pc, ref_vel, atol=1.0e-6)
+    for num_dofs in (40, 136):
+        with test.subTest(case="momentum_d_regime", num_dofs=num_dofs):
+            imp_d, vel_d = _launch_mfgs_unit_block(
+                device,
+                num_dofs=num_dofs,
+                num_rows=3,
+                row_types=pair_types,
+                parents=pair_parents,
+                rhs=[-2.0, 3.0, -4.0],
+                initial=[0.0, 0.0, 0.0],
+                iterations=4,
+                nesterov_momentum=True,
+            )
+            np.testing.assert_array_equal(imp_d, ref_imp)
+            np.testing.assert_array_equal(vel_d, ref_vel)
+
+
+def _lcg_ints(count: int, seed: int = 20261208) -> np.ndarray:
+    """Deterministic integer draws in [-3, 3] independent of NumPy RNG versions and host BLAS."""
+    state = seed & 0x7FFFFFFF
+    out = np.empty(count, dtype=np.int64)
+    for i in range(count):
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+        out[i] = ((state >> 16) % 7) - 3
+    return out
+
+
+def _build_coupled_mfgs_block(
+    *,
+    num_dofs: int,
+    capacity: int,
+    num_dense_contacts: int,
+    include_mf: bool,
+    unit_diag_first_contact: bool = False,
+) -> dict:
+    """Build a deterministic coupled dense (+ optional MF) sliding friction block using exact integer math."""
+    # Exact int64 draws and matrix products scaled by powers of 2 avoid host BLAS/RNG differences across CPUs.
+    n_blocks = (num_dofs + 5) // 6
+    draws = _lcg_ints(n_blocks * 36 + num_dense_contacts * 18 + 36 + num_dofs)
+    pos = 0
+
+    M_inv_int = np.zeros((num_dofs, num_dofs), dtype=np.int64)
+    for b in range(0, num_dofs, 6):
+        sz = min(6, num_dofs - b)
+        A = draws[pos : pos + sz * sz].reshape(sz, sz)
+        pos += sz * sz
+        M_inv_int[b : b + sz, b : b + sz] = A @ A.T + np.eye(sz, dtype=np.int64) * 12
+
+    num_rows = num_dense_contacts * 3
+    J = np.zeros((1, capacity, num_dofs), dtype=np.float32)
+    Y = np.zeros((1, capacity, num_dofs), dtype=np.float32)
+    rt = np.full((1, capacity), -1, dtype=np.int32)
+    par = np.full((1, capacity), -1, dtype=np.int32)
+    rhs = np.zeros((1, capacity), dtype=np.float32)
+    diag = np.zeros((1, capacity), dtype=np.float32)
+    imp = np.zeros((1, capacity), dtype=np.float32)
+    mu = np.full((1, capacity), 0.35, dtype=np.float32)
+
+    for c in range(num_dense_contacts):
+        r0 = 3 * c
+        rt[0, r0 : r0 + 3] = [PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_CONSTRAINT_TYPE_FRICTION]
+        par[0, r0 + 1 : r0 + 3] = r0
+        d0 = 6 * (c % (num_dofs // 6))
+        Jc_int = draws[pos : pos + 18].reshape(3, 6).copy()
+        pos += 18
+        Jc_int[0, 0] += 4
+        Jc_int[1, 1] += 4
+        Jc_int[2, 2] += 4
+        J_row_int = np.zeros((3, num_dofs), dtype=np.int64)
+        J_row_int[:, d0 : d0 + 6] = Jc_int
+        Y_row_int = J_row_int @ M_inv_int
+        J[0, r0 : r0 + 3] = (J_row_int / np.float64(4.0)).astype(np.float32)
+        Y[0, r0 : r0 + 3] = (Y_row_int / np.float64(64.0)).astype(np.float32)
+        for k in range(3):
+            diag_int = int(np.sum(J_row_int[k] * Y_row_int[k]))
+            diag[0, r0 + k] = np.float32(diag_int / np.float64(256.0))
+        rhs[0, r0] = np.float32(-2.75 - 0.125 * c)
+        rhs[0, r0 + 1] = np.float32((3.25 if c % 2 == 0 else -3.25) + 0.125 * c)
+        rhs[0, r0 + 2] = np.float32((-2.75 if c % 3 == 0 else 2.75) - 0.125 * c)
+        imp[0, r0] = np.float32(0.75 + 0.0625 * c)
+        imp[0, r0 + 1] = np.float32(0.25 if c % 2 == 0 else -0.25)
+        imp[0, r0 + 2] = np.float32(-0.1875 if c % 2 == 0 else 0.1875)
+
+    mf_cap = 8 if include_mf else 1
+    mf_count = 3 if include_mf else 0
+    mf_meta = np.zeros((1, mf_cap * 4), dtype=np.int32)
+    mf_imp = np.zeros((1, mf_cap), dtype=np.float32)
+    mf_Ja = np.zeros((1, mf_cap, 6), dtype=np.float32)
+    mf_Jb = np.zeros((1, mf_cap, 6), dtype=np.float32)
+    mf_Ma = np.zeros((1, mf_cap, 6), dtype=np.float32)
+    mf_Mb = np.zeros((1, mf_cap, 6), dtype=np.float32)
+    mf_mu = np.full((1, mf_cap), 0.35, dtype=np.float32)
+    if include_mf:
+        dof_a, dof_b = 0, 6
+        packed_dofs = np.int32(((dof_a & 0xFFFF) << 16) | (dof_b & 0xFFFF))
+        mf_Ja_int = draws[pos : pos + 18].reshape(3, 6).copy()
+        pos += 18
+        mf_Jb_int = draws[pos : pos + 18].reshape(3, 6).copy()
+        pos += 18
+        mf_Ja_int[:, :3] += np.eye(3, dtype=np.int64) * 4
+        mf_Jb_int[:, :3] -= np.eye(3, dtype=np.int64) * 4
+        mf_Ma_int = mf_Ja_int @ M_inv_int[0:6, 0:6]
+        mf_Mb_int = mf_Jb_int @ M_inv_int[6:12, 6:12]
+        mf_Ja[0, :3] = (mf_Ja_int / np.float64(4.0)).astype(np.float32)
+        mf_Jb[0, :3] = (mf_Jb_int / np.float64(4.0)).astype(np.float32)
+        mf_Ma[0, :3] = (mf_Ma_int / np.float64(64.0)).astype(np.float32)
+        mf_Mb[0, :3] = (mf_Mb_int / np.float64(64.0)).astype(np.float32)
+        mf_rhs_vals = [np.float32(-3.25), np.float32(3.75), np.float32(-2.75)]
+        mf_imp[0, :3] = [np.float32(0.75), np.float32(0.1875), np.float32(-0.25)]
+        mf_rts = [PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_CONSTRAINT_TYPE_FRICTION]
+        mf_pars = [-1, 0, 0]
+        for k in range(3):
+            if unit_diag_first_contact:
+                # Exact power-of-2 diagonal so 1.0f / (1.0f / d) == d bit-for-bit between dense and MF paths.
+                d_k = np.float32(2.0)
+            else:
+                d_int = int(np.sum(mf_Ja_int[k] * mf_Ma_int[k]) + np.sum(mf_Jb_int[k] * mf_Mb_int[k]))
+                d_k = np.float32(d_int / np.float64(256.0))
+            inv_d = np.float32(np.float32(1.0) / d_k)
+            mf_meta[0, k * 4 + 0] = packed_dofs
+            mf_meta[0, k * 4 + 1] = inv_d.view(np.int32)
+            mf_meta[0, k * 4 + 2] = mf_rhs_vals[k].view(np.int32)
+            mf_meta[0, k * 4 + 3] = np.int32((mf_pars[k] << MF_META_ROW_TYPE_BITS) | mf_rts[k])
+
+    v_init = (draws[pos : pos + num_dofs] / np.float64(4.0)).astype(np.float32)
+    return {
+        "num_dofs": num_dofs,
+        "capacity": capacity,
+        "num_rows": num_rows,
+        "J": J,
+        "Y": Y,
+        "rt": rt,
+        "par": par,
+        "rhs": rhs,
+        "diag": diag,
+        "imp": imp,
+        "mu": mu,
+        "mf_cap": mf_cap,
+        "mf_count": mf_count,
+        "mf_meta": mf_meta,
+        "mf_imp": mf_imp,
+        "mf_Ja": mf_Ja,
+        "mf_Jb": mf_Jb,
+        "mf_Ma": mf_Ma,
+        "mf_Mb": mf_Mb,
+        "mf_mu": mf_mu,
+        "v_init": v_init,
+    }
+
+
+def _launch_coupled_mfgs_block(
+    device,
+    blk: dict,
+    *,
+    iterations: int,
+    nesterov_momentum: bool,
+    pair_cache: bool,
+    shared_metadata: bool,
+):
+    """Run _get_pgs_solve_mf_gs_kernel on a coupled dense (+ optional MF) block and return raw float32 outputs."""
+    cap = blk["capacity"]
+    mf_cap = blk["mf_cap"]
+    D = blk["num_dofs"]
+    impulses = wp.array(blk["imp"].copy(), dtype=float, device=device)
+    mf_impulses = wp.array(blk["mf_imp"].copy(), dtype=float, device=device)
+    v_out = wp.array(blk["v_init"].copy(), dtype=float, device=device)
+    mom_scratch = wp.zeros((1, 2 * (cap + mf_cap)), dtype=float, device=device) if nesterov_momentum else None
+    kernel = _get_pgs_solve_mf_gs_kernel(
+        cap,
+        mf_cap,
+        D,
+        wp.get_device(device).arch,
+        has_dense_velocity_limit_rows=False,
+        shared_metadata=shared_metadata,
+        pair_cache=pair_cache,
+        nesterov_momentum=nesterov_momentum,
+    )
+    wp.launch_tiled(
+        kernel,
+        dim=[1],
+        inputs=[
+            None,
+            wp.array([blk["num_rows"]], dtype=int, device=device),
+            wp.array([list(range(D))], dtype=int, device=device),
+            wp.array(blk["rhs"], dtype=float, device=device),
+            wp.array(blk["diag"], dtype=float, device=device),
+            impulses,
+            wp.array(blk["J"], dtype=float, device=device),
+            wp.array(blk["Y"], dtype=float, device=device),
+            wp.array(blk["rt"], dtype=int, device=device),
+            wp.array(blk["par"], dtype=int, device=device),
+            wp.array(blk["mu"], dtype=float, device=device),
+            *(wp.zeros((1, 1), dtype=float, device=device) for _ in range(5)),
+            wp.full((2,), -1, dtype=int, device=device),
+            wp.zeros((2,), dtype=float, device=device),
+            wp.array([blk["mf_count"]], dtype=int, device=device),
+            wp.array([blk["mf_count"]], dtype=int, device=device),
+            wp.array(blk["mf_meta"], dtype=int, device=device),
+            mf_impulses,
+            wp.array(blk["mf_Ja"], dtype=float, device=device),
+            wp.array(blk["mf_Jb"], dtype=float, device=device),
+            wp.array(blk["mf_Ma"], dtype=float, device=device),
+            wp.array(blk["mf_Mb"], dtype=float, device=device),
+            wp.array(blk["mf_mu"], dtype=float, device=device),
+            wp.ones((1, cap), dtype=float, device=device),
+            wp.ones((1, mf_cap), dtype=float, device=device),
+            wp.full((1, 1), -1, dtype=int, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            mom_scratch,
+            None,
+            wp.zeros((1,), dtype=int, device=device),
+            iterations,
+            1.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        outputs=[v_out],
+        block_dim=32,
+        device=device,
+    )
+    return (
+        impulses.numpy()[0, : blk["num_rows"]].copy(),
+        mf_impulses.numpy()[0, : blk["mf_count"]].copy(),
+        v_out.numpy().copy(),
+    )
+
+
+def test_mfgs_fastpath_and_mf_lanes_match_non_fastpath_bitwise(test, device):
+    """Pin dense fast-path, MF unified lanes, and momentum unroll bit-for-bit against non-fast-path references."""
+    # 1. Dense fast-path vs legacy dense_friction_update (1-sweep and 4-sweep, across pair_cache & shared_metadata).
+    # Each of the 11 coupled sliding contacts (33 rows > 32, D=36 > 32, m_mf=0) touches only 6 DOFs (<= 32), so
+    # launching iterations=1 with nesterov_momentum=True stays on eager_rebuild=True during iter 0 and runs the
+    # legacy dense_friction_update path without ever entering dense_friction_pair_fastpath. Repeating that 1-sweep
+    # legacy launch k times carries only (imp, v_out) and gives a same-GPU, Warp-version-independent bitwise
+    # reference for k-sweep dense_friction_pair_fastpath runs. Reversing self-before-sibling fails all 6 subtests.
+    blk_dense = _build_coupled_mfgs_block(num_dofs=36, capacity=40, num_dense_contacts=11, include_mf=False)
+    for sweeps in (1, 4):
+        leg_blk = {**blk_dense, "imp": blk_dense["imp"].copy(), "v_init": blk_dense["v_init"].copy()}
+        for _ in range(sweeps):
+            leg_di, _, leg_v = _launch_coupled_mfgs_block(
+                device, leg_blk, iterations=1, nesterov_momentum=True, pair_cache=False, shared_metadata=True
+            )
+            leg_blk["imp"][0, : blk_dense["num_rows"]] = leg_di
+            leg_blk["v_init"] = leg_v
+        for pair_cache, shared_meta in ((False, True), (True, True), (False, False)):
+            with test.subTest(case="fast_vs_legacy", sweeps=sweeps, pair_cache=pair_cache, shared_metadata=shared_meta):
+                fast_di, _, fast_v = _launch_coupled_mfgs_block(
+                    device,
+                    blk_dense,
+                    iterations=sweeps,
+                    nesterov_momentum=False,
+                    pair_cache=pair_cache,
+                    shared_metadata=shared_meta,
+                )
+                np.testing.assert_array_equal(fast_di.view(np.uint32), leg_di.view(np.uint32))
+                np.testing.assert_array_equal(fast_v.view(np.uint32), leg_v.view(np.uint32))
+
+    # 2. Momentum unroll (D=12 / D=36, ELEMS_PER_LANE <= 4) vs unmodified warp_momentum loop (D=136, ELEMS_PER_LANE=5)
+    # on coupled sliding dense + MF contacts with identical leading 12 DOFs.
+    blk_base = _build_coupled_mfgs_block(num_dofs=12, capacity=32, num_dense_contacts=2, include_mf=True)
+
+    def _pad_block_dofs(src: dict, target_dofs: int) -> dict:
+        J_pad = np.zeros((1, src["capacity"], target_dofs), dtype=np.float32)
+        Y_pad = np.zeros((1, src["capacity"], target_dofs), dtype=np.float32)
+        J_pad[:, :, :12] = src["J"]
+        Y_pad[:, :, :12] = src["Y"]
+        v_pad = np.zeros((target_dofs,), dtype=np.float32)
+        v_pad[:12] = src["v_init"]
+        return {**src, "num_dofs": target_dofs, "J": J_pad, "Y": Y_pad, "v_init": v_pad}
+
+    ref_di, ref_mi, ref_v = _launch_coupled_mfgs_block(
+        device,
+        _pad_block_dofs(blk_base, 136),
+        iterations=4,
+        nesterov_momentum=True,
+        pair_cache=False,
+        shared_metadata=True,
+    )
+    for target_dofs in (12, 36):
+        with test.subTest(case="momentum_unroll_vs_d136", num_dofs=target_dofs):
+            di, mi, v = _launch_coupled_mfgs_block(
+                device,
+                _pad_block_dofs(blk_base, target_dofs),
+                iterations=4,
+                nesterov_momentum=True,
+                pair_cache=False,
+                shared_metadata=True,
+            )
+            np.testing.assert_array_equal(di.view(np.uint32), ref_di.view(np.uint32))
+            np.testing.assert_array_equal(mi.view(np.uint32), ref_mi.view(np.uint32))
+            np.testing.assert_array_equal(v[:12].view(np.uint32), ref_v[:12].view(np.uint32))
+
+    # 3. MF unified lanes (0..5 / 6..11, sib_MiJt reuse, int4 sib_meta) vs legacy dense_friction_update on the
+    # exact same 2-body coupled sliding contact (exact power-of-2 diag so 1.0f / (1.0f / d) == d bit-for-bit).
+    blk_mf = _build_coupled_mfgs_block(
+        num_dofs=12, capacity=32, num_dense_contacts=0, include_mf=True, unit_diag_first_contact=True
+    )
+    mf_only_imp = _launch_coupled_mfgs_block(
+        device, blk_mf, iterations=1, nesterov_momentum=False, pair_cache=False, shared_metadata=True
+    )
+    # Build matching legacy dense block: contact 0 carries the exact same 12-DOF J/Y/rhs/imp/diag, padded with
+    # 10 dummy zero-Jacobian contacts (33 rows > 32, D=36 > 32, m_mf=0, mom=True) to stay on the legacy path.
+    blk_leg_mf = _build_coupled_mfgs_block(num_dofs=36, capacity=40, num_dense_contacts=11, include_mf=False)
+    blk_leg_mf["J"].fill(0.0)
+    blk_leg_mf["Y"].fill(0.0)
+    blk_leg_mf["rhs"].fill(0.0)
+    blk_leg_mf["diag"].fill(0.0)
+    blk_leg_mf["imp"].fill(0.0)
+    blk_leg_mf["rt"][0, 3:33] = PGS_CONSTRAINT_TYPE_CONTACT
+    blk_leg_mf["par"][0, 3:33] = -1
+    blk_leg_mf["v_init"] = np.zeros((36,), dtype=np.float32)
+    blk_leg_mf["v_init"][:12] = blk_mf["v_init"]
+    blk_leg_mf["J"][0, :3, 0:6] = blk_mf["mf_Ja"][0, :3]
+    blk_leg_mf["J"][0, :3, 6:12] = blk_mf["mf_Jb"][0, :3]
+    blk_leg_mf["Y"][0, :3, 0:6] = blk_mf["mf_Ma"][0, :3]
+    blk_leg_mf["Y"][0, :3, 6:12] = blk_mf["mf_Mb"][0, :3]
+    blk_leg_mf["rhs"][0, :3] = [np.float32(-3.25), np.float32(3.75), np.float32(-2.75)]
+    blk_leg_mf["diag"][0, :3] = np.float32(2.0)
+    blk_leg_mf["imp"][0, :3] = blk_mf["mf_imp"][0, :3]
+    leg_mf_di, _, leg_mf_v = _launch_coupled_mfgs_block(
+        device, blk_leg_mf, iterations=1, nesterov_momentum=True, pair_cache=False, shared_metadata=True
+    )
+    with test.subTest(case="mf_unified_lanes_vs_dense_legacy"):
+        np.testing.assert_array_equal(mf_only_imp[1].view(np.uint32), leg_mf_di[:3].view(np.uint32))
+        np.testing.assert_array_equal(mf_only_imp[2].view(np.uint32), leg_mf_v[:12].view(np.uint32))
+
+    # 4. Separating (radius == 0) contacts seeded with -0.0 or T2-only impulses match legacy dense_friction_update
+    # bit-for-bit (clearing -0.0 to +0.0, 0x00000000, on the zero-load early exit).
+    blk_zero = _build_coupled_mfgs_block(num_dofs=36, capacity=40, num_dense_contacts=11, include_mf=False)
+    blk_zero["v_init"] = np.zeros((36,), dtype=np.float32)
+    blk_zero["imp"].fill(0.0)
+    for c in range(11):
+        blk_zero["rhs"][0, 3 * c] = np.float32(16.0)
+        blk_zero["rhs"][0, 3 * c + 1] = np.float32(0.0)
+        blk_zero["rhs"][0, 3 * c + 2] = np.float32(0.0)
+    neg_zero = np.float32(-0.0)
+    blk_zero["imp"][0, 1:3] = [neg_zero, neg_zero]
+    blk_zero["imp"][0, 4:6] = [neg_zero, np.float32(0.0)]
+    blk_zero["imp"][0, 7:9] = [np.float32(0.0), neg_zero]
+    blk_zero["imp"][0, 10:12] = [np.float32(0.0), np.float32(-0.3)]
+    leg_z_di, _, leg_z_v = _launch_coupled_mfgs_block(
+        device, blk_zero, iterations=1, nesterov_momentum=True, pair_cache=False, shared_metadata=True
+    )
+    for pair_cache, shared_meta in ((False, True), (True, True), (False, False)):
+        with test.subTest(
+            case="zero_radius_negative_zero_vs_legacy", pair_cache=pair_cache, shared_metadata=shared_meta
+        ):
+            fast_z_di, _, fast_z_v = _launch_coupled_mfgs_block(
+                device,
+                blk_zero,
+                iterations=1,
+                nesterov_momentum=False,
+                pair_cache=pair_cache,
+                shared_metadata=shared_meta,
+            )
+            np.testing.assert_array_equal(fast_z_di.view(np.uint32), leg_z_di.view(np.uint32))
+            np.testing.assert_array_equal(fast_z_di.view(np.uint32), np.zeros(33, dtype=np.uint32))
+            np.testing.assert_array_equal(fast_z_v.view(np.uint32), leg_z_v.view(np.uint32))
+
+
+class TestSteelMfgsFrictionPrefetch(unittest.TestCase):
+    """Regression tests for MF-GS fused friction-pair prefetch reuse, streamed metadata, and momentum sweeps."""
+
+
+for _fn in (
+    test_mfgs_resident_and_streamed_metadata_agree_bitwise,
+    test_mfgs_phased_coupled_and_eager_rebuild_match_reference,
+    test_mfgs_fastpath_edge_branches_and_d_regimes,
+    test_mfgs_fastpath_and_mf_lanes_match_non_fastpath_bitwise,
+):
+    add_function_test(TestSteelMfgsFrictionPrefetch, _fn.__name__, _fn, devices=get_cuda_test_devices())
 
 
 if __name__ == "__main__":

@@ -3015,19 +3015,29 @@ def _build_looped_fingers(device="cpu", *, worlds=2, free_root=False):
 
 
 class TestSteelTreePlan(unittest.TestCase):
-    def test_ab_factor_cap_is_a_validated_kernel_override(self):
-        """Keep the cap out of the constructor, default to no cap and reject overrides that are not
-        non-negative integers."""
-        self.assertNotIn("parallel_tree_ab_factor_max_articulations", inspect.signature(SolverSteel).parameters)
+    def test_ab_factor_cap_is_a_validated_option(self):
+        """Default to no cap and reject values that are not non-negative integers, as a constructor option and as a
+        kernel override."""
+        parameter = inspect.signature(SolverSteel).parameters["parallel_tree_ab_factor_max_articulations"]
+        self.assertIsNone(parameter.default)
         model = _build_fingers(articulations=2)
         self.assertIsNone(SolverSteel(model)._parallel_tree_ab_factor_max_articulations)
+        ab = {"mass_solve": "articulated_body", "parallel_tree": True}
+        self.assertEqual(
+            SolverSteel(
+                model, **ab, parallel_tree_ab_factor_max_articulations=4
+            )._parallel_tree_ab_factor_max_articulations,
+            4,
+        )
         for value in (-1, 1.5, True):
-            with (
-                self.subTest(value=value),
-                kernel_overrides({"parallel_tree_ab_factor_max_articulations": value}),
-                self.assertRaisesRegex(ValueError, "non-negative integer"),
-            ):
-                SolverSteel(model)
+            with self.subTest(value=value):
+                with (
+                    kernel_overrides({"parallel_tree_ab_factor_max_articulations": value}),
+                    self.assertRaisesRegex(ValueError, "non-negative integer"),
+                ):
+                    SolverSteel(model)
+                with self.assertRaisesRegex(ValueError, "non-negative integer"):
+                    SolverSteel(model, **ab, parallel_tree_ab_factor_max_articulations=value)
 
     def test_parallel_tree_is_keyword_only_and_defaults_to_serial(self):
         """Require an explicit keyword-only opt-in."""
@@ -3417,6 +3427,55 @@ def test_stage1_matches_serial_on_loop_closures(test, device):
         np.testing.assert_array_equal(getattr(solvers[1], name).numpy(), getattr(solvers[0], name).numpy(), name)
 
 
+def test_composite_inertia_and_drive_rows_match_serial_bitwise(test, device):
+    """Match the serial drive rows and composite inertias bit for bit on looped and branched trees.
+
+    Both solvers reduce the composite inertias from the serial solver's body inertias.
+    """
+    dt = 1.0 / 240.0
+    for name, model in (
+        ("loops", _build_looped_fingers(device)),
+        ("trees", _build_fingers(device, include_chain=True, ragged=True)),
+    ):
+        with test.subTest(model=name):
+            # Drives and damping on the tree DOFs; loop-closing joints ignore them.
+            qd_start = model.joint_qd_start.numpy()
+            tree_dof = np.zeros(model.joint_dof_count, dtype=bool)
+            for joint in np.flatnonzero(model.joint_articulation.numpy() >= 0):
+                tree_dof[qd_start[joint] : qd_start[joint + 1]] = True
+            for array, low, high in (
+                (model.joint_target_ke, 0.0, 8.0),
+                (model.joint_target_kd, 0.5, 0.0),
+                (model.joint_damping, 0.0, 0.3),
+            ):
+                array.assign(np.where(tree_dof, np.linspace(low, high, model.joint_dof_count), 0.0).astype(np.float32))
+            solvers = [_solver(model, enabled=value) for value in (False, True)]
+            serial, tree = solvers
+            test.assertTrue(tree._tree_composite_launches)
+            states = [model.state() for _ in solvers]
+            outputs = [model.state() for _ in solvers]
+            control = model.control()
+            for solver, state, following in zip(solvers, states, outputs, strict=True):
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                solver._stage1_fk_id(state, solver, following)
+                solver._joint_tau.zero_()
+                solver._stage1_joint_tau(state, solver, following, control, dt)
+            for label in ("_aug_row_counts", "_aug_row_dof_index", "_aug_row_K"):
+                np.testing.assert_array_equal(getattr(tree, label).numpy(), getattr(serial, label).numpy(), label)
+            test.assertGreater(int(np.sum(serial._aug_row_counts.numpy())), 0)
+            # The interval-2 refresh re-materializes masked body inertias from each solver's own COM poses and
+            # origins, which the tree forward kinematics forms up to summation order: start both from the serial ones.
+            for array in ("_joint_S_s", "_body_I_s", "_body_q_com", "_articulation_origin"):
+                wp.copy(getattr(tree, array), getattr(serial, array))
+            wp.copy(states[1].body_q, states[0].body_q)
+            for solver in solvers:
+                solver._body_I_c.fill_(-123.25)
+                solver._stage1_crba(solver, dt)
+            np.testing.assert_array_equal(tree._body_I_c.numpy(), serial._body_I_c.numpy(), "_body_I_c")
+            tree_bodies = model.joint_child.numpy()[model.joint_articulation.numpy() >= 0]
+            test.assertFalse(np.any(serial._body_I_c.numpy()[tree_bodies] == -123.25))
+
+
 def test_mass_passes_match_serial_bitwise(test, device):
     """Match the serial composite inertia, articulated-body factor and tau solve and root-relative poses bit for bit.
 
@@ -3738,6 +3797,7 @@ for _name in (
     "test_stage1_matches_serial_on_loop_closures",
     "test_mass_passes_match_serial_bitwise",
     "test_tree_ab_factor_cap_keeps_the_serial_factor",
+    "test_composite_inertia_and_drive_rows_match_serial_bitwise",
 ):
     add_function_test(TestSteelTreeExecution, _name, globals()[_name], devices=devices)
 
