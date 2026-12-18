@@ -3894,12 +3894,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``DifferentiableOptions.deterministic_adjoint`` is False. Contact buffers take about nine times
                 the default step's memory per environment and step.
 
-                Known issue: when an articulation of four or more links is in contact, the implicit and
-                barrier adjoints can return wrong gradients, some with the wrong sign, with friction anchors
-                (``friction_anchor_beta > 0``, the default), contact torsion or free-body rolling friction,
-                while the forward residual is small and no diagnostics flag is set. On such scenes the mirrored
-                unrolled adjoint matched finite differences except with contact torsion. Check gradients on
-                such scenes against finite differences of the forward.
+                Known issue: on a converged solve, the default ``DifferentiableOptions.implicit_regularization``
+                can bias implicit-adjoint gradients by order one, some with the wrong sign, where the held contact
+                system has soft modes: the normal loads of an articulation of four or more links lying in contact,
+                or free-body rolling friction. The forward residual is small and no diagnostics flag is set.
+                ``implicit_regularization=1e-4`` with ``implicit_refinement=2`` removes that bias. A forward that
+                stopped short of convergence, even under the guard's tolerance, can give gradients off by tens of
+                percent. Check gradients on such scenes against finite differences of the forward.
 
                 Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
                 particles, rod joints, loop-closing joints or DISTANCE joint limits, and the solver uses

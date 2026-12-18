@@ -264,9 +264,11 @@ class DifferentiableOptions:
     """Damping ``eps * C_ii`` added to the held rows of the implicit backward system only (the forward solve is
     unchanged). It bounds the adjoint of redundant contacts, and on a solve that stopped short of its fixed point it
     tracks differences of the executed forward more closely than the undamped derivative. On a converged solve it
-    biases the gradient by about ``eps`` relative: :attr:`implicit_refinement` removes that bias and
-    :attr:`DifferentiableDiagnostics.implicit_error` estimates it. Smaller values let rare worlds' adjoints grow by
-    orders of magnitude."""
+    biases the gradient by about ``eps / lambda_min`` relative, with ``lambda_min`` the smallest eigenvalue of the
+    Jacobi-scaled held system. That is of order one on soft modes, such as a contact cable's normal loads or
+    free-body rolling friction, where ``1e-4`` with two :attr:`implicit_refinement` corrections removes it.
+    :attr:`DifferentiableDiagnostics.implicit_error` estimates the bias. Smaller values let rare worlds' adjoints
+    grow by orders of magnitude."""
     implicit_refinement: int = 0
     """Corrections of the damped implicit solve toward the undamped one, each a pair of triangular solves with the
     same factors: the damping's error shrinks by about ``eps`` per correction where the undamped system is well
