@@ -3751,15 +3751,17 @@ class TestSolverSteelVmm(unittest.TestCase):
                 ref.step(s_r0, s_r1, ctrl, contacts, 1.0 / 240.0)
 
                 # Observe exact entry state & launch counts inside DeviceTorsion.prepare().
-                obs: dict[str, int] = {"group_launches": 0, "emit_launches": 0}
+                obs: dict[str, int] = {"group_launches": 0, "emit_grouped": 0, "emit_patches": 0}
                 orig_prepare = vmm._device_torsion.prepare
                 orig_launch = ctd.wp.launch
 
                 def _counting_launch(kernel, *args, _obs=obs, _orig=orig_launch, **kwargs):
                     if kernel is ctd._group_world:
                         _obs["group_launches"] += 1
-                    elif kernel in (ctd._emit_grouped_world, ctd._emit_patches):
-                        _obs["emit_launches"] += 1
+                    elif kernel is ctd._emit_grouped_world:
+                        _obs["emit_grouped"] += 1
+                    elif kernel is ctd._emit_patches:
+                        _obs["emit_patches"] += 1
                     return _orig(kernel, *args, **kwargs)
 
                 def _wrapped_prepare(
@@ -3785,35 +3787,43 @@ class TestSolverSteelVmm(unittest.TestCase):
                 self.assertEqual(obs["mapped_at_entry"], 32, "Base rows must not trigger growth before torsion")
                 self.assertLessEqual(obs["base_w0"], 32, "Base row count must fit within initial mapped rows")
                 self.assertGreater(ref_w0, 32, "Requested torsion spin rows must cross initial mapped rows")
-                self.assertEqual(
-                    obs["emit_launches"], 2, "Expected exactly two torsion emission launches (initial + retry)"
-                )
-                if anchor_beta == 0.0:
+                if anchor_beta > 0.0:
+                    self.assertEqual(obs["emit_patches"], 2, "Expected two _emit_patches launches (initial + retry)")
+                    self.assertEqual(obs["emit_grouped"], 0)
+                else:
+                    self.assertEqual(obs["emit_grouped"], 2, "Expected two _emit_grouped_world launches")
+                    self.assertEqual(obs["emit_patches"], 0)
                     self.assertEqual(obs["group_launches"], 1, "Expected exactly one _group_world pass across retry")
                 self.assertGreater(vmm._vmm_mapped_dense_rows, 32)
                 self.assertFalse(bool(np.any(vmm.constraint_overflow.numpy())))
                 self.assertFalse(vmm.virtual_memory_stats()["sticky_overflow_dense"])
-                self.assertEqual(int(vmm._row_overflow_warning_emitted.numpy()[0]), 0)
+                self.assertFalse(bool(np.any(vmm._row_overflow_warning_emitted.numpy())))
 
-                # Verify real multi-member 4-corner chain in World 1 matches ref exactly (lead, links, ordering, acyclic).
+                # Verify real multi-member chain (length >= 2) in World 1 matches ref exactly (lead, group, next_member, normal).
                 w_vmm = vmm._device_torsion.work
                 w_ref = ref._device_torsion.work
                 n_c = int(contacts.rigid_contact_count.numpy()[0])
                 w1_idx = np.flatnonzero(w_ref.world.numpy()[:n_c] == 1)
                 self.assertGreaterEqual(len(w1_idx), 4, "Expected multi-member 4-corner chain in World 1")
+                np.testing.assert_array_equal(w_vmm.lead.numpy()[w1_idx], w_ref.lead.numpy()[w1_idx])
                 np.testing.assert_array_equal(w_vmm.group.numpy()[w1_idx], w_ref.group.numpy()[w1_idx])
                 np.testing.assert_array_equal(w_vmm.next_member.numpy()[w1_idx], w_ref.next_member.numpy()[w1_idx])
                 np.testing.assert_array_equal(w_vmm.normal.numpy()[w1_idx], w_ref.normal.numpy()[w1_idx])
                 nm = w_vmm.next_member.numpy()
                 grp = w_vmm.group.numpy()
+                max_chain_len = 0
                 for c_idx in w1_idx:
-                    if grp[c_idx] == c_idx:
-                        cur = int(c_idx)
+                    rep = int(c_idx)
+                    if grp[rep] == rep:
+                        cur = rep
                         visited = set()
                         while cur >= 0:
-                            self.assertNotIn(cur, visited, f"Cyclic next_member chain at contact {c_idx}")
+                            self.assertNotIn(cur, visited, f"Cyclic next_member chain at contact {rep}")
+                            self.assertEqual(int(grp[cur]), rep, "Chain member must point to group representative")
                             visited.add(cur)
                             cur = int(nm[cur])
+                        max_chain_len = max(max_chain_len, len(visited))
+                self.assertGreaterEqual(max_chain_len, 2, "Expected at least one multi-member chain in World 1")
 
                 np.testing.assert_array_equal(vmm._constraint_count.numpy(), ref._constraint_count.numpy())
                 np.testing.assert_array_equal(vmm._impulses.numpy(), ref._impulses.numpy())
@@ -3822,17 +3832,14 @@ class TestSolverSteelVmm(unittest.TestCase):
             finally:
                 vmm.close()
 
-        # Part B: Real DeviceTorsion.prepare() with responding global body (shares_global=True), World 0 hard overflow,
-        # last real world clear, and independent pre-set base overflow flag preserved via full-length _or_overflow.
+        # Part B: Real DeviceTorsion.prepare() with responding global body (shares_global=True) and
+        # base (32) <= mapped (32) < hard_max (33) < requested (37), exercising scratch emission + full-length
+        # _or_overflow (dim = world_count + 1) with and without an independent World 1 base flag.
         b_glob = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(b_glob)
         cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
-        # Responding global articulated foot (world=-1) + global ground plane.
         _add_foot(b_glob, 0.0, 0.0, cfg, sphere=False)
         b_glob.add_ground_plane(cfg=cfg)
-        # 2048 worlds: Global 1 box + World 0's 4 local spheres = 32 base (<= 32) + 5 spin = 37 > 32 hard cap
-        # (max_world_dofs = 20 -> 2048 * 32 * 20 * 4 = 5 MiB >= dense VMM threshold).
-        # Worlds 1..2047 have 0 local feet (only global 1 box = 9 <= 32).
         for w_idx in range(2048):
             b_glob.begin_world()
             if w_idx == 0:
@@ -3843,65 +3850,93 @@ class TestSolverSteelVmm(unittest.TestCase):
         m_glob.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
         pipe_g = newton.CollisionPipeline(m_glob, include_static_kinematic_pairs=False)
         contacts_g = pipe_g.contacts()
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
-            s_glob = _make_vmm_solver(
-                m_glob,
-                articulation_constraint_max=32,
-                free_body_constraint_max=64,
-                contact_torsion_device=True,
-                friction_anchor_beta=0.2,
-                iterations=2,
-                velocity_iterations=0,
-                virtual_memory_buffers=True,
-                virtual_memory_initial_rows=32,
-                virtual_memory_min_worlds=0,
-                warn_constraint_overflow=False,
-            )
-        try:
-            self.assertTrue(s_glob.virtual_memory_stats()["dense_vmm_enabled"])
-            self.assertTrue(s_glob._has_responding_global, "Model must have a responding global body")
-            self.assertEqual(s_glob.constraint_overflow.shape[0], m_glob.world_count + 1)
+        s_g0 = m_glob.state()
+        newton.eval_fk(m_glob, s_g0.joint_q, s_g0.joint_qd, s_g0)
+        pipe_g.collide(s_g0, contacts_g)
+        ctrl_g = m_glob.control()
 
-            s_g0, s_g1, ctrl_g = m_glob.state(), m_glob.state(), m_glob.control()
-            newton.eval_fk(m_glob, s_g0.joint_q, s_g0.joint_qd, s_g0)
-            pipe_g.collide(s_g0, contacts_g)
-
-            # First verify pure emission with no base flags sets ONLY slots 0 and world_count (2048), leaving 2047 clear.
-            s_glob.step(s_g0, s_g1, ctrl_g, contacts_g, 1.0 / 240.0)
-            wp.synchronize()
-            ovf1 = s_glob.constraint_overflow.numpy()
-            self.assertTrue(bool(ovf1[0]), "World 0 hard torsion overflow must set slot 0")
-            self.assertFalse(bool(ovf1[m_glob.world_count - 1]), "Last real world must stay clear")
-            self.assertTrue(
-                bool(ovf1[m_glob.world_count]), "Responding-global torsion overflow must set slot world_count"
-            )
-            self.assertEqual(
-                int(np.sum(ovf1)), 2, f"Expected only slots 0 and {m_glob.world_count}, got {np.flatnonzero(ovf1)}"
-            )
-
-            # Second verify an independent pre-set base flag on World 1 is preserved by _or_overflow alongside 0 & world_count.
-            orig_prep = s_glob._device_torsion.prepare
-
-            def _inject_base_flag(st_in, aug_in, c_in):
-                wp.synchronize()
-                ov = s_glob.constraint_overflow.numpy()
-                ov[1] = True
-                s_glob.constraint_overflow.assign(ov)
-                return orig_prep(st_in, aug_in, c_in)
-
-            s_glob._device_torsion.prepare = _inject_base_flag
+        for inject_w1 in (False, True):
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                s_glob = _make_vmm_solver(
+                    m_glob,
+                    articulation_constraint_max=33,
+                    free_body_constraint_max=64,
+                    contact_torsion_device=True,
+                    friction_anchor_beta=0.2,
+                    iterations=2,
+                    velocity_iterations=0,
+                    virtual_memory_buffers=True,
+                    virtual_memory_initial_rows=32,
+                    virtual_memory_min_worlds=0,
+                    warn_constraint_overflow=False,
+                )
             try:
-                s_glob.step(s_g0, s_g1, ctrl_g, contacts_g, 1.0 / 240.0)
+                self.assertTrue(s_glob.virtual_memory_stats()["dense_vmm_enabled"])
+                self.assertTrue(s_glob._has_responding_global, "Model must have a responding global body")
+                self.assertEqual(s_glob._vmm_mapped_dense_rows, 32)
+                self.assertEqual(s_glob.constraint_overflow.shape[0], m_glob.world_count + 1)
+                self.assertEqual(s_glob._device_torsion._vmm_torsion_overflow.shape[0], m_glob.world_count + 1)
+
+                obs_g: dict[str, object] = {
+                    "emit_launches": 0,
+                    "or_launches": 0,
+                    "or_dim": 0,
+                    "scratch_before_or": None,
+                }
+                orig_prep = s_glob._device_torsion.prepare
+                orig_l = ctd.wp.launch
+
+                def _g_launch(kernel, *args, _o=obs_g, _ol=orig_l, _sg=s_glob, **kwargs):
+                    if kernel in (ctd._emit_patches, ctd._emit_grouped_world):
+                        _o["emit_launches"] = int(_o["emit_launches"]) + 1
+                    elif kernel is ctd._or_overflow:
+                        wp.synchronize()
+                        _o["or_launches"] = int(_o["or_launches"]) + 1
+                        _o["or_dim"] = int(kwargs.get("dim", args[0] if args else 0))
+                        _o["scratch_before_or"] = _sg._device_torsion._vmm_torsion_overflow.numpy().copy()
+                    return _ol(kernel, *args, **kwargs)
+
+                def _g_prep(st_in, aug_in, c_in, _o=obs_g, _sg=s_glob, _op=orig_prep, _ol=orig_l, _inj=inject_w1):
+                    wp.synchronize()
+                    _o["mapped_at_entry"] = int(_sg._vmm_mapped_dense_rows)
+                    _o["base_w0"] = int(_sg._constraint_count.numpy()[0])
+                    _o["base_ovf_clean"] = not bool(np.any(_sg.constraint_overflow.numpy()))
+                    if _inj:
+                        ov = _sg.constraint_overflow.numpy()
+                        ov[1] = True
+                        _sg.constraint_overflow.assign(ov)
+                    ctd.wp.launch = _g_launch
+                    try:
+                        return _op(st_in, aug_in, c_in)
+                    finally:
+                        ctd.wp.launch = _ol
+
+                s_g1 = m_glob.state()
+                s_glob._device_torsion.prepare = _g_prep
+                try:
+                    s_glob.step(s_g0, s_g1, ctrl_g, contacts_g, 1.0 / 240.0)
+                finally:
+                    s_glob._device_torsion.prepare = orig_prep
+                wp.synchronize()
+
+                self.assertEqual(obs_g["mapped_at_entry"], 32)
+                self.assertLessEqual(int(obs_g["base_w0"]), 32)
+                self.assertTrue(bool(obs_g["base_ovf_clean"]))
+                self.assertEqual(obs_g["emit_launches"], 2)
+                self.assertEqual(obs_g["or_launches"], 1)
+                self.assertEqual(obs_g["or_dim"], m_glob.world_count + 1)
+                self.assertEqual(s_glob._vmm_mapped_dense_rows, 33)
+                self.assertFalse(s_glob.virtual_memory_stats()["sticky_overflow_dense"])
+
+                scratch_nz = np.flatnonzero(obs_g["scratch_before_or"]).tolist()
+                self.assertEqual(scratch_nz, [0, m_glob.world_count])
+
+                ovf = s_glob.constraint_overflow.numpy()
+                expected_nz = [0, 1, m_glob.world_count] if inject_w1 else [0, m_glob.world_count]
+                self.assertEqual(np.flatnonzero(ovf).tolist(), expected_nz)
+                self.assertFalse(bool(ovf[m_glob.world_count - 1]))
             finally:
-                s_glob._device_torsion.prepare = orig_prep
-            wp.synchronize()
-            ovf2 = s_glob.constraint_overflow.numpy()
-            self.assertTrue(bool(ovf2[0]))
-            self.assertTrue(bool(ovf2[1]), "Independent base overflow flag on World 1 must be preserved")
-            self.assertFalse(bool(ovf2[m_glob.world_count - 1]))
-            self.assertTrue(bool(ovf2[m_glob.world_count]))
-        finally:
-            s_glob.close()
+                s_glob.close()
 
     def test_vmm_device_torsion_captured_overflow_latch_and_recovery(self):
         """Captured auto partial-mapping torsion overflow latches, unlinks rejected groups, recovers via grow+ack+recapture to dense parity, and interacts cleanly with VMM Contacts."""
@@ -4015,6 +4050,19 @@ class TestSolverSteelVmm(unittest.TestCase):
             ovf_spin = int(np.sum(rt_ovf0 == int(PGS_CONSTRAINT_TYPE_TORSION)))
             ref_spin = int(np.sum(ref_rt0 == int(PGS_CONSTRAINT_TYPE_TORSION)))
             self.assertLess(ovf_spin, ref_spin, "Overflowing spin group must be rejected and unlinked")
+            # Confirm rejected World-0 representative has spin_row == -1 and no published link points to a rejected row.
+            w_ovf = vmm._device_torsion.work
+            n_c_ovf = int(contacts.rigid_contact_count.numpy()[0])
+            w0_c = np.flatnonzero(w_ovf.world.numpy()[:n_c_ovf] == 0)
+            grp_ovf = w_ovf.group.numpy()
+            spin_ovf = w_ovf.spin_row.numpy()
+            w0_reps = [int(i) for i in w0_c if int(grp_ovf[i]) == int(i)]
+            rejected_reps = [r for r in w0_reps if int(spin_ovf[r]) == -1]
+            self.assertGreater(
+                len(rejected_reps), 0, "Expected at least one rejected World-0 representative with spin_row=-1"
+            )
+            tg_ovf = vmm._row_torsion_group.numpy()[0, :cnt_ovf0]
+            self.assertTrue(np.all(tg_ovf < cnt_ovf0), "No live row may link to a rejected spin row")
 
             # Survives reset() and reset_virtual_memory_peaks().
             vmm.reset(s_init)
