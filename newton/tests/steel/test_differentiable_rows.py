@@ -291,7 +291,7 @@ def test_velocity_limit_pairs_keep_net_impulse(test, device):
     impulses = np.array([[0.5, 0.2, 0.3, 0.0, 0.4, 0.1]], np.float32)
     row_count = wp.array([6], dtype=int, device=device)
     row_type = wp.array(np.full((1, 6), kind, np.int32), dtype=int, device=device)
-    partner = wp.full((1, 6), -1, dtype=int, device=device)
+    partner = wp.zeros((1, 6), dtype=int, device=device)
     lam = wp.array(impulses, dtype=float, device=device)
     group_to_art = wp.array([0, 1], dtype=int, device=device)
     art_to_world = wp.array([0, 0], dtype=int, device=device)
@@ -309,7 +309,7 @@ def test_velocity_limit_pairs_keep_net_impulse(test, device):
         outputs=[lam],
         device=device,
     )
-    test.assertEqual(partner.numpy()[0].tolist(), [1, 0, 3, 2, 5, 4])
+    test.assertEqual(partner.numpy()[0].tolist(), [2, 1, 4, 3, 6, 5])
     np.testing.assert_allclose(lam.numpy()[0], [0.3, 0.0, 0.3, 0.0, 0.3, 0.0], atol=1.0e-7)
 
 

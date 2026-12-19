@@ -3704,7 +3704,7 @@ class DifferentiableStep:
                 record_tape=False,
             )
         # A velocity limit's two rows have opposite Jacobians, so the solves leave an arbitrary common impulse on both.
-        partner.fill_(-1)
+        partner.zero_()
         for size in solver._size_groups:
             wp.launch(
                 _pair_opposed_velocity_limit_rows,
@@ -10095,7 +10095,7 @@ def _pair_opposed_velocity_limit_rows(
     partner: wp.array2d[int],
 ):
     """Pair each velocity-limit row with the later row of the same articulation whose Jacobian is exactly its
-    negative: the two sides of one limit."""
+    negative, the two sides of one limit; ``partner`` holds the other row plus one, zero for none."""
     idx, row = wp.tid()
     world = art_to_world[group_to_art[idx]]
     if world < 0:
@@ -10116,8 +10116,8 @@ def _pair_opposed_velocity_limit_rows(
                 if J_group[idx, other, d] != -J_group[idx, row, d]:
                     opposed = 0
             if opposed != 0:
-                partner[world, row] = other
-                partner[world, other] = row
+                partner[world, row] = other + 1
+                partner[world, other] = row + 1
                 return
 
 
@@ -10125,7 +10125,7 @@ def _pair_opposed_velocity_limit_rows(
 def _keep_net_velocity_limit_impulses(row_count: wp.array[int], partner: wp.array2d[int], impulses: wp.array2d[float]):
     """Subtract the common part of each opposed pair's impulses, which leaves their net impulse unchanged."""
     world, row = wp.tid()
-    other = partner[world, row]
+    other = partner[world, row] - 1
     if row >= row_count[world] or other <= row:
         return
     shared = wp.max(wp.min(impulses[world, row], impulses[world, other]), 0.0)
