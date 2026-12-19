@@ -552,8 +552,77 @@ def _solve_kernel(free_members: bool):
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(immediate_block_solve)
 
 
+# The sweep's joint-friction update, one warp per world with a block: the rows of a 32-row chunk in order, each
+# residual a fixed-order warp sum.
+_JOINT_FRICTION_PASS = f"""
+#if defined(__CUDA_ARCH__)
+    const int lane = threadIdx.x & 31;
+    const int world = tile * {WARP_WORLDS} + (threadIdx.x >> 5);
+    if (world >= world_count || blk_ng.data[world] == 0) return;
+    const int m = min(row_count.data[world], row_type.shape[1]);
+    const int D = J.shape[2];
+    const size_t jy = (size_t)world * J.shape[1] * D;
+    const int* dofs = world_dof_indices.data + (size_t)world * world_dof_indices.shape[1];
+    const int* types = row_type.data + (size_t)world * row_type.shape[1];
+    float* lam = impulses.data + (size_t)world * impulses.shape[1];
+    for (int first = 0; first < m; first += 32) {{
+        const int mine = first + lane;
+        unsigned pending = __ballot_sync(0xFFFFFFFFu, mine < m && types[mine] == {int(PGS_CONSTRAINT_TYPE_JOINT_FRICTION)});
+        while (pending) {{
+            const int r = first + __ffs(pending) - 1;
+            pending &= pending - 1;
+            const float denom = diag.data[(size_t)world * diag.shape[1] + r];
+            if (denom <= 0.0f) continue;
+            const float* Jr = J.data + jy + (size_t)r * D;
+            float sum = 0.0f;
+            for (int d = lane; d < D; d += 32) {{
+                const int gd = dofs[d];
+                if (gd >= 0) sum += Jr[d] * v_out.data[gd];
+            }}
+            for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+            const float residual = __shfl_sync(0xFFFFFFFFu, sum, 0) + rhs.data[(size_t)world * rhs.shape[1] + r];
+            const float mu = row_mu.data[(size_t)world * row_mu.shape[1] + r];
+            const float old_impulse = lam[r];
+            const float new_impulse = fminf(fmaxf(old_impulse - omega * residual / denom, -mu), mu);
+            const float delta_impulse = new_impulse - old_impulse;
+            __syncwarp();
+            if (lane == 0) lam[r] = new_impulse;
+            if (delta_impulse != 0.0f) {{
+                const float* Yr = Y.data + jy + (size_t)r * D;
+                for (int d = lane; d < D; d += 32) {{
+                    const int gd = dofs[d];
+                    if (gd >= 0) v_out.data[gd] += Yr[d] * delta_impulse;
+                }}
+            }}
+            __syncwarp();
+        }}
+    }}
+#endif
+"""
+
+
+@wp.func_native(_JOINT_FRICTION_PASS)
+def _joint_friction_native(
+    tile: int,
+    world_count: int,
+    blk_ng: wp.array[int],
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    world_dof_indices: wp.array2d[int],
+    rhs: wp.array2d[float],
+    diag: wp.array2d[float],
+    row_mu: wp.array2d[float],
+    J: wp.array3d[float],
+    Y: wp.array3d[float],
+    omega: float,
+    impulses: wp.array2d[float],
+    v_out: wp.array[float],
+): ...
+
+
 @wp.kernel(enable_backward=False)
 def _joint_friction_after_blocks(
+    world_count: int,
     blk_ng: wp.array[int],
     row_count: wp.array[int],
     row_type: wp.array2d[int],
@@ -567,27 +636,12 @@ def _joint_friction_after_blocks(
     impulses: wp.array2d[float],
     v_out: wp.array[float],
 ):
-    """The joint-friction rows of each world with a block, the sweep's update against the velocity the blocks left."""
-    world = wp.tid()
-    if blk_ng[world] == 0:
-        return
-    for r in range(wp.min(row_count[world], row_type.shape[1])):
-        denom = diag[world, r]
-        if row_type[world, r] != PGS_CONSTRAINT_TYPE_JOINT_FRICTION or denom <= 0.0:
-            continue
-        residual = rhs[world, r]
-        for d in range(J.shape[2]):
-            dof = world_dof_indices[world, d]
-            if dof >= 0:
-                residual += J[world, r, d] * v_out[dof]
-        old = impulses[world, r]
-        new = wp.clamp(old - omega * residual / denom, -row_mu[world, r], row_mu[world, r])
-        impulses[world, r] = new
-        if new != old:
-            for d in range(J.shape[2]):
-                dof = world_dof_indices[world, d]
-                if dof >= 0:
-                    v_out[dof] += Y[world, r, d] * (new - old)
+    """The joint-friction rows of each world with a block, against the velocity its blocks left."""
+    tile, _t = wp.tid()
+    _joint_friction_native(
+        tile, world_count, blk_ng, row_count, row_type, world_dof_indices, rhs, diag, row_mu, J, Y, omega, impulses,
+        v_out,
+    )  # fmt: skip
 
 
 class ImmediateBlock:
@@ -723,11 +777,12 @@ class ImmediateBlock:
             device=self.device,
         )  # fmt: skip
         if solver._joint_friction_warp_kernels:
-            wp.launch(
+            wp.launch_tiled(
                 _joint_friction_after_blocks,
-                dim=self.worlds,
-                inputs=[sr.blk_ng, solver._constraint_count, solver._row_type, solver._world_dof_indices, rhs,
-                        solver._diag, solver._row_mu, solver._J_world, solver._Y_world, solver._relaxation],
+                dim=[(self.worlds + WARP_WORLDS - 1) // WARP_WORLDS],
+                inputs=[self.worlds, sr.blk_ng, solver._constraint_count, solver._row_type, solver._world_dof_indices,
+                        rhs, solver._diag, solver._row_mu, solver._J_world, solver._Y_world, solver._relaxation],
                 outputs=[solver._impulses, solver._v_out],
+                block_dim=32 * WARP_WORLDS,
                 device=self.device,
             )  # fmt: skip
