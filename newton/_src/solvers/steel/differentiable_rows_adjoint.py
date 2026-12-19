@@ -178,8 +178,8 @@ def solve_capacity(n: int) -> int:
 
 
 @functools.cache
-def hinv_jt_kernels(capacity: int) -> tuple[wp.Kernel, wp.Kernel]:
-    """Y = H^-1 J^T per (articulation, row) and its adjoint, for articulations of up to ``capacity`` DOFs.
+def hinv_jt_kernel(capacity: int) -> wp.Kernel:
+    """Y = H^-1 J^T per (articulation, row), for articulations of up to ``capacity`` DOFs.
 
     Each thread substitutes in a local vector, in the serial loop order of the articulation's own solve.
     """
@@ -221,68 +221,63 @@ def hinv_jt_kernels(capacity: int) -> tuple[wp.Kernel, wp.Kernel]:
         for i in range(n):
             Y[g, row, i] = x[i]
 
-    def hinv_jt_adjoint_rows(
-        L: wp.array3d[float],
-        Y: wp.array3d[float],
-        Y_bar: wp.array3d[float],
-        group_to_art: wp.array[int],
-        art_to_world: wp.array[int],
-        row_count: wp.array[int],
-        n: int,
-        # outputs
-        U: wp.array3d[float],
-        Wt: wp.array3d[float],
-        Z: wp.array3d[float],
-        J_bar: wp.array3d[float],
-    ):
-        """w = L^-1 Y_bar, u = L^-T w (= J_bar), z = L^T Y (the forward's middle iterate)."""
-        g, row = wp.tid()
-        if row >= row_count[art_to_world[group_to_art[g]]]:
-            return
-        any_nz = int(0)
-        for i in range(n):
-            if Y_bar[g, row, i] != 0.0:
-                any_nz = 1
-        if any_nz == 0:
-            for i in range(n):
-                Wt[g, row, i] = 0.0
-                U[g, row, i] = 0.0
-            return
-        w = vec()
-        for i in range(n):
-            value = Y_bar[g, row, i]
-            for k in range(i):
-                value -= L[g, i, k] * w[k]
-            diag = L[g, i, i]
-            w_i = float(0.0)
-            if diag != 0.0:
-                w_i = value / diag
-            w[i] = w_i
-        u = vec()
-        for i_rev in range(n):
-            i = n - 1 - i_rev
-            value = w[i]
-            for k in range(i + 1, n):
-                value -= L[g, k, i] * u[k]
-            diag = L[g, i, i]
-            u_i = float(0.0)
-            if diag != 0.0:
-                u_i = value / diag
-            u[i] = u_i
-            J_bar[g, row, i] = J_bar[g, row, i] + u_i
-        for i in range(n):
-            Wt[g, row, i] = w[i]
-            U[g, row, i] = u[i]
-            z = float(0.0)
-            for k in range(i, n):
-                z += L[g, k, i] * Y[g, row, k]
-            Z[g, row, i] = z
+    hinv_jt.__name__ = hinv_jt.__qualname__ = f"hinv_jt_{capacity}"
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(hinv_jt)
 
-    kernels = []
-    for fn in (hinv_jt, hinv_jt_adjoint_rows):
-        fn.__name__ = fn.__qualname__ = f"{fn.__name__}_{capacity}"
-        kernels.append(wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(fn))
-    return kernels[0], kernels[1]
+
+@wp.kernel
+def hinv_jt_adjoint_rows(
+    L: wp.array3d[float],
+    Y: wp.array3d[float],
+    Y_bar: wp.array3d[float],
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    row_count: wp.array[int],
+    n: int,
+    # outputs
+    U: wp.array3d[float],
+    Wt: wp.array3d[float],
+    Z: wp.array3d[float],
+    J_bar: wp.array3d[float],
+):
+    """Y = L^-T L^-1 J per row: w = L^-1 Y_bar, u = L^-T w (= J_bar), z = L^T Y (the forward's middle iterate)."""
+    g, row = wp.tid()
+    if row >= row_count[art_to_world[group_to_art[g]]]:
+        return
+    any_nz = int(0)
+    for i in range(n):
+        if Y_bar[g, row, i] != 0.0:
+            any_nz = 1
+    if any_nz == 0:
+        for i in range(n):
+            Wt[g, row, i] = 0.0
+            U[g, row, i] = 0.0
+        return
+    for i in range(n):
+        value = Y_bar[g, row, i]
+        for k in range(i):
+            value -= L[g, i, k] * Wt[g, row, k]
+        diag = L[g, i, i]
+        w = float(0.0)
+        if diag != 0.0:
+            w = value / diag
+        Wt[g, row, i] = w
+    for i_rev in range(n):
+        i = n - 1 - i_rev
+        value = Wt[g, row, i]
+        for k in range(i + 1, n):
+            value -= L[g, k, i] * U[g, row, k]
+        diag = L[g, i, i]
+        u = float(0.0)
+        if diag != 0.0:
+            u = value / diag
+        U[g, row, i] = u
+        J_bar[g, row, i] = J_bar[g, row, i] + u
+    for i in range(n):
+        z = float(0.0)
+        for k in range(i, n):
+            z += L[g, k, i] * Y[g, row, k]
+        Z[g, row, i] = z
 
 
 @wp.kernel

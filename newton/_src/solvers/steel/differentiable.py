@@ -1545,7 +1545,7 @@ class DifferentiableStep:
         def hinv_jt():
             for size in solver._size_groups:
                 wp.launch(
-                    rows_adjoint.hinv_jt_kernels(rows_adjoint.solve_capacity(size))[0],
+                    rows_adjoint.hinv_jt_kernel(rows_adjoint.solve_capacity(size)),
                     dim=(solver._n_arts_by_size[size], rows),
                     inputs=[b.L[size], c.J[size], solver._group_to_art[size], solver._art_to_world, all_rows, size],
                     outputs=[c.Y[size]],
@@ -2076,7 +2076,7 @@ class DifferentiableStep:
 
         def backward():
             wp.launch(
-                rows_adjoint.hinv_jt_kernels(rows_adjoint.solve_capacity(size))[1],
+                rows_adjoint.hinv_jt_adjoint_rows,
                 dim=(Y.shape[0], Y.shape[1]),
                 inputs=[L, Y, Y.grad, group_to_art, art_to_world, row_count, size],
                 outputs=[U, Wt, Z, J.grad],
