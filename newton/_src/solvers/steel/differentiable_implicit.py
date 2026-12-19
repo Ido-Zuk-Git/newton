@@ -147,9 +147,17 @@ def spin_slide_entry(
 
 @wp.func
 def pair_sticks(
-    t0: float, t1: float, w0: float, w1: float, c0: float, c1: float, radius: float, slide_tolerance: float
+    t0: float,
+    t1: float,
+    w0: float,
+    w1: float,
+    c0: float,
+    c1: float,
+    radius: float,
+    slide_tolerance: float,
+    patches: int,
 ) -> bool:
-    """Whether a friction pair's Jacobi trial ``lambda_t - w_t / C_tt`` stays inside its disc, or the pair barely slips.
+    """Whether a friction pair's Jacobi trial ``lambda_t - w_t / C_tt`` stays inside its disc.
 
     The trial, not ``|lambda_t|``, carries the slip of a pair whose load moved after its projection. A zero impulse
     has no slip direction to linearize about and sticks.
@@ -164,8 +172,10 @@ def pair_sticks(
         x1 -= w1 / c1
     if wp.sqrt(x0 * x0 + x1 * x1) < radius * (1.0 - slide_tolerance):
         return True
-    # A pair at its edge that barely slips along its force holds its slip: redundant contacts, such as a capsule's two
-    # ends, can carry a free internal force out to the edge, and the sliding law would tie it to the normal load.
+    if patches != 0:
+        return False
+    # A point-friction pair at its edge that barely slips along its force holds its slip: redundant contacts, such as
+    # a capsule's two ends, can carry a free internal force out to the edge, and sliding would tie it to the load.
     rho = wp.sqrt(t0 * t0 + t1 * t1)
     return -(t0 * w0 + t1 * w1) / rho < slide_tolerance * rho * 0.5 * (c0 + c1)
 
@@ -410,7 +420,7 @@ def pgs_implicit_adjoint(
                 if radius <= 0.0 or load <= 0.0:
                     M[world, i, i] = 1.0
                     M[world, sib, sib] = 1.0
-                elif pair_sticks(t0, t1, w0, w1, C[world, i, i], C[world, sib, sib], radius, slide_tolerance):
+                elif pair_sticks(t0, t1, w0, w1, C[world, i, i], C[world, sib, sib], radius, slide_tolerance, patches):
                     for j in range(m):
                         M[world, i, j] = C[world, i, j]
                         M[world, sib, j] = C[world, sib, j]
@@ -756,7 +766,9 @@ def pgs_implicit_adjoint_tiled(
                 w0 = rhs[world, i] + wp.tile_extract(wp.tile_sum(wp.tile(part0)), 0)
                 w1 = rhs[world, sib] + wp.tile_extract(wp.tile_sum(wp.tile(part1)), 0)
                 if radius > 0.0 and load > 0.0:
-                    if pair_sticks(t0, t1, w0, w1, C[world, i, i], C[world, sib, sib], radius, slide_tolerance):
+                    if pair_sticks(
+                        t0, t1, w0, w1, C[world, i, i], C[world, sib, sib], radius, slide_tolerance, patches
+                    ):
                         reg0 = regularization * C[world, i, i]
                         reg1 = regularization * C[world, sib, sib]
                         for j in range(lane, m, LANES):

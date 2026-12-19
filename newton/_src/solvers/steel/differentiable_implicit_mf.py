@@ -362,6 +362,7 @@ def mf_classify_and_compact(
                         diag_raw[world, sib],
                         radius,
                         slide_tolerance,
+                        patches,
                     ):
                         row_class[world, i] = ROW_STICK
                         row_class[world, sib] = ROW_STICK
@@ -481,6 +482,7 @@ def mf_classify_rows(
                     diag_raw[world, sib],
                     radius,
                     slide_tolerance,
+                    patches,
                 ):
                     cls = ROW_STICK
                 else:
