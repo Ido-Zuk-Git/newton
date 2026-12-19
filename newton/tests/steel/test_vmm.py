@@ -4547,9 +4547,24 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertEqual(vmm_a._vmm_mapped_dense_rows, 32)
             sa_r0, sa_r1, ctrl_a = m_asym.state(), m_asym.state(), m_asym.control()
             sa_v0, sa_v1 = m_asym.state(), m_asym.state()
-            # Nonzero sliding + yaw spin velocity so dense & propagation torsion rows produce nonzero response.
-            sa_r0.joint_qd.fill_(2.5)
-            sa_v0.joint_qd.fill_(2.5)
+            # Press overlapping boxes together while spinning around z so both dense & prop torsion impulses are nonzero.
+            qd_np = np.zeros_like(sa_r0.joint_qd.numpy())
+            # Every articulation has 4 DOFs: self-pairs are (x, ry, rz, z); foot is (x, y, z, rz).
+            # Press along z (-0.5) and spin around rz (+5.0) on all articulations.
+            offset = 0
+            for w_idx in range(256):
+                n_pairs = 3 if w_idx == 0 else 1
+                for _ in range(n_pairs):
+                    qd_np[offset + 0] = 0.5
+                    qd_np[offset + 2] = 5.0
+                    qd_np[offset + 3] = -0.5
+                    offset += 4
+                qd_np[offset + 0] = 0.5
+                qd_np[offset + 2] = -0.5
+                qd_np[offset + 3] = 5.0
+                offset += 4
+            sa_r0.joint_qd = wp.array(qd_np, dtype=wp.float32, device=self.device)
+            sa_v0.joint_qd = wp.array(qd_np, dtype=wp.float32, device=self.device)
             newton.eval_fk(m_asym, sa_r0.joint_q, sa_r0.joint_qd, sa_r0)
             newton.eval_fk(m_asym, sa_v0.joint_q, sa_v0.joint_qd, sa_v0)
             p_asym.collide(sa_r0, c_asym)
@@ -4698,27 +4713,28 @@ class TestSolverSteelVmm(unittest.TestCase):
             finally:
                 vmm.close()
 
-        # Discriminating pre-contact static floor: > 32 static dense rows per world must raise initial mapping above 32
-        # before any step runs.
+        # Discriminating pre-contact static floor: > 32 static dense rows per world (two 10-joint articulations so
+        # _J_world is not aliased) must raise initial mapping above 32 before any step runs.
         tmpl_fl = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(tmpl_fl)
-        prev = -1
-        joints = []
-        for idx in range(20):
-            lk = tmpl_fl.add_link(xform=wp.transform((0.0, 0.0, 0.1 + 0.05 * idx), wp.quat_identity()))
-            j = tmpl_fl.add_joint_revolute(
-                prev,
-                lk,
-                parent_xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()),
-                axis=(0.0, 1.0, 0.0),
-                limit_lower=-0.5,
-                limit_upper=0.5,
-                target_ke=40.0,
-                target_kd=4.0,
-            )
-            joints.append(j)
-            prev = lk
-        tmpl_fl.add_articulation(joints)
+        for art_i in range(2):
+            prev = -1
+            joints = []
+            for idx in range(10):
+                lk = tmpl_fl.add_link(xform=wp.transform((0.8 * art_i, 0.0, 0.1 + 0.05 * idx), wp.quat_identity()))
+                j = tmpl_fl.add_joint_revolute(
+                    prev,
+                    lk,
+                    parent_xform=wp.transform((0.8 * art_i if idx == 0 else 0.0, 0.0, 0.05), wp.quat_identity()),
+                    axis=(0.0, 1.0, 0.0),
+                    limit_lower=-0.5,
+                    limit_upper=0.5,
+                    target_ke=40.0,
+                    target_kd=4.0,
+                )
+                joints.append(j)
+                prev = lk
+            tmpl_fl.add_articulation(joints)
         b_fl = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(b_fl)
         b_fl.replicate(tmpl_fl, copy_count=w_fused, spacing=(2.5, 2.5, 0.0))
