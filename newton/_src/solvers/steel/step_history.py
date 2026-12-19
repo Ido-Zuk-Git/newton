@@ -349,6 +349,8 @@ _SLEEP_FIELDS = (
     "last_body_qd",
     "last_gravity",
     "changed",
+    # Sleeping bodies keep their working wrench too: the step republishes it as the latched one.
+    "parent_wrenches",
     "last_parent_wrenches",
     "last_parent_wrench_history_active",
     "contact_force_history",

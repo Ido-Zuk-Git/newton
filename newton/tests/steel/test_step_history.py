@@ -490,7 +490,14 @@ def test_restore_undoes_resets(test, device):
             history = sim.solver.step_history(sim.pipeline)
             sim.solver.save_step_history(history)
             saved = sim.save_state()
+            sleeping = sim.solver._sleeping
+            asleep = sleeping.body_awake.numpy() == 0 if sleeping is not None else None
             reference = sim.run(6)
+            if sleeping is not None:
+                # Bodies asleep throughout publish their latched wrench, which is exact run to run.
+                asleep &= sleeping.body_awake.numpy() == 0
+                test.assertTrue(asleep.any())
+                latched = sleeping.last_parent_wrenches.numpy()[asleep]
             # An episode reset of one world, a few steps, then a reset of every world.
             for mask in (wp.array(world, dtype=wp.bool, device=device), None):
                 sim.load_state(saved)
@@ -501,6 +508,8 @@ def test_restore_undoes_resets(test, device):
             sim.load_state(saved)
             sim.solver.restore_step_history(history, contacts=sim.contacts)
             test.assertEqual(sim.run(6), reference)
+            if sleeping is not None:
+                np.testing.assert_array_equal(sleeping.last_parent_wrenches.numpy()[asleep], latched)
 
 
 def test_history_reports_saved_buffers(test, device):
