@@ -2313,7 +2313,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       ``enable_joint_velocity_limits`` is set.
     - Experimental dry joint friction: with ``enable_joint_friction=True``,
       :attr:`~newton.Model.joint_friction` of PRISMATIC, REVOLUTE, BALL and D6 DOFs bounds one
-      row per DOF.
+      row per DOF. Joint friction is ignored by default, with a construction warning when a dynamic
+      tree DOF this solver simulates has positive friction; ``enable_joint_friction=False`` ignores it silently.
     - Mimic joints (:meth:`~newton.ModelBuilder.set_joint_mimic`) within one articulation:
       one bilateral row per follower coordinate enforces
       ``q_follower = coeffs[0] + coeffs[1] * q_leader``. The coefficients are read every step.
@@ -2948,7 +2949,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         enable_joint_velocity_limits: bool = False,
         velocity_limit_activation_fraction: float = 0.0,
         velocity_limit_mode: Literal["releasable", "stateless"] = "releasable",
-        enable_joint_friction: bool = False,
+        enable_joint_friction: bool | None = None,
         articulation_constraint_max: int | None = None,
         free_body_constraint_max: int | None = None,
         propagation_constraint_max: int | None = None,
@@ -3184,8 +3185,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 those combinations raise :class:`NotImplementedError`. Enabling it disables the
                 articulation-local, paired factor-coordinate and sparse-diagonal solves and sparse mass
                 factors at construction, even when every coefficient is zero, so enable it only for
-                models that need friction. When ``False``, :attr:`~newton.Model.joint_friction` is
-                ignored.
+                models that need friction. When ``False`` or ``None`` (the default),
+                :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` are
+                ignored; with ``None`` the constructor also warns if a tree PRISMATIC, REVOLUTE, BALL or D6
+                DOF has a positive coefficient, leaving out DOFs that are kinematic at construction and joints
+                another coupled entry simulates. The attribute reads ``False`` for both.
 
                 A positive ``steel:joint_friction_load_coefficient`` at construction (see
                 :meth:`register_custom_attributes`) adds load-proportional friction: each step, a DOF's bound
@@ -4923,6 +4927,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._build_joint_limit_gap(model)
         if enable_joint_limits is None:
             self._warn_ignored_joint_limits(model)
+        if enable_joint_friction is None:
+            self._warn_ignored_joint_friction(model)
         self._build_distance_limit_plan(model)
         self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
@@ -7118,6 +7124,33 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"SolverSteel ignores the finite position limits of {limited} joint DOF(s) because "
                 "enable_joint_limits is not set. Pass enable_joint_limits=True to enforce them, or "
                 "enable_joint_limits=False to ignore them without this warning.",
+                NewtonWarning,
+                stacklevel=3,
+            )
+
+    def _warn_ignored_joint_friction(self, model) -> None:
+        """Warn that the friction of dynamic tree joint DOFs is ignored, if any DOF has a positive coefficient."""
+        if not model.joint_dof_count:
+            return
+        # The DOFs friction rows would serve with enable_joint_friction=True: tree PRISMATIC, REVOLUTE, BALL and D6.
+        supported, _ = self._joint_friction_support(model)
+        dof_joint = np.repeat(np.arange(model.joint_count), np.diff(model.joint_qd_start.numpy()))
+        supported &= model.joint_articulation.numpy()[dof_joint] >= 0
+        if isinstance(model, ModelView):
+            # Another coupled entry or the coupling algorithm simulates these joints.
+            supported &= ~np.isin(dof_joint, model.coupling_disabled_joints.numpy())
+        # Friction cannot move a kinematic DOF, so only DOFs dynamic at construction count.
+        supported &= self._kinematic_dof_mask_host == 0
+        positive = np.zeros(model.joint_dof_count, dtype=bool)
+        for array in (model.joint_friction, self._namespaced_attribute("joint_friction_load_coefficient")):
+            if array is not None:
+                positive |= array.numpy() > 0.0
+        ignored = int(np.count_nonzero(supported & positive))
+        if ignored:
+            warnings.warn(
+                f"SolverSteel ignores the joint friction of {ignored} joint DOF(s) because "
+                "enable_joint_friction is not set. Pass enable_joint_friction=True to enforce it, or "
+                "enable_joint_friction=False to ignore it without this warning.",
                 NewtonWarning,
                 stacklevel=3,
             )
