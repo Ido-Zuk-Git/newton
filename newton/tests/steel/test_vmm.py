@@ -4063,14 +4063,14 @@ class TestSolverSteelVmm(unittest.TestCase):
             )
             tg_ovf = vmm._contact_torsion_group.numpy()[0, :cnt_ovf0]
             self.assertTrue(np.all(tg_ovf < cnt_ovf0), "No live row may link to a rejected spin row")
-            row_ovf = w_ovf.row.numpy()
+            slot_ovf = w_ovf.slot.numpy()
             nm_ovf = w_ovf.next_member.numpy()
             for r_rep in rejected_reps:
                 cur_m = int(r_rep)
                 while cur_m >= 0:
-                    m_row = int(row_ovf[cur_m])
-                    if 0 <= m_row < cnt_ovf0:
-                        self.assertEqual(int(tg_ovf[m_row]), -1, "Rejected member must carry unlinked sentinel -1")
+                    m_slot = int(slot_ovf[cur_m])
+                    if 0 <= m_slot < cnt_ovf0:
+                        self.assertEqual(int(tg_ovf[m_slot]), -1, "Rejected member must carry unlinked sentinel -1")
                     cur_m = int(nm_ovf[cur_m])
 
             # Survives reset() and reset_virtual_memory_peaks().
