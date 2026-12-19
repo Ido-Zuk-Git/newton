@@ -5701,6 +5701,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._closure_ds_compact:
             self._check_ds_compact_support()
         self._differentiable_step = None
+        self._differentiable_rejection = None
         if differentiable:
             validate_differentiable_model(self)
             self._differentiable_step = DifferentiableStep(self, differentiable_options)
@@ -6179,7 +6180,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         torsional and rolling coefficients they enable on the device and raises :class:`ValueError` for a mode outside
         :class:`~newton.ShapeFrictionMode` or an invalid coefficient, as construction does; a captured one skips
         this check. With ``differentiable=True``, an eager shape notification first repeats the differentiable step's
-        construction checks and raises :class:`ValueError` before applying anything; a captured one skips them. With
+        construction checks and raises :class:`ValueError` before applying anything, and :meth:`step` raises the same
+        error until a later eager shape notification passes them; a captured one skips them. With
         loop-closing REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
         DOF inputs and axes on the host to warn about the ones a closure ignores. When any DOF carries no
         Steel spring, an eager joint DOF or DOF force notification also reads
@@ -6210,8 +6212,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         capturing = self.model.device.is_capturing
         if self._differentiable_step is not None and flags & ModelFlags.SHAPE_PROPERTIES and not capturing:
-            # Friction modes can enable rows the differentiable step rejects.
-            validate_differentiable_model(self)
+            # Friction modes can enable rows the differentiable step rejects; stepping raises until a notification passes.
+            self._differentiable_rejection = None
+            try:
+                validate_differentiable_model(self)
+            except ValueError as error:
+                self._differentiable_rejection = str(error)
+                raise
         recount_coupling = bool(self._symmetric_momentum and flags & coupling_inputs and not capturing)
         if recount_coupling:
             # Before anything reads a replaced array.
@@ -12949,6 +12956,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"{self._max_contacts_alloc}. Set model.rigid_contact_max before constructing the solver."
             )
         if self._differentiable_step is not None:
+            if self._differentiable_rejection is not None:
+                raise ValueError(self._differentiable_rejection)
             return self._differentiable_step.step(state_in, state_out, control, contacts, dt, observables)
         return self._default_step(state_in, state_out, control, contacts, dt, observables)
 

@@ -325,8 +325,12 @@ def test_rejects_wrong_gradient_configs_on_long_chains(test, device):
         long.shape_material_friction_mode.assign(rolling)
         with test.assertRaisesRegex(ValueError, "no free-body rolling friction"):
             solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        state_in, state_out = long.state(requires_grad=True), long.state(requires_grad=True)
+        with test.assertRaisesRegex(ValueError, "no free-body rolling friction"):
+            solver.step(state_in, state_out, long.control(), None, _DT)
         long.shape_material_friction_mode.assign(modes)
         solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        solver.step(state_in, state_out, long.control(), None, _DT)
         with test.assertRaisesRegex(ValueError, "no contact torsion or free-body angular friction"):
             Steel(
                 long,
