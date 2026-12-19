@@ -2900,9 +2900,11 @@ def mf_forward_residual_gs_sweep(
         if kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
             parent = row_parent[world, i]
             if i == pair_first_row(kind, parent) and i + 1 < m:
-                if ellipsoid != 0 and ellipsoid_partner[world, i] != -1:
-                    # A coupled patch: the lower anchor solves both anchors' rows on the patch ellipsoid.
+                first = -1
+                if ellipsoid != 0:
                     first = ellipsoid_partner[world, i]
+                if first != -1:
+                    # A coupled patch: the lower anchor solves both anchors' rows on the patch ellipsoid.
                     if first >= 0:
                         rows = wp.vec4i(i, i + 1, first, first + 1)
                         r = wp.vec4(0.0)
