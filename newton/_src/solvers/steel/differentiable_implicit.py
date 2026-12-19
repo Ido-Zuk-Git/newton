@@ -149,7 +149,7 @@ def spin_slide_entry(
 def pair_sticks(
     t0: float, t1: float, w0: float, w1: float, c0: float, c1: float, radius: float, slide_tolerance: float
 ) -> bool:
-    """Whether a friction pair's Jacobi trial ``lambda_t - w_t / C_tt`` stays inside its disc.
+    """Whether a friction pair's Jacobi trial ``lambda_t - w_t / C_tt`` stays inside its disc, or the pair barely slips.
 
     The trial, not ``|lambda_t|``, carries the slip of a pair whose load moved after its projection. A zero impulse
     has no slip direction to linearize about and sticks.
@@ -162,7 +162,12 @@ def pair_sticks(
         x0 -= w0 / c0
     if c1 > 0.0:
         x1 -= w1 / c1
-    return wp.sqrt(x0 * x0 + x1 * x1) < radius * (1.0 - slide_tolerance)
+    if wp.sqrt(x0 * x0 + x1 * x1) < radius * (1.0 - slide_tolerance):
+        return True
+    # A pair at its edge that barely slips along its force holds its slip: redundant contacts, such as a capsule's two
+    # ends, can carry a free internal force out to the edge, and the sliding law would tie it to the normal load.
+    rho = wp.sqrt(t0 * t0 + t1 * t1)
+    return -(t0 * w0 + t1 * w1) / rho < slide_tolerance * rho * 0.5 * (c0 + c1)
 
 
 @wp.func
