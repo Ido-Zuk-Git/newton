@@ -44,7 +44,6 @@ from .differentiable_implicit import (
     cholesky_adjoint_scatter,
     pgs_implicit_adjoint,
 )
-from .differentiable_implicit_mf import opposed_row_overlap
 from .friction import contact_tangent_basis
 from .friction_patches import (
     FrictionPatches,
@@ -3525,8 +3524,9 @@ class DifferentiableStep:
                 wp.zeros((worlds, rows), dtype=wp.float32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
                 wp.zeros(dofs, dtype=wp.float32, device=device),
+                wp.zeros((worlds, rows), dtype=wp.int32, device=device),
             )
-        v_partial, w, limit_rows, solved_qd = self._velocity_limit_scratch
+        v_partial, w, limit_rows, solved_qd, partner = self._velocity_limit_scratch
         kind = int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
         wp.launch(
             _zero_rows_of_kind,
@@ -3694,12 +3694,31 @@ class DifferentiableStep:
                     device=device,
                     record_tape=False,
                 )
-            return
+        else:
+            wp.launch(
+                _solve_velocity_limit_impulses,
+                dim=worlds,
+                inputs=[c.row_count, c.row_type, c.C, w],
+                outputs=[limit_rows, lam],
+                device=device,
+                record_tape=False,
+            )
+        # A velocity limit's two rows have opposite Jacobians, so the solves leave an arbitrary common impulse on both.
+        partner.fill_(-1)
+        for size in solver._size_groups:
+            wp.launch(
+                _pair_opposed_velocity_limit_rows,
+                dim=(solver._n_arts_by_size[size], rows),
+                inputs=[solver._group_to_art[size], solver._art_to_world, size, c.row_count, c.row_type, c.J[size]],
+                outputs=[partner],
+                device=device,
+                record_tape=False,
+            )
         wp.launch(
-            _solve_velocity_limit_impulses,
-            dim=worlds,
-            inputs=[c.row_count, c.row_type, c.C, w],
-            outputs=[limit_rows, lam],
+            _keep_net_velocity_limit_impulses,
+            dim=(worlds, rows),
+            inputs=[c.row_count, partner],
+            outputs=[lam],
             device=device,
             record_tape=False,
         )
@@ -9973,8 +9992,7 @@ def _solve_velocity_limit_impulses(
     """Projected Gauss-Seidel on the velocity-limit block ``C_ll lambda_l = change``; the impulses only push.
 
     Sweeps visit the world's velocity-limit rows only and stop once no impulse moves its row's velocity by more
-    than 1e-7 of the largest change, or after 256 sweeps. The two opposed rows of one velocity box keep only
-    their net impulse.
+    than 1e-7 of the largest change, or after 256 sweeps.
     """
     world = wp.tid()
     m = row_count[world]
@@ -10002,16 +10020,6 @@ def _solve_velocity_limit_impulses(
             impulses[world, i] = updated
         if moved <= tolerance:
             break
-    # Opposed rows span one direction, so the block is singular there and the sweeps leave an arbitrary offset.
-    for a in range(n):
-        i = limit_rows[world, a]
-        for e in range(a + 1, n):
-            j = limit_rows[world, e]
-            ratio, shared = opposed_row_overlap(
-                C[world, i, i], C[world, j, j], C[world, i, j], impulses[world, i], impulses[world, j]
-            )
-            impulses[world, i] -= shared
-            impulses[world, j] -= shared / ratio
 
 
 @wp.kernel(enable_backward=False)
@@ -10074,6 +10082,55 @@ def _velocity_limit_row_change_ordered(
         for d in range(n_dofs):
             value += J_group[idx, row, d] * (forward_qd[start + d] - partial_qd[start + d])
     change[world, row] = change[world, row] + value
+
+
+@wp.kernel(enable_backward=False)
+def _pair_opposed_velocity_limit_rows(
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    n_dofs: int,
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    J_group: wp.array3d[float],
+    partner: wp.array2d[int],
+):
+    """Pair each velocity-limit row with the later row of the same articulation whose Jacobian is exactly its
+    negative: the two sides of one limit."""
+    idx, row = wp.tid()
+    world = art_to_world[group_to_art[idx]]
+    if world < 0:
+        return
+    m = row_count[world]
+    if row >= m or row_type[world, row] != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+        return
+    nonzero = int(0)
+    for d in range(n_dofs):
+        if J_group[idx, row, d] != 0.0:
+            nonzero = 1
+    if nonzero == 0:
+        return
+    for other in range(row + 1, m):
+        if row_type[world, other] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+            opposed = int(1)
+            for d in range(n_dofs):
+                if J_group[idx, other, d] != -J_group[idx, row, d]:
+                    opposed = 0
+            if opposed != 0:
+                partner[world, row] = other
+                partner[world, other] = row
+                return
+
+
+@wp.kernel(enable_backward=False)
+def _keep_net_velocity_limit_impulses(row_count: wp.array[int], partner: wp.array2d[int], impulses: wp.array2d[float]):
+    """Subtract the common part of each opposed pair's impulses, which leaves their net impulse unchanged."""
+    world, row = wp.tid()
+    other = partner[world, row]
+    if row >= row_count[world] or other <= row:
+        return
+    shared = wp.max(wp.min(impulses[world, row], impulses[world, other]), 0.0)
+    impulses[world, row] = impulses[world, row] - shared
+    impulses[world, other] = impulses[world, other] - shared
 
 
 def _crba_gathers(body: np.ndarray, dofs: np.ndarray, art_dof_start: np.ndarray, body_count: int, device):

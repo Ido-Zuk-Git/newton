@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel import differentiable
 from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT, PGS_CONSTRAINT_TYPE_MIMIC
 from newton.solvers import steel
 from newton.tests.steel.test_differentiable import (
@@ -278,6 +279,40 @@ def test_production_angular_speed_limit_with_damping(test, device):
     )
 
 
+def test_velocity_limit_pairs_keep_net_impulse(test, device):
+    """Only the two sides of one limit (exactly opposite Jacobians) share their common impulse away.
+
+    Rows 0-3 limit DOF 0 and DOF 1 of one articulation; rows 4-5 limit DOF 0 of another articulation in the world.
+    """
+    kind = PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+    J = np.zeros((2, 6, 2), np.float32)
+    J[0, 0, 0], J[0, 1, 0], J[0, 2, 1], J[0, 3, 1] = 1.0, -1.0, 1.0, -1.0
+    J[1, 4, 0], J[1, 5, 0] = -1.0, 1.0
+    impulses = np.array([[0.5, 0.2, 0.3, 0.0, 0.4, 0.1]], np.float32)
+    row_count = wp.array([6], dtype=int, device=device)
+    row_type = wp.array(np.full((1, 6), kind, np.int32), dtype=int, device=device)
+    partner = wp.full((1, 6), -1, dtype=int, device=device)
+    lam = wp.array(impulses, dtype=float, device=device)
+    group_to_art = wp.array([0, 1], dtype=int, device=device)
+    art_to_world = wp.array([0, 0], dtype=int, device=device)
+    wp.launch(
+        differentiable._pair_opposed_velocity_limit_rows,
+        dim=(2, 6),
+        inputs=[group_to_art, art_to_world, 2, row_count, row_type, wp.array(J, dtype=float, device=device)],
+        outputs=[partner],
+        device=device,
+    )
+    wp.launch(
+        differentiable._keep_net_velocity_limit_impulses,
+        dim=(1, 6),
+        inputs=[row_count, partner],
+        outputs=[lam],
+        device=device,
+    )
+    test.assertEqual(partner.numpy()[0].tolist(), [1, 0, 3, 2, 5, 4])
+    np.testing.assert_allclose(lam.numpy()[0], [0.3, 0.0, 0.3, 0.0, 0.3, 0.0], atol=1.0e-7)
+
+
 def test_residual_guard_flags_velocity_limit_history(test, device):
     """Stateless coupled velocity limits leave impulses inside their limits: flagged as history, releasable not."""
     history = steel.DifferentiableDiagnostics.VELOCITY_LIMIT_HISTORY
@@ -369,6 +404,7 @@ for _device in get_test_devices():
         test_rigid_velocity_limits_under_implicit_adjoints,
         test_velocity_prescale_gradient_follows_the_limiting_dof,
         test_production_angular_speed_limit_with_damping,
+        test_velocity_limit_pairs_keep_net_impulse,
         test_residual_guard_flags_velocity_limit_history,
         test_mimic_joints_under_every_adjoint,
         test_mimic_rows_hold_the_relation,

@@ -2647,16 +2647,6 @@ def mf_collect_vlim_rows(
     unsupported_flag[world] = 0
 
 
-@wp.func
-def opposed_row_overlap(c_ii: float, c_jj: float, c_ij: float, lam_i: float, lam_j: float):
-    """(k, t) for rows with ``J_j = -k J_i``: subtracting ``t`` from ``lam_i`` and ``t / k`` from ``lam_j`` keeps their
-    net impulse and zeroes the smaller; t is 0 for rows that are not opposed."""
-    if c_ij >= 0.0 or c_ii <= 0.0 or c_jj <= 0.0 or c_ij * c_ij < (1.0 - 1.0e-6) * c_ii * c_jj:
-        return 1.0, 0.0
-    ratio = wp.sqrt(c_jj / c_ii)
-    return ratio, wp.max(wp.min(lam_i, ratio * lam_j), 0.0)
-
-
 @wp.kernel
 def mf_solve_vlim_compact(
     active_count: wp.array[int],
@@ -2688,16 +2678,6 @@ def mf_solve_vlim_compact(
             impulses[world, i] = updated
         if moved <= tolerance:
             break
-    # The two opposed rows of one velocity box keep only their net impulse.
-    for a in range(n):
-        i = active_rows[world, a]
-        for b in range(a + 1, n):
-            j = active_rows[world, b]
-            ratio, shared = opposed_row_overlap(
-                C_small[world, a, a], C_small[world, b, b], C_small[world, a, b], impulses[world, i], impulses[world, j]
-            )
-            impulses[world, i] -= shared
-            impulses[world, j] -= shared / ratio
 
 
 @wp.kernel
