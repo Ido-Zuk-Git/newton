@@ -1423,7 +1423,7 @@ class DeviceTorsionPreparation:
                 )
 
         hard_max = s._articulation_constraint_max
-        if s._vmm_dense_enabled:
+        if getattr(s, "_vmm_dense_enabled", False):
             row_limit = s._vmm_mapped_dense_rows
             is_capturing = wp.get_stream(device).is_capturing
             eager_grow = (not is_capturing) and (s._virtual_memory_growth in ("auto", "sync"))
