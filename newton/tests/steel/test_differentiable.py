@@ -2799,7 +2799,7 @@ def _patch_box_loss(model, options, force, weights, *, settle=20, steps=4, tape=
     A fresh solver repeats the same settling steps, so every evaluation starts from the same patch history.
     """
     solver = newton.solvers.SolverSteel(model, **options)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * model.body_count)
     states = [model.state(requires_grad=True) for _ in range(settle + steps + 1)]
     newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
     settling, control = model.control(), model.control()
@@ -2914,6 +2914,44 @@ def test_friction_patch_ellipsoid_forward_residual(test, device):
         with test.subTest(forward_residual_policy=policy):
             test.assertEqual(int(diagnostics.flags.numpy()[0]) & steel.DifferentiableDiagnostics.FORWARD_UNCONVERGED, 0)
             test.assertLess(float(diagnostics.forward_residual.numpy()[0]), 1.0e-4)
+
+
+def test_friction_patch_island_refinement_matches_compact(test, device):
+    """Refined implicit gradients of a world solved by islands match a world small enough for the compact solve."""
+
+    def gradient(count, surface):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, restitution=0.0)
+        builder.add_ground_plane(cfg=cfg)
+        for k in range(count):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.6 * k, 0.0, 0.0495), wp.quat_rpy(0.0, 0.0, 0.3)))
+            builder.add_shape_box(body, hx=0.15, hy=0.08, hz=0.05, cfg=cfg)
+        model = builder.finalize(device=device, requires_grad=True)
+        model.rigid_contact_max = 64 * count
+        options = {
+            **_ELLIPSOID_OPTIONS,
+            "friction_patch_limit_surface": surface,
+            "iterations": 64,
+            "differentiable": True,
+            "differentiable_options": steel.DifferentiableOptions(
+                implicit_regularization=1.0e-2, implicit_refinement=2
+            ),
+        }
+        force = np.tile(np.array([32.0, 8.0, 0.0, 0.0, 0.0, 2.4], np.float32), count)
+        weights = (np.zeros(model.joint_coord_count), np.tile([0.3, -0.2, 0.1, 0.5, -0.4, 0.2], count))
+        tape = wp.Tape()
+        _, final, control, solver = _patch_box_loss(model, options, force, weights, tape=tape)
+        tape.backward(grads={final.joint_qd: wp.array(weights[1].astype(np.float32), dtype=float, device=device)})
+        active = int(solver._differentiable_step._mf_implicit_scratch["active_count"].numpy()[0])
+        return control.joint_f.grad.numpy().reshape(count, 6), active
+
+    for surface in ("anchors", "ellipsoid"):
+        compact, compact_active = gradient(1, surface)
+        islands, island_active = gradient(24, surface)
+        with test.subTest(friction_patch_limit_surface=surface):
+            test.assertLessEqual(compact_active, 128)
+            test.assertGreater(island_active, 128)
+            np.testing.assert_allclose(islands, np.broadcast_to(compact, islands.shape), rtol=0.0, atol=1.5e-6)
 
 
 # Every option a production Steel profile sets, so each is either accepted here or listed as rejected.
@@ -3760,6 +3798,7 @@ for _device in get_test_devices():
             test_friction_patch_ellipsoid_matches_default,
             test_friction_patch_ellipsoid_gradient_matches_finite_difference,
             test_friction_patch_ellipsoid_forward_residual,
+            test_friction_patch_island_refinement_matches_compact,
             test_production_profile_matches_default,
             test_production_profile_gradient_matches_finite_difference,
             test_rigid_velocity_limits_match_default,

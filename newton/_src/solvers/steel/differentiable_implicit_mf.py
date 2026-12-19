@@ -3802,7 +3802,8 @@ def _apply_damping_transposed_island(
             rho = wp.sqrt(t0 * t0 + t1 * t1)
             p0 = -t1 / rho
             p1 = t0 / rho
-            s = regularization * diag_raw[world, i] * r_small[world, a + 1]
+            # The pair's damping, as the classifier assembles it into its tangent row.
+            s = regularization * 0.5 * (diag_raw[world, i] + diag_raw[world, i + 1]) * r_small[world, a + 1]
             r_small[world, a] = s * p0
             r_small[world, a + 1] = s * p1
         elif cls == ROW_SPIN_SLIDE:
