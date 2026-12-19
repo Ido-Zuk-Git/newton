@@ -4248,7 +4248,12 @@ class TestSolverSteelVmm(unittest.TestCase):
                 )
                 j1 = builder.add_joint_revolute(l0, l1, axis=(0.0, 1.0, 0.0))
                 j2 = builder.add_joint_revolute(l1, l2, axis=(0.0, 0.0, 1.0))
-                j3 = builder.add_joint_prismatic(l2, l3, axis=(0.0, 0.0, 1.0))
+                j3 = builder.add_joint_prismatic(
+                    l2,
+                    l3,
+                    parent_xform=wp.transform((0.0, 0.0, 0.11), wp.quat_identity()),
+                    axis=(0.0, 0.0, 1.0),
+                )
                 builder.add_articulation([j0, j1, j2, j3])
             # Articulation B (4-DOF foot on ground plane -> inter-body propagation contact).
             fx = -0.45
@@ -4556,6 +4561,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 n_pairs = 3 if w_idx == 0 else 1
                 for _ in range(n_pairs):
                     qd_np[offset + 0] = 0.5
+                    qd_np[offset + 1] = 2.0
                     qd_np[offset + 2] = 5.0
                     qd_np[offset + 3] = -0.5
                     offset += 4
@@ -4563,6 +4569,9 @@ class TestSolverSteelVmm(unittest.TestCase):
                 qd_np[offset + 2] = -0.5
                 qd_np[offset + 3] = 5.0
                 offset += 4
+                # Free rigid box adds 6 joint_qd DOFs per world (linear + angular).
+                qd_np[offset + 5] = 5.0
+                offset += 6
             sa_r0.joint_qd = wp.array(qd_np, dtype=wp.float32, device=self.device)
             sa_v0.joint_qd = wp.array(qd_np, dtype=wp.float32, device=self.device)
             newton.eval_fk(m_asym, sa_r0.joint_q, sa_r0.joint_qd, sa_r0)
