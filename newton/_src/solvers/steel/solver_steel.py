@@ -165,6 +165,7 @@ from .kernels import (
     accumulate_sparse_diagonal_response_diag,
     accumulate_torsion_wrenches_from_impulses,
     add_torsion_couples_to_contact_f,
+    advance_propagation_connect_counter,
     advance_world_contact_counters,
     allocate_connect_slots,
     allocate_joint_velocity_limit_slots,
@@ -197,6 +198,7 @@ from .kernels import (
     clear_local_solve_diag,
     clear_propagation_rows,
     collect_propagation_connect_units,
+    collect_propagation_connect_units_ordered,
     collect_propagation_units,
     collect_propagation_units_ordered,
     collect_same_articulation_propagation_rows,
@@ -306,6 +308,7 @@ from .kernels import (
     refresh_propagation_tree_body_qd_for_size,
     remove_free_root_transport_from_qdd,
     reserve_propagation_connect_rows,
+    reserve_propagation_connect_rows_ordered,
     reserve_world_row_slots,
     reserve_world_row_slots_serial,
     reset_row_warmstart,
@@ -2311,7 +2314,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       ``enable_joint_velocity_limits`` is set.
     - Experimental dry joint friction: with ``enable_joint_friction=True``,
       :attr:`~newton.Model.joint_friction` of PRISMATIC, REVOLUTE, BALL and D6 DOFs bounds one
-      row per DOF.
+      row per DOF. Joint friction is ignored by default, with a construction warning when a dynamic
+      tree DOF this solver simulates has positive friction; ``enable_joint_friction=False`` ignores it silently.
     - Mimic joints (:meth:`~newton.ModelBuilder.set_joint_mimic`) within one articulation:
       one bilateral row per follower coordinate enforces
       ``q_follower = coeffs[0] + coeffs[1] * q_leader``. The coefficients are read every step.
@@ -2946,7 +2950,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         enable_joint_velocity_limits: bool = False,
         velocity_limit_activation_fraction: float = 0.0,
         velocity_limit_mode: Literal["releasable", "stateless"] = "releasable",
-        enable_joint_friction: bool = False,
+        enable_joint_friction: bool | None = None,
         articulation_constraint_max: int | None = None,
         free_body_constraint_max: int | None = None,
         propagation_constraint_max: int | None = None,
@@ -3182,8 +3186,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 those combinations raise :class:`NotImplementedError`. Enabling it disables the
                 articulation-local, paired factor-coordinate and sparse-diagonal solves and sparse mass
                 factors at construction, even when every coefficient is zero, so enable it only for
-                models that need friction. When ``False``, :attr:`~newton.Model.joint_friction` is
-                ignored.
+                models that need friction. When ``False`` or ``None`` (the default),
+                :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` are
+                ignored; with ``None`` the constructor also warns if a tree PRISMATIC, REVOLUTE, BALL or D6
+                DOF has a positive coefficient, leaving out DOFs that are kinematic at construction and joints
+                another coupled entry simulates. The attribute reads ``False`` for both.
 
                 A positive ``steel:joint_friction_load_coefficient`` at construction (see
                 :meth:`register_custom_attributes`) adds load-proportional friction: each step, a DOF's bound
@@ -4930,6 +4937,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._build_joint_limit_gap(model)
         if enable_joint_limits is None:
             self._warn_ignored_joint_limits(model)
+        if enable_joint_friction is None:
+            self._warn_ignored_joint_friction(model)
         self._build_distance_limit_plan(model)
         self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
@@ -7129,6 +7138,33 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stacklevel=3,
             )
 
+    def _warn_ignored_joint_friction(self, model) -> None:
+        """Warn that the friction of dynamic tree joint DOFs is ignored, if any DOF has a positive coefficient."""
+        if not model.joint_dof_count:
+            return
+        # The DOFs friction rows would serve with enable_joint_friction=True: tree PRISMATIC, REVOLUTE, BALL and D6.
+        supported, _ = self._joint_friction_support(model)
+        dof_joint = np.repeat(np.arange(model.joint_count), np.diff(model.joint_qd_start.numpy()))
+        supported &= model.joint_articulation.numpy()[dof_joint] >= 0
+        if isinstance(model, ModelView):
+            # Another coupled entry or the coupling algorithm simulates these joints.
+            supported &= ~np.isin(dof_joint, model.coupling_disabled_joints.numpy())
+        # Friction cannot move a kinematic DOF, so only DOFs dynamic at construction count.
+        supported &= self._kinematic_dof_mask_host == 0
+        positive = np.zeros(model.joint_dof_count, dtype=bool)
+        for array in (model.joint_friction, self._namespaced_attribute("joint_friction_load_coefficient")):
+            if array is not None:
+                positive |= array.numpy() > 0.0
+        ignored = int(np.count_nonzero(supported & positive))
+        if ignored:
+            warnings.warn(
+                f"SolverSteel ignores the joint friction of {ignored} joint DOF(s) because "
+                "enable_joint_friction is not set. Pass enable_joint_friction=True to enforce it, or "
+                "enable_joint_friction=False to ignore it without this warning.",
+                NewtonWarning,
+                stacklevel=3,
+            )
+
     def _warn_persistent_row_capacity(self, model) -> None:
         """Warn once at construction if every step is certain to exceed ``articulation_constraint_max``."""
         limit_rows, friction_rows = self._persistent_dense_rows_per_world(model)
@@ -7958,6 +7994,31 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_slot = wp.full((n,), -1, dtype=wp.int32, device=device)
         self._connect_rows_np = np.asarray(rows_l, dtype=np.int32)
         self._connect_rows = wp.array(self._connect_rows_np, dtype=wp.int32, device=device)
+        # A stable grouping preserves closure order even when the worlds are interleaved.
+        self._connect_ordered_ready = False
+        if self._ordered_rows and self._articulated_contact_response == "propagation":
+            # The model plan solves a global (world -1) articulation in world 0, so its closures join world 0's
+            # group in closure order. Every closure then has a world in range; fail loudly rather than fall back.
+            worlds = articulation_world[art_np]
+            if not np.all((worlds >= 0) & (worlds < self._world_count)):
+                raise RuntimeError(
+                    f"SolverSteel: loop closures map to worlds {np.unique(worlds).tolist()} outside "
+                    f"[0, {self._world_count}); deterministic=RUN_TO_RUN cannot order their propagation rows."
+                )
+            members = np.argsort(worlds, kind="stable").astype(np.int32)
+            starts = np.searchsorted(worlds[members], np.arange(self._world_count + 1)).astype(np.int32)
+            # Subtract the first row of each world from its closures' exclusive prefix sums.
+            prefix = np.empty(n + 1, dtype=np.int64)
+            prefix[0] = 0
+            np.cumsum(self._connect_rows_np[members], out=prefix[1:])
+            world_rows = prefix[starts]
+            offsets = np.empty(n, dtype=np.int32)
+            offsets[members] = prefix[:-1] - world_rows[worlds[members]]
+            self._connect_row_offset = wp.array(offsets, dtype=wp.int32, device=device)
+            self._world_connects = wp.array(members, dtype=wp.int32, device=device)
+            self._world_connect_start = wp.array(starts, dtype=wp.int32, device=device)
+            self._world_connect_rows = wp.array(np.diff(world_rows).astype(np.int32), dtype=wp.int32, device=device)
+            self._connect_ordered_ready = True
         # Three point rows, then the two hinge rows of a REVOLUTE closure or the three rotation rows of a FIXED one.
         self._connect_row_inv_norm = wp.zeros((n, 6), dtype=float, device=device)
         # World direction of each row, written by the row builder, for the force report.
@@ -19187,7 +19248,31 @@ class SolverSteel(SolverBase, CouplingInterface):
     ):
         """Fill the propagation rows of the allocated contacts and count them per world."""
         model = self.model
-        if self._connect_count:
+        ordered_connects = self._ordered_rows and self._connect_count and self._connect_ordered_ready
+        if ordered_connects:
+            # Closure rows at fixed offsets in closure order: the atomic counter below hands them out in thread order.
+            wp.launch(
+                reserve_propagation_connect_rows_ordered,
+                dim=self._connect_count,
+                inputs=[
+                    self._connect_world,
+                    self._connect_rows,
+                    self._connect_row_offset,
+                    self._max_contacts_alloc,
+                    self._propagation_max_constraints,
+                    self._propagation_slot_counter,
+                ],
+                outputs=[self._contact_slot],
+                device=model.device,
+            )
+            wp.launch(
+                advance_propagation_connect_counter,
+                dim=self._world_count,
+                inputs=[self._world_connect_rows],
+                outputs=[self._propagation_slot_counter],
+                device=model.device,
+            )
+        elif self._connect_count:
             wp.launch(
                 reserve_propagation_connect_rows,
                 dim=self._connect_count,
@@ -19244,7 +19329,34 @@ class SolverSteel(SolverBase, CouplingInterface):
                     ],
                     device=model.device,
                 )
-            if self._connect_count:
+            if ordered_connects:
+                wp.launch(
+                    collect_propagation_connect_units_ordered,
+                    dim=self._world_count,
+                    inputs=[
+                        self._world_connect_start,
+                        self._world_connects,
+                        self._connect_body_p,
+                        self._connect_body_c,
+                        self._connect_rows,
+                        self._connect_parent_prescribed,
+                        self._body_to_articulation,
+                        self._articulation_response_dof_count,
+                        self._body_prescribed,
+                        self._max_contacts_alloc,
+                        self._propagation_unit_max,
+                        self._contact_slot,
+                    ],
+                    outputs=[
+                        self._color_world_unit_cursor,
+                        self._color_unit_contact,
+                        self._color_unit_body_a,
+                        self._color_unit_body_b,
+                        self._color_unit_len,
+                    ],
+                    device=model.device,
+                )
+            elif self._connect_count:
                 wp.launch(
                     collect_propagation_connect_units,
                     dim=self._connect_count,

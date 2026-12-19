@@ -33,6 +33,7 @@ from newton._src.solvers.steel.solver_steel import _get_joint_limit_warp_kernel,
 from newton.solvers import SolverBase, SolverSteel
 from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.steel._fixtures import (
+    IGNORED_JOINT_FRICTION_WARNING,
     IGNORED_JOINT_LIMITS_WARNING,
     _build_four_bar,
     _trajectory,
@@ -420,6 +421,109 @@ def test_ignored_limits_warning_counts_only_simulated_dynamic_dofs(test, device)
     root_view = solver.view("root")
     test.assertFalse(bool(root_view.joint_enabled.numpy()[hinge]))
     np.testing.assert_array_equal(root_view.coupling_disabled_joints.numpy(), [hinge])
+
+
+def _ignored_friction_warnings(**options) -> tuple[list[warnings.WarningMessage], object]:
+    """Construct ``SolverSteel(**options)`` and return its ignored-joint-friction warnings and the solver."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver = SolverSteel(**options)
+    return [w for w in caught if IGNORED_JOINT_FRICTION_WARNING in str(w.message)], solver
+
+
+def test_disabled_joint_friction_warns_at_construction(test, device):
+    """Warn once per default construction, counting each tree DOF with positive friction; explicit options are silent."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(builder)
+    parent, joints = -1, []
+    for kind, friction in (("revolute", 0.5), ("revolute", 0.0), ("prismatic", 0.1)):
+        link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+        add = builder.add_joint_revolute if kind == "revolute" else builder.add_joint_prismatic
+        joints.append(add(parent, link, axis=newton.Axis.Z, friction=friction))
+        parent = link
+    link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+    joints.append(
+        builder.add_joint_d6(
+            parent,
+            link,
+            angular_axes=[
+                newton.ModelBuilder.JointDofConfig(axis=newton.Axis.X, friction=0.3),
+                newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Y),
+            ],
+        )
+    )
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    test.assertEqual(model.joint_dof_count, 5)
+
+    ignored, solver = _ignored_friction_warnings(model=model, enable_joint_limits=False)
+    test.assertEqual(len(ignored), 1, [str(w.message) for w in ignored])
+    test.assertIs(ignored[0].category, newton.NewtonWarning)
+    test.assertIn("of 3 joint DOF(s)", str(ignored[0].message))
+    test.assertIn("enable_joint_friction=True", str(ignored[0].message))
+    test.assertIn("enable_joint_friction=False", str(ignored[0].message))
+    test.assertEqual(ignored[0].filename, __file__)
+    test.assertIs(solver.enable_joint_friction, False)
+
+    # Friction rows require CUDA, so enable_joint_friction=True is checked only there.
+    for enabled in (False, True) if device.is_cuda else (False,):
+        with test.subTest(enable_joint_friction=enabled):
+            ignored, solver = _ignored_friction_warnings(
+                model=model, enable_joint_limits=False, enable_joint_friction=enabled
+            )
+            test.assertFalse(ignored)
+            test.assertIs(solver.enable_joint_friction, enabled)
+
+    # A load coefficient alone is ignored friction too.
+    model.joint_friction.zero_()
+    model.steel.joint_friction_load_coefficient.fill_(0.2)
+    ignored, _ = _ignored_friction_warnings(model=model, enable_joint_limits=False)
+    test.assertEqual(len(ignored), 1)
+    test.assertIn("of 5 joint DOF(s)", str(ignored[0].message))
+
+    # The builder's default joint friction is zero, so a model that never sets it is silent.
+    ignored, _ = _ignored_friction_warnings(model=_build_default_limit_chain(device, 3), enable_joint_limits=False)
+    test.assertFalse(ignored)
+
+
+def test_ignored_friction_warning_counts_only_simulated_dynamic_dofs(test, device):
+    """Leave kinematic DOFs and joints another coupled entry simulates out of the ignored-friction warning."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    builder.add_shape_box(root, hx=0.1, hy=0.1, hz=0.1)
+    builder.add_shape_box(child, hx=0.1, hy=0.1, hz=0.1)
+    free = builder.add_joint_free(root)
+    hinge = builder.add_joint_revolute(root, child, axis=newton.Axis.Z, friction=0.5)
+    builder.add_articulation([free, hinge])
+    kinematic = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), is_kinematic=True)
+    pin = builder.add_joint_revolute(-1, kinematic, axis=newton.Axis.Z, friction=0.5)
+    builder.add_articulation([pin])
+    model = builder.finalize(device=device)
+
+    ignored, _ = _ignored_friction_warnings(model=model)
+    test.assertEqual(len(ignored), 1, [str(w.message) for w in ignored])
+    test.assertIn("of 1 joint DOF(s)", str(ignored[0].message))
+
+    # The entry that owns the hinge sets the option; the other entry still holds the hinge, disabled.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(
+                    name="root", solver=SolverSteel, bodies=[root, kinematic], joints=[free, pin], shapes=[0, 1]
+                ),
+                SolverCoupled.Entry(
+                    name="hinge",
+                    solver=lambda view: SolverSteel(view, enable_joint_friction=False),
+                    bodies=[child],
+                    joints=[hinge],
+                ),
+            ],
+        )
+    test.assertFalse([str(w.message) for w in caught if IGNORED_JOINT_FRICTION_WARNING in str(w.message)])
+    np.testing.assert_array_equal(solver.view("root").coupling_disabled_joints.numpy(), [hinge])
 
 
 def _build_default_limit_chain(device, count: int, limit: float | None = None):
@@ -895,6 +999,11 @@ for _name, _func in (
     (
         "test_ignored_limits_warning_counts_only_simulated_dynamic_dofs",
         test_ignored_limits_warning_counts_only_simulated_dynamic_dofs,
+    ),
+    ("test_disabled_joint_friction_warns_at_construction", test_disabled_joint_friction_warns_at_construction),
+    (
+        "test_ignored_friction_warning_counts_only_simulated_dynamic_dofs",
+        test_ignored_friction_warning_counts_only_simulated_dynamic_dofs,
     ),
 ):
     add_function_test(TestSteelJointLimitActivationGap, _name, _func, devices=all_devices)

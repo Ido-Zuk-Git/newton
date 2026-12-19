@@ -13630,6 +13630,91 @@ def collect_propagation_connect_units(
     unit_len[base + idx] = connect_rows[k]
 
 
+@wp.kernel
+def reserve_propagation_connect_rows_ordered(
+    connect_world: wp.array[int],
+    connect_rows: wp.array[int],
+    connect_row_offset: wp.array[int],
+    virtual_base: int,
+    propagation_max_constraints: int,
+    propagation_slot_counter: wp.array[int],
+    # outputs
+    contact_slot: wp.array[int],
+):
+    """Reserve each closure's rows at a fixed offset after its world's earlier closures, in closure order.
+
+    Run-to-run twin of :func:`reserve_propagation_connect_rows`: the slot does not depend on which thread reaches the
+    world's counter first. :func:`advance_propagation_connect_counter` then moves the counters past the closures.
+    """
+    k = wp.tid()
+    rows = connect_rows[k]
+    slot = propagation_slot_counter[connect_world[k]] + connect_row_offset[k]
+    if slot + rows > propagation_max_constraints:
+        slot = -1
+    contact_slot[virtual_base + k] = slot
+
+
+@wp.kernel
+def advance_propagation_connect_counter(
+    world_connect_rows: wp.array[int],
+    # in/out
+    propagation_slot_counter: wp.array[int],
+):
+    """Move each world's propagation slot counter past its closures' rows (after the ordered reservation)."""
+    world = wp.tid()
+    propagation_slot_counter[world] = propagation_slot_counter[world] + world_connect_rows[world]
+
+
+@wp.kernel
+def collect_propagation_connect_units_ordered(
+    world_connect_start: wp.array[int],
+    world_connects: wp.array[int],
+    connect_body_p: wp.array[int],
+    connect_body_c: wp.array[int],
+    connect_rows: wp.array[int],
+    connect_parent_prescribed: wp.array[int],
+    body_to_articulation: wp.array[int],
+    articulation_response_dof_count: wp.array[int],
+    body_prescribed: wp.array[int],
+    virtual_base: int,
+    propagation_max_constraints: int,
+    contact_slot: wp.array[int],
+    # in/out
+    world_unit_cursor: wp.array[int],
+    # outputs
+    unit_contact: wp.array[int],
+    unit_body_a: wp.array[int],
+    unit_body_b: wp.array[int],
+    unit_len: wp.array[int],
+):
+    """Run-to-run twin of :func:`collect_propagation_connect_units`: one thread per world appends its closures in
+    closure order, so the coloring sees the same unit order in every run."""
+    world = wp.tid()
+    idx = world_unit_cursor[world]
+    base = world * propagation_max_constraints
+    for m in range(world_connect_start[world], world_connect_start[world + 1]):
+        k = world_connects[m]
+        if contact_slot[virtual_base + k] < 0:
+            continue
+        if idx < propagation_max_constraints:
+            body_a = int(-1)
+            body_b = int(-1)
+            parent = connect_body_p[k]
+            child = connect_body_c[k]
+            if connect_parent_prescribed[k] == 0 and _connect_responds(
+                parent, body_to_articulation, articulation_response_dof_count, body_prescribed
+            ):
+                body_a = parent
+            if _connect_responds(child, body_to_articulation, articulation_response_dof_count, body_prescribed):
+                body_b = child
+            unit_contact[base + idx] = virtual_base + k
+            unit_body_a[base + idx] = body_a
+            unit_body_b[base + idx] = body_b
+            unit_len[base + idx] = connect_rows[k]
+        idx += 1
+    world_unit_cursor[world] = idx
+
+
 @wp.func
 def _write_connect_row(
     world: int,
