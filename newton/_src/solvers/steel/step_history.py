@@ -13,11 +13,13 @@ import numpy as np
 import warp as wp
 
 from ...core.reset import reset_world_selected
-from .friction_patches import _CARRIED_HISTORY_FIELDS
+from .friction_patches import _CARRIED_HISTORY_FIELDS, WARP_DETERMINISM_OFF
 
 if TYPE_CHECKING:
     from ...sim.collide import CollisionPipeline
     from .solver_steel import SolverSteel
+
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 # Element kinds of a history buffer's leading axis; a masked restore splits the first group by world.
 _ROWS_WORLD = "world"
