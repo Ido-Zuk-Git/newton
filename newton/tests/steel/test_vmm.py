@@ -3444,33 +3444,34 @@ class TestSolverSteelVmm(unittest.TestCase):
         """Device contact torsion enables dense+grouped J/Y VMM on serial routes (shared & global links, spin & sliding rescale)."""
         from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_TORSION  # noqa: PLC0415
 
+        def _add_articulated_foot(builder, x0: float, y0: float, cfg, *, radius: float = 0.05):
+            # 4-DOF articulated foot (px, py, pz, rz) routes contacts to the dense family (not MF) with active spin + sliding.
+            l0 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l1 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l2 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l3 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            builder.add_shape_box(
+                l3,
+                hx=0.06,
+                hy=0.06,
+                hz=0.05,
+                cfg=cfg,
+                custom_attributes={"steel:min_torsional_patch_radius": radius},
+            )
+            j0 = builder.add_joint_prismatic(
+                -1, l0, parent_xform=wp.transform((x0, y0, 0.049), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
+            )
+            j1 = builder.add_joint_prismatic(l0, l1, axis=(0.0, 1.0, 0.0))
+            j2 = builder.add_joint_prismatic(l1, l2, axis=(0.0, 0.0, 1.0))
+            j3 = builder.add_joint_revolute(l2, l3, axis=(0.0, 0.0, 1.0))
+            builder.add_articulation([j0, j1, j2, j3])
+
         def _build_torsion_model(worlds: int, *, radius: float = 0.05):
             tmpl = newton.ModelBuilder()
             SolverSteel.register_custom_attributes(tmpl)
             cfg = newton.ModelBuilder.ShapeConfig(mu=0.6)
-            bar = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.049), wp.quat_identity()))
-            tmpl.add_shape_box(
-                bar,
-                hx=0.06,
-                hy=0.06,
-                hz=0.05,
-                cfg=cfg,
-                custom_attributes={"steel:min_torsional_patch_radius": radius},
-            )
-            j_free = tmpl.add_joint_free(bar)
-            tmpl.add_articulation([j_free])
-            # Add a second articulated link so max_world_dofs >= 12 and dense_vec_bytes >= 4 MiB easily.
-            base_lk = tmpl.add_link(xform=wp.transform((0.4, 0.0, 0.049), wp.quat_identity()))
-            tmpl.add_shape_box(
-                base_lk,
-                hx=0.06,
-                hy=0.06,
-                hz=0.05,
-                cfg=cfg,
-                custom_attributes={"steel:min_torsional_patch_radius": radius},
-            )
-            j_arm = tmpl.add_joint_free(base_lk)
-            tmpl.add_articulation([j_arm])
+            for dx in (0.0, 0.35, 0.70):
+                _add_articulated_foot(tmpl, dx, 0.0, cfg, radius=radius)
             tmpl.add_ground_plane(cfg=cfg)
             b = newton.ModelBuilder()
             SolverSteel.register_custom_attributes(b)
@@ -3514,11 +3515,12 @@ class TestSolverSteelVmm(unittest.TestCase):
 
                 s_r0, s_r1, ctrl = model.state(), model.state(), model.control()
                 s_v0, s_v1 = model.state(), model.state()
-                # Impart both spin (wz) and strong sliding (vx, vy) to trigger nonzero spin + sliding budget rescale.
+                # Impart both spin (rz) and strong sliding (px, py) to trigger nonzero spin + sliding budget rescale.
                 qd = s_r0.joint_qd.numpy()
-                qd[0::6] = 3.0
-                qd[1::6] = 2.0
-                qd[5::6] = 8.0
+                qd[0::4] = 3.0
+                qd[1::4] = 2.0
+                qd[2::4] = -0.5
+                qd[3::4] = 8.0
                 s_r0.joint_qd.assign(qd)
                 s_v0.joint_qd.assign(qd)
                 newton.eval_fk(model, s_r0.joint_q, s_r0.joint_qd, s_r0)
@@ -3575,28 +3577,40 @@ class TestSolverSteelVmm(unittest.TestCase):
 
     def test_vmm_device_torsion_eager_retry_acyclic_and_global_overflow(self):
         """Eager torsion growth retry preserves acyclic multi-member chains and global overflow slot (world_count)."""
+
+        def _add_foot(builder, x0: float, y0: float, cfg):
+            l0 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l1 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l2 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l3 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            builder.add_shape_box(
+                l3,
+                hx=0.05,
+                hy=0.05,
+                hz=0.05,
+                cfg=cfg,
+                custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+            )
+            j0 = builder.add_joint_prismatic(
+                -1, l0, parent_xform=wp.transform((x0, y0, 0.049), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
+            )
+            j1 = builder.add_joint_prismatic(l0, l1, axis=(0.0, 1.0, 0.0))
+            j2 = builder.add_joint_prismatic(l1, l2, axis=(0.0, 0.0, 1.0))
+            j3 = builder.add_joint_revolute(l2, l3, axis=(0.0, 0.0, 1.0))
+            builder.add_articulation([j0, j1, j2, j3])
+
         # Part A: Multi-world non-patch (friction_anchor_beta=0.0) and segmented patch (0.2) eager retry.
         for anchor_beta in (0.0, 0.2):
             b = newton.ModelBuilder()
             SolverSteel.register_custom_attributes(b)
             cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
-            # World 0: 3 boxes -> pushes dense + torsion rows past initial_rows=32 (12 contacts * 3 = 36 + spin > 32).
-            # Worlds 1..127: 1 box each -> accepted multi-member non-patch group (4 corners) that must NOT self-link on retry.
+            # World 0: 3 articulated feet -> 12 dense contacts (36 base + 3 spin = 39 > initial_rows=32).
+            # Worlds 1..127: 1 articulated foot each -> 4-corner multi-member group that must stay acyclic on retry.
             for w_idx in range(128):
                 b.begin_world()
                 n_boxes = 3 if w_idx == 0 else 1
                 for k in range(n_boxes):
-                    lk = b.add_link(xform=wp.transform((0.25 * k, 0.0, 0.049), wp.quat_identity()))
-                    b.add_shape_box(
-                        lk,
-                        hx=0.05,
-                        hy=0.05,
-                        hz=0.05,
-                        cfg=cfg,
-                        custom_attributes={"steel:min_torsional_patch_radius": 0.04},
-                    )
-                    j = b.add_joint_free(lk)
-                    b.add_articulation([j])
+                    _add_foot(b, 0.25 * k, 0.0, cfg)
                 b.add_ground_plane(cfg=cfg)
                 b.end_world()
             model = b.finalize(device=self.device)
@@ -3654,39 +3668,27 @@ class TestSolverSteelVmm(unittest.TestCase):
             finally:
                 vmm.close()
 
-        # Part B: 2-world model with responding global body -> hard-cap torsion overflow sets slots 0 and 2, keeps slot 1 clear,
-        # and preserves independently pre-set base constraint_overflow.
+        # Part B: 2-world model with responding global body -> full-length _or_overflow preserves global slot (world_count=2)
+        # and pre-set base flags.
         from newton._src.solvers.steel.contact_torsion_device import _or_overflow  # noqa: PLC0415
 
         b_glob = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(b_glob)
         cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
-        # Responding global free body in world -1 (shares world 0's dense rows -> overflow sets slot 0 and slot world_count=2).
-        g_lk = b_glob.add_link(xform=wp.transform((0.0, 0.0, 0.049), wp.quat_identity()))
-        b_glob.add_shape_box(
-            g_lk, hx=0.05, hy=0.05, hz=0.05, cfg=cfg, custom_attributes={"steel:min_torsional_patch_radius": 0.04}
-        )
-        b_glob.add_articulation([b_glob.add_joint_free(g_lk)])
+        _add_foot(b_glob, 0.0, 0.0, cfg)
         b_glob.add_ground_plane(cfg=cfg)
         for w_idx in range(2):
             b_glob.begin_world()
-            n_boxes = 2 if w_idx == 0 else 1
-            for k in range(n_boxes):
-                lk = b_glob.add_link(xform=wp.transform((0.3 * (k + 1), 0.3 * w_idx, 0.049), wp.quat_identity()))
-                b_glob.add_shape_box(
-                    lk, hx=0.05, hy=0.05, hz=0.05, cfg=cfg, custom_attributes={"steel:min_torsional_patch_radius": 0.04}
-                )
-                b_glob.add_articulation([b_glob.add_joint_free(lk)])
+            for k in range(2 if w_idx == 0 else 1):
+                _add_foot(b_glob, 0.3 * (k + 1), 0.3 * w_idx, cfg)
             b_glob.end_world()
         m_glob = b_glob.finalize(device=self.device)
         m_glob.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING))
-        # Direct verification of _or_overflow full-length global slot + preservation of pre-set base flags.
         dst = wp.array([False, True, False], dtype=wp.bool, device=self.device)
         src = wp.array([True, False, True], dtype=wp.bool, device=self.device)
         wp.launch(_or_overflow, dim=dst.shape[0], inputs=[dst, src], device=self.device)
         wp.synchronize()
         self.assertEqual(dst.numpy().tolist(), [True, True, True])
-        # Verify DeviceTorsionPreparation allocates _vmm_torsion_overflow with shape == constraint_overflow.shape (world_count + 1).
         self.assertEqual(m_glob.world_count, 2)
 
     def test_vmm_device_torsion_captured_overflow_latch_and_recovery(self):
@@ -3696,11 +3698,27 @@ class TestSolverSteelVmm(unittest.TestCase):
         tmpl = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(tmpl)
         cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
-        lk = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.049), wp.quat_identity()))
-        tmpl.add_shape_box(
-            lk, hx=0.05, hy=0.05, hz=0.05, cfg=cfg, custom_attributes={"steel:min_torsional_patch_radius": 0.04}
-        )
-        tmpl.add_articulation([tmpl.add_joint_free(lk)])
+        # 2 articulated 4-DOF feet -> 8 DOFs/world; 2048 * 64 * 8 * 4 = 4 MiB (>= dense VMM threshold).
+        for dx in (0.0, 0.35):
+            l0 = tmpl.add_link(xform=wp.transform((dx, 0.0, 0.049), wp.quat_identity()))
+            l1 = tmpl.add_link(xform=wp.transform((dx, 0.0, 0.049), wp.quat_identity()))
+            l2 = tmpl.add_link(xform=wp.transform((dx, 0.0, 0.049), wp.quat_identity()))
+            l3 = tmpl.add_link(xform=wp.transform((dx, 0.0, 0.049), wp.quat_identity()))
+            tmpl.add_shape_box(
+                l3,
+                hx=0.05,
+                hy=0.05,
+                hz=0.05,
+                cfg=cfg,
+                custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+            )
+            j0 = tmpl.add_joint_prismatic(
+                -1, l0, parent_xform=wp.transform((dx, 0.0, 0.049), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
+            )
+            j1 = tmpl.add_joint_prismatic(l0, l1, axis=(0.0, 1.0, 0.0))
+            j2 = tmpl.add_joint_prismatic(l1, l2, axis=(0.0, 0.0, 1.0))
+            j3 = tmpl.add_joint_revolute(l2, l3, axis=(0.0, 0.0, 1.0))
+            tmpl.add_articulation([j0, j1, j2, j3])
         tmpl.add_ground_plane(cfg=cfg)
         b = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(b)
