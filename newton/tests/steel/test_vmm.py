@@ -3477,7 +3477,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             SolverSteel.register_custom_attributes(b)
             b.replicate(tmpl, copy_count=worlds, spacing=(2.0, 2.0, 0.0))
             m = b.finalize(device=self.device)
-            m.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING))
+            m.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
             return m
 
         # Exercise BOTH shared torsion links (max_rows=512) and global torsion links (max_rows=2048).
@@ -3614,7 +3614,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 b.add_ground_plane(cfg=cfg)
                 b.end_world()
             model = b.finalize(device=self.device)
-            model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING))
+            model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
             pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
             contacts = pipe.contacts()
             common = {
@@ -3683,7 +3683,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 _add_foot(b_glob, 0.3 * (k + 1), 0.3 * w_idx, cfg)
             b_glob.end_world()
         m_glob = b_glob.finalize(device=self.device)
-        m_glob.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING))
+        m_glob.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
         dst = wp.array([False, True, False], dtype=wp.bool, device=self.device)
         src = wp.array([True, False, True], dtype=wp.bool, device=self.device)
         wp.launch(_or_overflow, dim=dst.shape[0], inputs=[dst, src], device=self.device)
@@ -3724,7 +3724,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         SolverSteel.register_custom_attributes(b)
         b.replicate(tmpl, copy_count=2048, spacing=(2.0, 2.0, 0.0))
         model = b.finalize(device=self.device)
-        model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING))
+        model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
 
         with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
             s = _make_vmm_solver(
