@@ -4182,11 +4182,29 @@ class DifferentiableStep:
         )
 
     def _keep_patch_history(self) -> None:
-        """Copy the carried patch history before the production forward's default step replaces it."""
+        """Copy the carried history the linearization reads before the production forward's default step replaces it.
+
+        The carry maps read only the previous anchors' normals and anchor points, and the previous poses.
+        """
         patches = self.solver._friction_patches
+        previous = patches.previous
         if self._patch_history_kept is None:
-            self._patch_history_kept = patches.history_buffers()
-        patches.copy_history(self._patch_history_kept)
+            frame = _PatchFrame()
+            for name in _PatchFrame.vars:
+                count = previous.normal.shape[0] if name in ("normal", "anchor_a", "anchor_b") else 0
+                setattr(
+                    frame, name, wp.empty(count, dtype=getattr(previous, name).dtype, device=previous.normal.device)
+                )
+            self._patch_history_kept = (frame, wp.empty_like(patches.previous_q))
+        frame, q = self._patch_history_kept
+        wp.launch(
+            _copy_kept_patch_history,
+            dim=max(frame.normal.shape[0], q.shape[0]),
+            inputs=[previous.normal, previous.anchor_a, previous.anchor_b, patches.previous_q],
+            outputs=[frame.normal, frame.anchor_a, frame.anchor_b, q],
+            device=q.device,
+            record_tape=False,
+        )
 
     def _record_patch_history(self, b: _StepBuffers, c: _ContactBuffers, state_in: State, contacts: Contacts) -> None:
         """Record the carried displacement's derivative: frozen carry maps off the tape, then the taped delta.
@@ -8825,6 +8843,27 @@ def _carry_map(
         skew = wp.skew(wp.cross(transported, normal))
         rotation = (wp.identity(n=3, dtype=float) + skew + skew * skew / (1.0 + cosine)) * rotation
     return rotation
+
+
+@wp.kernel(enable_backward=False)
+def _copy_kept_patch_history(
+    normal: wp.array[wp.vec3],
+    anchor_a: wp.array[wp.vec3],
+    anchor_b: wp.array[wp.vec3],
+    previous_q: wp.array[wp.transform],
+    # outputs
+    kept_normal: wp.array[wp.vec3],
+    kept_anchor_a: wp.array[wp.vec3],
+    kept_anchor_b: wp.array[wp.vec3],
+    kept_q: wp.array[wp.transform],
+):
+    i = wp.tid()
+    if i < previous_q.shape[0]:
+        kept_q[i] = previous_q[i]
+    if i < normal.shape[0]:
+        kept_normal[i] = normal[i]
+        kept_anchor_a[i] = anchor_a[i]
+        kept_anchor_b[i] = anchor_b[i]
 
 
 @wp.kernel(enable_backward=False)
