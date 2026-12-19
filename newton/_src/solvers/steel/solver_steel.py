@@ -11421,10 +11421,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 except Exception as exc:
                     if first_err is None:
                         first_err = exc
-        self._vmm_j_group_bufs.clear()
-        self._vmm_j_group_views.clear()
-        self._vmm_y_group_bufs.clear()
-        self._vmm_y_group_views.clear()
+        for attr in ("_vmm_j_group_bufs", "_vmm_j_group_views", "_vmm_y_group_bufs", "_vmm_y_group_views"):
+            mapping = getattr(self, attr, None)
+            if mapping is not None:
+                mapping.clear()
         fp = getattr(self, "_friction_patches", None)
         if fp is not None:
             try:

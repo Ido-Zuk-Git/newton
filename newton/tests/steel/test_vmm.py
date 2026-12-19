@@ -961,7 +961,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             vmm.close()
 
     def test_vmm_dense_excludes_torsion_and_large_articulation(self) -> None:
-        """Contact torsion (host and device) and >128-DOF dense_trisolve articulations disable dense VMM safely."""
+        """Host contact torsion and >128-DOF dense_trisolve disable dense VMM; device torsion enables dense VMM safely."""
         for device_torsion in (False, True):
             tmpl = newton.ModelBuilder()
             tmpl.add_custom_attribute(
@@ -1031,7 +1031,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 )
             try:
                 self.assertTrue(vmm._contact_torsion_enabled)
-                self.assertFalse(vmm._vmm_dense_enabled)
+                self.assertEqual(vmm._vmm_dense_enabled, device_torsion)
                 s_d, s_v, ctrl = model.state(), model.state(), model.control()
                 newton.eval_fk(model, s_d.joint_q, s_d.joint_qd, s_d)
                 newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
@@ -3496,13 +3496,14 @@ class TestSolverSteelVmm(unittest.TestCase):
                 "warn_constraint_overflow": False,
             }
             ref = SolverSteel(model, **common, virtual_memory_buffers=False)
-            vmm = _make_vmm_solver(
-                model,
-                **common,
-                virtual_memory_buffers=True,
-                virtual_memory_initial_rows=32,
-                virtual_memory_min_worlds=0,
-            )
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                vmm = _make_vmm_solver(
+                    model,
+                    **common,
+                    virtual_memory_buffers=True,
+                    virtual_memory_initial_rows=32,
+                    virtual_memory_min_worlds=0,
+                )
             try:
                 seen_link_modes.add(bool(vmm._mfgs_torsion_links))
                 st = vmm.virtual_memory_stats()
@@ -3557,15 +3558,16 @@ class TestSolverSteelVmm(unittest.TestCase):
 
         # Host torsion (contact_torsion_device=False) stays excluded from dense VMM.
         m_host = _build_torsion_model(256)
-        s_host = _make_vmm_solver(
-            m_host,
-            articulation_constraint_max=512,
-            free_body_constraint_max=128,
-            contact_torsion_device=False,
-            virtual_memory_buffers=True,
-            virtual_memory_initial_rows=32,
-            virtual_memory_min_worlds=0,
-        )
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            s_host = _make_vmm_solver(
+                m_host,
+                articulation_constraint_max=512,
+                free_body_constraint_max=128,
+                contact_torsion_device=False,
+                virtual_memory_buffers=True,
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+            )
         try:
             self.assertFalse(s_host.virtual_memory_stats()["dense_vmm_enabled"])
         finally:
@@ -3612,13 +3614,14 @@ class TestSolverSteelVmm(unittest.TestCase):
                 "warn_constraint_overflow": True,
             }
             ref = SolverSteel(model, **common, virtual_memory_buffers=False)
-            vmm = _make_vmm_solver(
-                model,
-                **common,
-                virtual_memory_buffers=True,
-                virtual_memory_initial_rows=32,
-                virtual_memory_min_worlds=0,
-            )
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                vmm = _make_vmm_solver(
+                    model,
+                    **common,
+                    virtual_memory_buffers=True,
+                    virtual_memory_initial_rows=32,
+                    virtual_memory_min_worlds=0,
+                )
             try:
                 self.assertTrue(vmm.virtual_memory_stats()["dense_vmm_enabled"])
                 self.assertEqual(vmm._vmm_mapped_dense_rows, 32)
@@ -3705,17 +3708,18 @@ class TestSolverSteelVmm(unittest.TestCase):
         model = b.finalize(device=self.device)
         model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING))
 
-        s = _make_vmm_solver(
-            model,
-            articulation_constraint_max=64,
-            free_body_constraint_max=64,
-            contact_torsion_device=True,
-            virtual_memory_buffers=True,
-            virtual_memory_growth="auto",
-            virtual_memory_initial_rows=32,
-            virtual_memory_min_worlds=0,
-            warn_constraint_overflow=False,
-        )
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            s = _make_vmm_solver(
+                model,
+                articulation_constraint_max=64,
+                free_body_constraint_max=64,
+                contact_torsion_device=True,
+                virtual_memory_buffers=True,
+                virtual_memory_growth="auto",
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+                warn_constraint_overflow=False,
+            )
         try:
             self.assertTrue(s.virtual_memory_stats()["dense_vmm_enabled"])
             self.assertEqual(s._vmm_mapped_dense_rows, 32)
@@ -3785,17 +3789,18 @@ class TestSolverSteelVmm(unittest.TestCase):
             s.close()
 
         # 5. sync mode refuses capture while partially mapped.
-        s_sync = _make_vmm_solver(
-            model,
-            articulation_constraint_max=64,
-            free_body_constraint_max=64,
-            contact_torsion_device=True,
-            virtual_memory_buffers=True,
-            virtual_memory_growth="sync",
-            virtual_memory_initial_rows=32,
-            virtual_memory_min_worlds=0,
-            warn_constraint_overflow=False,
-        )
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            s_sync = _make_vmm_solver(
+                model,
+                articulation_constraint_max=64,
+                free_body_constraint_max=64,
+                contact_torsion_device=True,
+                virtual_memory_buffers=True,
+                virtual_memory_growth="sync",
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+                warn_constraint_overflow=False,
+            )
         try:
             pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
             contacts = pipe.contacts()
