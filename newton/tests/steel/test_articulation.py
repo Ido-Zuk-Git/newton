@@ -6738,8 +6738,9 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
     The serial sweep at 256 iterations solves closure and contact rows together; elim solves the closures directly and
     sweeps the contact rows with responses through the closure factor, refined once (the default
     ``closure_direct_contact_refinements``) so that the closures hold while the contacts push on them. Through the landing
-    the body origins agree to 2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.2 mm (on an RTX
-    PRO 6000 with Warp 1.20.0, landing / rest: 0.58 / 0.12 mm on the dense solve; a landing's largest deviation
+    the body origins agree to 2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.3 mm (on an RTX
+    PRO 6000 with Warp 1.20.0, landing / rest: 0.58 / 0.12 mm on the dense solve, while float32 summation order alone
+    moves the rest pose up to 0.18 mm between the dense and block solves; a landing's largest deviation
     depends on when each foot touches down, and the rest pose on how the feet landed, which
     :func:`test_sparse_direct_contact_elim_refined_responses_follow_the_serial_sweep_per_step` avoids). Unrefined
     responses let each closure give like a spring of compliance about ``closure_direct_eps = 1e-4`` and rest 0.11 mm
@@ -6755,7 +6756,7 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
     np.testing.assert_array_equal(buf.status.numpy(), 0)
     deviation = np.linalg.norm(elim - serial, axis=2).max(axis=1)
     test.assertLess(deviation.max(), 2.0e-3)
-    test.assertLess(deviation[-1], 2.0e-4)
+    test.assertLess(deviation[-1], 3.0e-4)
     for w, (a, b) in enumerate(zip(elim_last["contact"], serial_last["contact"], strict=True)):
         test.assertEqual(len(a), 4, msg=f"world {w}")
         test.assertTrue(np.all(a > 0.0), msg=f"world {w}: {a}")

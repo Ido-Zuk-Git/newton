@@ -452,6 +452,16 @@ class DirectSparseBuffers:
         self.geom_row = wp.zeros((nk * CONNECT_MAX_ROWS, GEOM_FLOATS), dtype=wp.float32, device=device)
         self.geom_closure = wp.zeros((nk, CLOSURE_FLOATS), dtype=wp.float32, device=device)
         self.dof_pivot = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.vec4, device=device)
+        # The joints whose DOFs some closure's rows read (support DOFs), each with its closure's articulation.
+        kl_real = closure_local.astype(np.int64)
+        on_support = np.arange(KJ)[None, :] < sup_count[kl_real][:, None]
+        sup_global = dof_start[c_art].astype(np.int64)[:, None] + sup_dof[kl_real]
+        sup_art = np.broadcast_to(c_art.astype(np.int64)[:, None], sup_global.shape)
+        sup_joint = np.searchsorted(qd_start, sup_global[on_support], side="right") - 1
+        pivot_pairs = np.unique(np.stack([sup_joint, sup_art[on_support]], axis=1), axis=0)
+        self.pivot_count = len(pivot_pairs)
+        self.pivot_joint = i32(pivot_pairs[:, 0] if self.pivot_count else np.zeros(1))
+        self.pivot_art = i32(pivot_pairs[:, 1] if self.pivot_count else np.zeros(1))
         # [factors repeated with the pivot shift, anchor-mode mismatches, pivots still at the floor after the shift,
         #  worlds whose factored rows are not the leading rows (sweep row offset), contact rows past the capacity,
         #  self-contact sides dropped, contact-range rows of other types, worlds whose joint velocity limits still fail
@@ -868,8 +878,9 @@ def ds_connect_geometry(
 
 @wp.kernel
 def ds_dof_pivots(
+    pivot_joint: wp.array[int],
+    pivot_art: wp.array[int],
     articulation_start: wp.array[int],
-    articulation_joint_end: wp.array[int],
     joint_type: wp.array[int],
     joint_child: wp.array[int],
     joint_qd_start: wp.array[int],
@@ -880,32 +891,28 @@ def ds_dof_pivots(
     # outputs
     dof_pivot: wp.array[wp.vec4],
 ):
-    """Each tree DOF's rotation center relative to its articulation origin, and 1 where a rotation DOF turns about it.
+    """Each support joint's rotation center relative to its articulation origin, and 1 where a rotation DOF turns about it.
 
     The rows kernel takes a rotation DOF's point velocity about this pivot from the root-relative poses, as
-    ``populate_connect_J_for_size`` does. One thread per articulation.
+    ``populate_connect_J_for_size`` does. One thread per joint that a closure's rows read.
     """
-    art = wp.tid()
-    start = articulation_start[art]
-    end = articulation_joint_end[art]
-    if start >= end:
-        return
-    root = joint_child[start]
+    i = wp.tid()
+    j = pivot_joint[i]
+    root = joint_child[articulation_start[pivot_art[i]]]
     origin = body_rel_t[root] + wp.quat_rotate(wp.transform_get_rotation(body_q[root]), body_com[root])
-    for j in range(start, end):
-        t = joint_type[j]
-        turns = float(0.0)
-        if (
-            t == JointType.REVOLUTE
-            or t == JointType.BALL
-            or t == JointType.D6
-            or t == JointType.FREE
-            or t == JointType.DISTANCE
-        ):
-            turns = 1.0
-        pivot = _closure_dof_pivot(j, joint_type, joint_child, joint_pivot_rel_t, body_rel_t, body_q, body_com, origin)
-        for d in range(joint_qd_start[j], joint_qd_start[j + 1]):
-            dof_pivot[d] = wp.vec4(pivot[0], pivot[1], pivot[2], turns)
+    t = joint_type[j]
+    turns = float(0.0)
+    if (
+        t == JointType.REVOLUTE
+        or t == JointType.BALL
+        or t == JointType.D6
+        or t == JointType.FREE
+        or t == JointType.DISTANCE
+    ):
+        turns = 1.0
+    pivot = _closure_dof_pivot(j, joint_type, joint_child, joint_pivot_rel_t, body_rel_t, body_q, body_com, origin)
+    for d in range(joint_qd_start[j], joint_qd_start[j + 1]):
+        dof_pivot[d] = wp.vec4(pivot[0], pivot[1], pivot[2], turns)
 
 
 _SYM3_EIG_C = r"""
@@ -1339,10 +1346,11 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
     )
     wp.launch(
         ds_dof_pivots,
-        dim=model.articulation_count,
+        dim=buf.pivot_count,
         inputs=[
+            buf.pivot_joint,
+            buf.pivot_art,
             model.articulation_start,
-            solver._articulation_joint_end,
             model.joint_type,
             model.joint_child,
             model.joint_qd_start,
