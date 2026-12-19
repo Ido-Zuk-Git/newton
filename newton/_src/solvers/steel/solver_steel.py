@@ -3926,9 +3926,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 hydroelastic shapes with contact torsion. With an articulation of four or more links, the
                 implicit and barrier adjoints also raise with free-body rolling friction, and the barrier adjoint
                 with friction anchors, contact torsion or free-body angular friction, which gave wrong gradients
-                there; an eager ``SHAPE_PROPERTIES`` notification repeats these checks. A ``response_provider``
-                kernel override also raises, since the adjoints do not see its changes to the velocity solve. Stepping raises
-                ``NotImplementedError`` with virtual-memory or mesh recovery contacts. The production forward also
+                there; an eager ``SHAPE_PROPERTIES`` notification repeats these checks, and a captured one
+                raises. A ``response_provider`` kernel override also raises, since the adjoints do not see its
+                changes to the velocity solve. Stepping raises ``NotImplementedError`` with virtual-memory or mesh
+                recovery contacts. The production forward also
                 requires ``reuse_kinematics=False``. The mirrored forward
                 (``DifferentiableOptions(forward="mirrored")``) requires ``solve_mode="serial"``, immediate
                 response, ``update_mass_matrix_interval=1``, no warm start, ``nesterov_momentum=True`` or
@@ -6236,7 +6237,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         :class:`~newton.ShapeFrictionMode` or an invalid coefficient, as construction does; a captured one skips
         this check. With ``differentiable=True``, an eager shape notification first repeats the differentiable step's
         construction checks and raises :class:`ValueError` before applying anything, and :meth:`step` raises the same
-        error until a later eager shape notification passes them; a captured one skips them. With
+        error until a later eager shape notification passes them; a captured one raises, since a replay could not
+        repeat them. With
         loop-closing REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
         DOF inputs and axes on the host to warn about the ones a closure ignores. When any DOF carries no
         Steel spring, an eager joint DOF or DOF force notification also reads
@@ -6266,7 +6268,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.CONSTRAINT_PROPERTIES
         )
         capturing = self.model.device.is_capturing
-        if self._differentiable_step is not None and flags & ModelFlags.SHAPE_PROPERTIES and not capturing:
+        if self._differentiable_step is not None and flags & ModelFlags.SHAPE_PROPERTIES:
+            if capturing:
+                # The checks below read the model on the host, which a replay would skip.
+                raise ValueError(
+                    "differentiable=True requires SHAPE_PROPERTIES notifications outside CUDA graph capture"
+                )
             # Friction modes can enable rows the differentiable step rejects; stepping raises until a notification passes.
             self._differentiable_rejection = None
             try:

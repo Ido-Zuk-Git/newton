@@ -332,6 +332,12 @@ def test_rejects_wrong_gradient_configs_on_long_chains(test, device):
         long.shape_material_friction_mode.assign(modes)
         solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         solver.step(state_in, state_out, long.control(), None, _DT)
+        if wp.is_mempool_enabled(device):
+            # A replayed notification could not repeat the checks, so capturing one raises.
+            with test.assertRaisesRegex(ValueError, "outside CUDA graph capture"):
+                with wp.ScopedCapture(device, force_module_load=False):
+                    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+            solver.step(state_in, state_out, long.control(), None, _DT)
         with test.assertRaisesRegex(ValueError, "no contact torsion or free-body angular friction"):
             Steel(
                 long,
