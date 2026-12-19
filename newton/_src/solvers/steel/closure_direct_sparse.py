@@ -48,6 +48,7 @@ from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import (
     CONNECT_BASIS_WORLD,
     CONNECT_MAX_ROWS,
+    CONNECT_PHI_MAX,
     CONNECT_ROW_REL_TOL,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -59,7 +60,6 @@ from .kernels import (
     _closure_dof_pivot,
     _connect_rotation_rows,
     _walk_has_free_dof,
-    saturate_connect_phi,
 )
 
 # Steel orders its own data paths; Warp's deterministic lowering would only add cost (see kernels.py).
@@ -1173,9 +1173,11 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         sqf[r] = sf;
     }}
     const float tol2 = rel_tol * rel_tol;
-    float* Jrow = &Jw.data[((size_t)world * {MAXR} * n_local + (size_t)kl * {MAXR}) * {KJ}];
+    float invr[{MAXR}];
+    // The closure's finite normalized errors are scaled together so the largest is at most CONNECT_PHI_MAX
+    // (kernels._saturate_closure_phi).
+    float peak = 0.0f;
     for (int r = 0; r < {MAXR}; r++) {{
-        const bool live = r < rows;
         const float s = sq[r];
         float inv = s > 1.0e-8f ? 1.0f / sqrtf(s) : 0.0f;
         if ({EIG}) {{
@@ -1189,6 +1191,15 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             }}
             if (!(sqf[r] > tol2 * gmax)) inv = 0.0f;
         }}
+        invr[r] = inv;
+        const float a = fabsf({scaled("ph[r]")});
+        if (r < rows && isfinite(a) && a > peak) peak = a;
+    }}
+    const float phi_scale = peak > {float(CONNECT_PHI_MAX)!r}f ? {float(CONNECT_PHI_MAX)!r}f / peak : 1.0f;
+    float* Jrow = &Jw.data[((size_t)world * {MAXR} * n_local + (size_t)kl * {MAXR}) * {KJ}];
+    for (int r = 0; r < {MAXR}; r++) {{
+        const bool live = r < rows;
+        const float inv = invr[r];
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
             const int a = lane + {W} * sl;{row_value}
@@ -1199,7 +1210,8 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             world_row_type.data[wr] = {PGS_CONSTRAINT_TYPE_CONNECT};
             world_row_parent.data[wr] = -1;
             world_row_mu.data[wr] = 0.0f;
-            world_phi.data[wr] = {scaled("ph[r]")};
+            const float phi = {scaled("ph[r]")};
+            world_phi.data[wr] = phi_scale != 1.0f && isfinite(phi) ? phi * phi_scale : phi;
             world_target_velocity.data[wr] = {scaled("tg[r]")};
             connect_row_inv_norm.data[k * {CONNECT_MAX_ROWS} + r] = inv;
             float* dr = (float*)&connect_row_dir.data[k * {CONNECT_MAX_ROWS} + r];
@@ -1418,19 +1430,6 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             solver._connect_row_dir,
         ],
         block_dim=32 * ROWS_WPB,
-        device=model.device,
-    )
-    wp.launch(
-        saturate_connect_phi,
-        dim=nk,
-        inputs=[
-            solver._connect_slot,
-            solver._connect_art,
-            solver._connect_rows,
-            solver._art_group_idx,
-            solver._art_to_world,
-        ],
-        outputs=[solver._phi],
         device=model.device,
     )
 

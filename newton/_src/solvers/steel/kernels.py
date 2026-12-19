@@ -7057,8 +7057,8 @@ def saturate_connect_phi(
 ):
     """Scale each closure's finite normalized errors together so the largest is at most ``CONNECT_PHI_MAX``.
 
-    Runs after the row builder (and :func:`rebasis_connect_rows_for_size`, or the sparse direct row builder) has written
-    and normalized every row of the closure. One thread per closure.
+    Runs after the row builder (and :func:`rebasis_connect_rows_for_size`) has written and normalized every row of the
+    closure; the sparse direct row builder applies the same scaling itself. One thread per closure.
     """
     k = wp.tid()
     base_slot = connect_slot[k]
