@@ -10516,9 +10516,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._virtual_memory_growth in ("auto", "sync", "next_step")
             and _vmm.is_vmm_supported(device)
             and dense_vec_bytes >= (4 * 1024 * 1024)
-            and self._solve_mode == "serial"
+            and (self._solve_mode == "serial" or self._propagation_active)
             and d_dofs > 0
-            and not self._propagation_active
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
             and self._packed_rod_size is None
