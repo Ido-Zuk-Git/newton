@@ -160,6 +160,14 @@ def test_captured_window_matches_eager(test, device):
         test.assertGreater(window.spin_rows(), 0)
 
 
+def test_captured_restore_rejects_patch_chain(test, device):
+    """Refuse to capture a restore that breaks the host's patch history chain, which a graph replay cannot repeat."""
+    window = _Window(device, "implicit", anchor_beta=0.2)
+    with test.assertRaisesRegex(RuntimeError, "differentiable"), wp.ScopedCapture(device=device):
+        window.solver.restore_step_history(window.steel_history)
+    window.eager()
+
+
 class TestSteelDifferentiableGraph(unittest.TestCase):
     pass
 
@@ -167,7 +175,11 @@ class TestSteelDifferentiableGraph(unittest.TestCase):
 for _device in get_test_devices():
     if _device.is_cuda:
         # Device torsion grouping and graph capture run on CUDA only.
-        for _test in (test_production_torsion_gather_matches_host_grouping, test_captured_window_matches_eager):
+        for _test in (
+            test_production_torsion_gather_matches_host_grouping,
+            test_captured_window_matches_eager,
+            test_captured_restore_rejects_patch_chain,
+        ):
             add_function_test(TestSteelDifferentiableGraph, _test.__name__, _test, devices=[_device])
 
 

@@ -162,6 +162,10 @@ class StepHistory:
         if not self._saved:
             raise RuntimeError("restore_step_history needs a history filled by save_step_history.")
         self._check_capture(solver, "restore_step_history")
+        patch_chain = solver._differentiable_step is not None and solver._friction_anchors_enabled
+        if patch_chain and solver.model.device.is_capturing:
+            # The host breaks the differentiable patch history chain below, which a graph replay cannot repeat.
+            raise RuntimeError("restore_step_history cannot be captured with differentiable friction anchors.")
         if world_mask is not None:
             shared = [field.name for field in self._fields if field.rows not in (*_WORLD_ROWS, _ROWS_TAG)]
             if shared:
@@ -186,7 +190,7 @@ class StepHistory:
             self._restore_all()
         solver._coupling_history_snapshot_pending = False
         solver._coupling_history_restore_pending = False
-        if solver._differentiable_step is not None:
+        if patch_chain:
             # The restored patch history is constant to the tape, as after an untaped step.
             solver._differentiable_step._patch_history_buffers = None
 

@@ -6869,7 +6869,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         synchronization and can be captured, with the same exception as :meth:`save_step_history`.
         With ``differentiable=True``, a recomputed forward can restore the history before it replays its
         steps under a :class:`warp.Tape`; the restored friction-patch history is a constant of the tape,
-        as after an untaped step.
+        as after an untaped step. With friction anchors, that restore runs eagerly, outside graph capture.
 
         Args:
             history: A history filled by :meth:`save_step_history` of this solver.
