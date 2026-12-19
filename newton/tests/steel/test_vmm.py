@@ -3668,11 +3668,11 @@ class TestSolverSteelVmm(unittest.TestCase):
         """Torsion-only eager retry runs 1 group + 2 emit passes with acyclic chains, and responding-global hard overflow sets slots 0 & world_count only."""
         from newton._src.solvers.steel import contact_torsion_device as ctd  # noqa: PLC0415
 
-        def _add_foot(builder, x0: float, y0: float, cfg, *, sphere: bool = False):
-            l0 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
-            l1 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
-            l2 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
-            l3 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+        def _add_foot(builder, x0: float, y0: float, cfg, *, sphere: bool = False, z0: float = 0.049):
+            l0 = builder.add_link(xform=wp.transform((x0, y0, z0), wp.quat_identity()))
+            l1 = builder.add_link(xform=wp.transform((x0, y0, z0), wp.quat_identity()))
+            l2 = builder.add_link(xform=wp.transform((x0, y0, z0), wp.quat_identity()))
+            l3 = builder.add_link(xform=wp.transform((x0, y0, z0), wp.quat_identity()))
             if sphere:
                 builder.add_shape_sphere(
                     l3,
@@ -3690,7 +3690,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                     custom_attributes={"steel:min_torsional_patch_radius": 0.04},
                 )
             j0 = builder.add_joint_prismatic(
-                -1, l0, parent_xform=wp.transform((x0, y0, 0.049), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
+                -1, l0, parent_xform=wp.transform((x0, y0, z0), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
             )
             j1 = builder.add_joint_prismatic(l0, l1, axis=(0.0, 1.0, 0.0))
             j2 = builder.add_joint_prismatic(l1, l2, axis=(0.0, 0.0, 1.0))
@@ -3703,20 +3703,15 @@ class TestSolverSteelVmm(unittest.TestCase):
             SolverSteel.register_custom_attributes(b)
             cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
             # 256 worlds (>= 4 MiB dense VMM threshold).
-            # anchor_beta=0.2: 4 box feet in world 0 -> 4*8 = 32 base rows (<=32) + 4 spin = 36 (>32).
-            # anchor_beta=0.0: 2 box feet (24 base) + 2 sphere feet (6 base) -> 30 base rows (<=32) + 4 spin = 34 (>32).
+            # Each grounded box foot generates 14 base rows + 1 spin row; each sphere foot generates 3 base + 1 spin.
+            # World 0: 2 boxes (28 base) + 1 sphere (3 base) = 31 base (<= 32) + 3 spin = 34 (> 32).
             # Worlds 1..255: 1 box foot -> 4-corner multi-member chain that must match ref exactly after retry.
             for w_idx in range(256):
                 b.begin_world()
                 if w_idx == 0:
-                    if anchor_beta > 0.0:
-                        for k in range(4):
-                            _add_foot(b, 0.25 * k, 0.0, cfg, sphere=False)
-                    else:
-                        _add_foot(b, 0.0, 0.0, cfg, sphere=False)
-                        _add_foot(b, 0.25, 0.0, cfg, sphere=False)
-                        _add_foot(b, 0.50, 0.0, cfg, sphere=True)
-                        _add_foot(b, 0.75, 0.0, cfg, sphere=True)
+                    _add_foot(b, 0.0, 0.0, cfg, sphere=False)
+                    _add_foot(b, 0.25, 0.0, cfg, sphere=False)
+                    _add_foot(b, 0.50, 0.0, cfg, sphere=True)
                 else:
                     _add_foot(b, 0.0, 0.0, cfg, sphere=False)
                 b.add_ground_plane(cfg=cfg)
@@ -3834,14 +3829,15 @@ class TestSolverSteelVmm(unittest.TestCase):
         # Responding global articulated foot (world=-1) + global ground plane.
         _add_foot(b_glob, 0.0, 0.0, cfg, sphere=False)
         b_glob.add_ground_plane(cfg=cfg)
-        # 2048 worlds: World 0 has 3 local feet (24 local + 8 global = 32 base <= 32, + 4 spin = 36 > 32 hard cap).
-        # Worlds 1..2047 have 0 local feet (only global 8 base + 1 spin = 9 <= 32).
-        # 2048 * 32 * 16 * 4 = 4 MiB (>= dense VMM threshold).
+        # 2048 worlds: World 0 has 1 local box (14 base) + 1 local sphere (3 base) + global box (14 base) = 31 base <= 32,
+        # + 3 spin = 34 > 32 hard cap; plus 1 airborne foot (z=1.0, 0 contacts) so max_world_dofs = 16 -> 4 MiB dense VMM.
+        # Worlds 1..2047 have 0 local feet (only global 14 base + 1 spin = 15 <= 32).
         for w_idx in range(2048):
             b_glob.begin_world()
             if w_idx == 0:
-                for k in range(3):
-                    _add_foot(b_glob, 0.35 * (k + 1), 0.0, cfg, sphere=False)
+                _add_foot(b_glob, 0.35, 0.0, cfg, sphere=False)
+                _add_foot(b_glob, 0.70, 0.0, cfg, sphere=True)
+                _add_foot(b_glob, 1.05, 0.0, cfg, sphere=False, z0=1.0)
             b_glob.end_world()
         m_glob = b_glob.finalize(device=self.device)
         m_glob.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
@@ -3912,19 +3908,27 @@ class TestSolverSteelVmm(unittest.TestCase):
         from newton._src.solvers.steel.contact_torsion_device import _record_vmm_torsion_demand  # noqa: PLC0415
         from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_TORSION  # noqa: PLC0415
 
-        def _add_foot(builder, x0: float, y0: float, cfg):
+        def _add_foot(builder, x0: float, y0: float, cfg, *, sphere: bool = False):
             l0 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
             l1 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
             l2 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
             l3 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
-            builder.add_shape_box(
-                l3,
-                hx=0.05,
-                hy=0.05,
-                hz=0.05,
-                cfg=cfg,
-                custom_attributes={"steel:min_torsional_patch_radius": 0.04},
-            )
+            if sphere:
+                builder.add_shape_sphere(
+                    l3,
+                    radius=0.05,
+                    cfg=cfg,
+                    custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+                )
+            else:
+                builder.add_shape_box(
+                    l3,
+                    hx=0.05,
+                    hy=0.05,
+                    hz=0.05,
+                    cfg=cfg,
+                    custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+                )
             j0 = builder.add_joint_prismatic(
                 -1, l0, parent_xform=wp.transform((x0, y0, 0.049), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
             )
@@ -3933,16 +3937,19 @@ class TestSolverSteelVmm(unittest.TestCase):
             j3 = builder.add_joint_revolute(l2, l3, axis=(0.0, 0.0, 1.0))
             builder.add_articulation([j0, j1, j2, j3])
 
-        # 2048 worlds: World 0 has 4 feet (32 base <= 32 mapped, + 4 spin = 36 > 32 mapped, < 128 hard cap).
-        # Worlds 1..2047 have 1 foot (8 base + 1 spin = 9 <= 32).
+        # 2048 worlds: World 0 has 2 boxes (28 base) + 1 sphere (3 base) = 31 base <= 32 mapped, + 3 spin = 34 > 32 (< 128 hard cap).
+        # Worlds 1..2047 have 1 box foot (14 base + 1 spin = 15 <= 32).
         b = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(b)
         cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
         for w_idx in range(2048):
             b.begin_world()
-            n_feet = 4 if w_idx == 0 else 1
-            for k in range(n_feet):
-                _add_foot(b, 0.25 * k, 0.0, cfg)
+            if w_idx == 0:
+                _add_foot(b, 0.0, 0.0, cfg, sphere=False)
+                _add_foot(b, 0.25, 0.0, cfg, sphere=False)
+                _add_foot(b, 0.50, 0.0, cfg, sphere=True)
+            else:
+                _add_foot(b, 0.0, 0.0, cfg, sphere=False)
             b.add_ground_plane(cfg=cfg)
             b.end_world()
         model = b.finalize(device=self.device)
