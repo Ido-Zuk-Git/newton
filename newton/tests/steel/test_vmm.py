@@ -3480,11 +3480,11 @@ class TestSolverSteelVmm(unittest.TestCase):
             m.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
             return m
 
-        # Exercise BOTH shared torsion links (max_rows=512) and global torsion links (max_rows=4096).
+        # Exercise BOTH shared torsion links (max_rows=512) and global torsion links (max_rows=6144).
         # Persistent patches (friction_anchor_beta=0.2) include normal-only rows so sliding_used > normal_budget
         # rescaling executes on both shared and global link kernels.
         seen_link_modes: set[bool] = set()
-        for max_rows, worlds, anchor_beta in ((512, 256, 0.2), (4096, 64, 0.2)):
+        for max_rows, worlds, anchor_beta in ((512, 256, 0.2), (6144, 64, 0.2)):
             model = _build_torsion_model(worlds)
             pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
             contacts = pipe.contacts()
