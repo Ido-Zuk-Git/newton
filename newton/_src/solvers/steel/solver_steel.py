@@ -6680,13 +6680,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Copy this solver's cross-step state into ``history``.
 
         Call it between steps, at the point the history should be restored to. The copies are launched
-        on the device without host synchronization and can be captured in a CUDA graph.
+        on the device without host synchronization and can be captured in a CUDA graph, except with
+        ``double_buffer`` and ``update_mass_matrix_interval > 1``, where the host chooses the buffer set.
 
         Args:
             history: A history allocated by :meth:`step_history` of this solver.
 
         .. experimental::
         """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot save the step history of a closed SolverSteel.")
         history._save(self)
 
     def restore_step_history(self, history: StepHistory, world_mask: wp.array[wp.bool] | None = None) -> None:
@@ -6701,7 +6704,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         and the restore does not repeat; map the capacity first (see :meth:`prepare_for_capture`).
 
         The copies are launched on the device without host synchronization and can be captured in a
-        CUDA graph.
+        CUDA graph, with the same exception as :meth:`save_step_history`.
 
         Args:
             history: A history filled by :meth:`save_step_history` of this solver.
@@ -6728,6 +6731,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         .. experimental::
         """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot read the step history of a closed SolverSteel.")
         return history._mismatches(self)
 
     def _retake_status_snapshot(self) -> None:

@@ -30,6 +30,7 @@ ROWS = {
     "warn_constraint_overflow": False,
 }
 WARM = {**ROWS, "contact_warmstart": True}
+LATEST = {"contact_matching": "latest"}
 
 CONTACT_CONFIGS = {
     "warm_start_anchors": ({**WARM, "velocity_iterations": 2}, {"contact_matching": "latest"}, {}),
@@ -255,23 +256,36 @@ def test_restore_replays_sleeping_islands(test, device):
 
 def test_restore_replays_articulated_scenes(test, device):
     """Replay carried kinematics, delayed velocity terms, rod momenta and Dahl history, and loop closures."""
+    latest = {"contact_matching": "latest"}
     configs = {
         "carried_kinematics": (
             _contact_scene(device),
             {"iterations": 8, "reuse_kinematics": True, "velocity_terms_theta": 0.5, "drive_stiffness_theta": 0.5},
             1.0 / 200.0,
+            {},
         ),
         "rod_carried": (
             _rod(device, inextensible=True),
             {"articulated_contact_response": "propagation", "iterations": 16},
             1.0 / 240.0,
+            {},
         ),
-        "rod_dahl": (_rod(device, inextensible=False), {"iterations": 16}, 1.0 / 240.0),
+        "rod_dahl": (_rod(device, inextensible=False), {"iterations": 16}, 1.0 / 240.0, {}),
+        # Warm start seeds each step's loop-closure rows with the last step's closure impulses.
+        "warm_loop_closures": (
+            _four_bars(device),
+            {"articulated_contact_response": "propagation", "contact_warmstart": True, "iterations": 4},
+            DT,
+            latest,
+        ),
     }
-    for name, (model, options, dt) in configs.items():
+    for name, (model, options, dt, pipeline_options) in configs.items():
         with test.subTest(name):
             sim = _Sim(
-                model, {"articulation_constraint_max": 256, "warn_constraint_overflow": False, **options}, {}, dt=dt
+                model,
+                {"articulation_constraint_max": 256, "warn_constraint_overflow": False, **options},
+                pipeline_options,
+                dt=dt,
             )
             _check_replay(test, sim, 20, 6)
 
@@ -336,9 +350,7 @@ def test_restore_replays_under_graph_capture(test, device):
 
 def test_masked_restore_selects_worlds(test, device):
     """Restore one world of an articulated scene: it replays, and the other worlds keep their own trajectory."""
-    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-    builder.replicate(_build_four_bar(tip_limits=(-0.3, 0.3)), WORLDS)
-    model = builder.finalize(device=device)
+    model = _four_bars(device)
     options = {
         "iterations": 16,
         "enable_joint_limits": True,
@@ -398,6 +410,63 @@ def test_masked_restore_rejects_shared_history(test, device):
         sim.solver.restore_step_history(history, world_mask=mask)
 
 
+def test_masked_restore_maps_global_closures(test, device):
+    """A masked restore treats a global articulation's loop closure as global, not as world 0's."""
+    model = _four_bars(device, global_four_bar=True)
+    # Swing every mechanism so its closure impulses change from step to step.
+    model.joint_qd.assign(np.full(model.joint_dof_count, 1.5, dtype=np.float32))
+    sim = _Sim(model, {"articulated_contact_response": "propagation", "friction_anchor_beta": 0.0}, None)
+    sim.run(10)
+    history = sim.solver.step_history()
+    sim.solver.save_step_history(history)
+    impulse = sim.solver._propagation_connect_impulse
+    saved = impulse.numpy()
+    sim.run(3)
+    current = impulse.numpy()
+    # The mask's last entry selects global entities.
+    closure_world = model.articulation_world.numpy()[sim.solver._connect_art_np]
+    closure_world = np.where(closure_world < 0, WORLDS, closure_world)
+    for selected in (0, WORLDS):
+        impulse.assign(current)
+        mask = np.zeros(WORLDS + 1, dtype=bool)
+        mask[selected] = True
+        sim.solver.restore_step_history(history, world_mask=wp.array(mask, dtype=wp.bool, device=device))
+        restored = impulse.numpy()
+        for rows, expected in ((closure_world == selected, saved), (closure_world != selected, current)):
+            test.assertFalse(np.array_equal(saved[rows], current[rows]))
+            np.testing.assert_array_equal(restored[rows], expected[rows])
+
+
+def test_capture_rejects_host_buffer_parity(test, device):
+    """Refuse to capture a save or restore whose double-buffered mass matrices the host selects."""
+    sim = _Sim(_contact_scene(device), {**WARM, "double_buffer": True, "update_mass_matrix_interval": 2}, LATEST)
+    sim.run(3)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history)
+    for method in (sim.solver.save_step_history, sim.solver.restore_step_history):
+        with test.assertRaisesRegex(RuntimeError, "double_buffer"), wp.ScopedCapture(device=device):
+            method(history)
+    sim.solver.restore_step_history(history)
+
+
+def test_closed_solver_rejects_history(test, device):
+    """Refuse every history operation once the solver is closed."""
+    sim = _Sim(_contact_scene(device), WARM, LATEST)
+    sim.run(3)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history)
+    sim.solver.close()
+    for method in (
+        sim.solver.save_step_history,
+        sim.solver.restore_step_history,
+        sim.solver.step_history_mismatches,
+    ):
+        with test.assertRaisesRegex(RuntimeError, "closed"):
+            method(history)
+    with test.assertRaisesRegex(RuntimeError, "closed"):
+        sim.solver.step_history(sim.pipeline)
+
+
 def test_history_belongs_to_its_solver(test, device):
     """Refuse a restore before any save and a history of another solver."""
     model = _contact_scene(device)
@@ -411,6 +480,14 @@ def test_history_belongs_to_its_solver(test, device):
         second.restore_step_history(history)
     test.assertIn("friction_patches.previous.anchor_a", history.buffer_names)
     test.assertGreater(history.nbytes, 0)
+
+
+def _four_bars(device, global_four_bar=False):
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(_build_four_bar(tip_limits=(-0.3, 0.3)), WORLDS)
+    if global_four_bar:
+        builder.add_builder(_build_four_bar(), xform=wp.transform(wp.vec3(0.0, 1.0, 0.0), wp.quat_identity()))
+    return builder.finalize(device=device)
 
 
 def _rod(device, inextensible):
@@ -444,6 +521,9 @@ for _fn in (
     test_restore_replays_under_graph_capture,
     test_masked_restore_selects_worlds,
     test_masked_restore_rejects_shared_history,
+    test_masked_restore_maps_global_closures,
+    test_capture_rejects_host_buffer_parity,
+    test_closed_solver_rejects_history,
     test_history_belongs_to_its_solver,
 ):
     add_function_test(TestSteelStepHistory, _fn.__name__, _fn, devices=get_cuda_test_devices())

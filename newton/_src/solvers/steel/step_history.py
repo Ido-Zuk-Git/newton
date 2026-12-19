@@ -78,6 +78,7 @@ class StepHistory:
                 self._fields.append(_Field(*buffer))
         self._patches = solver._friction_patches if solver._friction_anchors_enabled else None
         self._row_world = _row_worlds(solver, self._fields)
+        self._host_parity = any(field.name.startswith("mass_factor.H_set") for field in self._fields)
         self._buffer_index = 0
         self._saved = False
 
@@ -102,6 +103,7 @@ class StepHistory:
 
     def _save(self, solver: SolverSteel) -> None:
         self._owner(solver)
+        self._check_capture(solver, "save_step_history")
         for field in self._fields:
             live = field.live()
             count = live.shape[0]
@@ -114,6 +116,7 @@ class StepHistory:
         self._owner(solver)
         if not self._saved:
             raise RuntimeError("restore_step_history needs a history filled by save_step_history.")
+        self._check_capture(solver, "restore_step_history")
         if world_mask is not None:
             shared = [field.name for field in self._fields if field.rows not in (*_WORLD_ROWS, _ROWS_TAG)]
             if shared:
@@ -153,6 +156,11 @@ class StepHistory:
             # Rows past the saved contact count may hold the discarded steps' patches; the next build clears them.
             patches._clean_from.fill_(patches._active_capacity)
         self._solver()._buffer_index = self._buffer_index
+
+    def _check_capture(self, solver: SolverSteel, method: str) -> None:
+        # The host picks which mass-matrix set a step uses, and a graph cannot replay that choice.
+        if self._host_parity and solver.model.device.is_capturing:
+            raise RuntimeError(f"{method} cannot be captured with double_buffer and update_mass_matrix_interval > 1.")
 
     def _mismatches(self, solver: SolverSteel) -> list[str]:
         self._owner(solver)
@@ -235,6 +243,8 @@ def _history_buffers(solver: SolverSteel):
             yield f"velocity_terms.{name}", (lambda n=name: solver._ivt_buffers[n]), _ROWS_DOF, None
     if solver._connect_count and solver._articulated_contact_response != "immediate":
         yield "propagation.connect_anchor", attr(solver, "_propagation_connect_anchor"), _ROWS_CONNECT, None
+        # Seeds the next step's closure rows under contact_warmstart.
+        yield "propagation.connect_impulse", attr(solver, "_propagation_connect_impulse"), _ROWS_CONNECT, None
     if getattr(solver, "_propagation_colored", False) and getattr(solver, "_color_step", None) is not None:
         yield "propagation.color_step", attr(solver, "_color_step"), _ROWS_SHARED, None
 
@@ -367,7 +377,7 @@ def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | No
             )
             values = canonical(np.repeat(joint_world, np.diff(starts)))
         elif kind == _ROWS_CONNECT:
-            values = canonical(solver._connect_world.numpy())
+            values = canonical(model.articulation_world.numpy()[solver._connect_art_np])
         else:
             raise AssertionError(kind)
         cache[kind] = values
