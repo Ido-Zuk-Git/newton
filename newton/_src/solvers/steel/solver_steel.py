@@ -6708,11 +6708,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         and the restore does not repeat; map the capacity first (see :meth:`prepare_for_capture`).
 
         The tags in :attr:`StepHistory.tag_names <newton.solvers.SolverSteel.StepHistory.tag_names>` are
-        restored as saved. The solver and the contact matcher compare them only with each other, never
-        with the live contact generation, so they stay valid while that counter advances. Collide into
-        the ``Contacts`` the history was saved with before the next step: a step before the collide, or
-        another ``Contacts`` buffer, finds no matching contact history and starts it cold without an
-        error. Pass ``contacts`` to check the buffer.
+        restored as saved and compared for equality only; contact generations only grow, so a restored
+        tag cannot alias a later frame. The solver uses the restored contact history on the saved contact
+        set itself or on a new set the contact matcher matched against it, so collide into the
+        ``Contacts`` the history was saved with before the next step. A step on any other contact set,
+        such as a later frame of the same buffer or another ``Contacts`` buffer, starts that history cold
+        without an error. Pass ``contacts`` to check the buffer.
 
         A restore copies into the solver's existing arrays and never replaces them, so CUDA graphs
         captured before it stay valid. The copies are launched on the device without host
@@ -6727,15 +6728,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 masked restore requires a history without them (see
                 :attr:`StepHistory.world_maskable <newton.solvers.SolverSteel.StepHistory.world_maskable>`).
             contacts: The contact buffer the next steps will use. When given, raise :class:`ValueError`
-                if it is not the one the saved contact history belongs to. Reads the history back from
-                the device, so leave it ``None`` under CUDA graph capture.
+                if the saved warm-start, sleep or matching history refers to another buffer; a history
+                saved before any contact pass refers to none. Reads the history back from the device, so
+                leave it ``None`` under CUDA graph capture.
 
         .. experimental::
         """
         if self._vmm_closed:
             raise RuntimeError("Cannot restore a closed SolverSteel.")
         if contacts is not None:
-            history._check_contacts(self._ws_contact_streams.get(contacts, 0))
+            history._check_contacts(self, contacts)
         history._restore(self, self._normalize_reset_world_mask(world_mask))
 
     def step_history_mismatches(self, history: StepHistory) -> dict[str, StepHistory.Mismatch]:

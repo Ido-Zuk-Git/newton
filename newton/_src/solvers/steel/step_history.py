@@ -17,6 +17,7 @@ from .friction_patches import _CARRIED_HISTORY_FIELDS, WARP_DETERMINISM_OFF
 
 if TYPE_CHECKING:
     from ...sim.collide import CollisionPipeline
+    from ...sim.contacts import Contacts
     from .solver_steel import SolverSteel
 
 wp.set_module_options(WARP_DETERMINISM_OFF)
@@ -100,6 +101,7 @@ class StepHistory:
                 seen.add(array.ptr)
                 self._fields.append(_Field(*buffer))
         self._patches = solver._friction_patches if solver._friction_anchors_enabled else None
+        self._matcher = matcher
         self._row_world = _row_worlds(solver, self._fields)
         self._host_parity = any(field.name.startswith("mass_factor.H_set") for field in self._fields)
         self._buffer_index = 0
@@ -200,15 +202,21 @@ class StepHistory:
             patches._clean_from.fill_(patches._active_capacity)
         self._solver()._buffer_index = self._buffer_index
 
-    def _check_contacts(self, stream: int) -> None:
+    def _check_contacts(self, solver: SolverSteel, contacts: Contacts) -> None:
         if not self._saved:
             raise RuntimeError("restore_step_history needs a history filled by save_step_history.")
-        for name in ("warm_start.history_stream", "sleeping.contact_force_history_stream"):
+        # Each owner numbers the Contacts buffers it has seen from 1; 0 means the history names none.
+        owners = [
+            ("warm_start.history_stream", solver._ws_contact_streams),
+            ("sleeping.contact_force_history_stream", solver._ws_contact_streams),
+        ]
+        if "contact_matcher.prev_frame" in self.buffer_names:
+            owners.append(("contact_matcher.prev_frame", self._matcher._buffer_ids))
+        for name, ids in owners:
             fields = [field for field in self._fields if field.name == name]
             saved = int(fields[0].storage.numpy()[0]) if fields else 0
-            # Stream ids start at 1; 0 means no contacts were solved before the save.
-            if saved and saved != stream:
-                raise ValueError("restore_step_history got another Contacts than the saved contact history.")
+            if saved and saved != ids.get(contacts, 0):
+                raise ValueError(f"restore_step_history got another Contacts than the one {name} refers to.")
 
     def _check_capture(self, solver: SolverSteel, method: str) -> None:
         # The host picks which mass-matrix set a step uses, and a graph cannot replay that choice.
@@ -252,7 +260,9 @@ def _compare(saved: np.ndarray, current: np.ndarray) -> StepHistory.Mismatch:
     count = int(np.count_nonzero(differ))
     if not count:
         return StepHistory.Mismatch(0, 0.0)
-    delta = np.abs(saved[differ].astype(np.float64) - current[differ].astype(np.float64))
+    # Exact integer differences: 64-bit integers do not fit a float64 mantissa.
+    wide = np.float64 if saved.dtype.kind == "f" else (np.int64 if saved.dtype.itemsize < 8 else object)
+    delta = np.abs(saved[differ].astype(wide) - current[differ].astype(wide)).astype(np.float64)
     return StepHistory.Mismatch(count, float(np.nan_to_num(delta, nan=np.inf).max()))
 
 

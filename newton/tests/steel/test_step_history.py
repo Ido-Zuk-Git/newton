@@ -531,14 +531,17 @@ def test_history_reports_saved_buffers(test, device):
 
 
 def test_restore_checks_contacts(test, device):
-    """Refuse a contact buffer other than the one the saved contact history belongs to."""
-    sim = _Sim(_contact_scene(device), WARM, LATEST)
-    sim.run(5)
-    history = sim.solver.step_history(sim.pipeline)
-    sim.solver.save_step_history(history)
-    with test.assertRaisesRegex(ValueError, "Contacts"):
-        sim.solver.restore_step_history(history, contacts=sim.pipeline.contacts())
-    sim.solver.restore_step_history(history, contacts=sim.contacts)
+    """Refuse a contact buffer other than the one the saved warm-start or matching history refers to."""
+    for name, options in {"warm_start.history_stream": WARM, "contact_matcher.prev_frame": {}}.items():
+        with test.subTest(name):
+            sim = _Sim(_contact_scene(device), options, LATEST)
+            sim.run(5)
+            history = sim.solver.step_history(sim.pipeline)
+            sim.solver.save_step_history(history)
+            test.assertEqual("warm_start.history_stream" in history.buffer_names, options is WARM)
+            with test.assertRaisesRegex(ValueError, name):
+                sim.solver.restore_step_history(history, contacts=sim.pipeline.contacts())
+            sim.solver.restore_step_history(history, contacts=sim.contacts)
 
 
 def test_history_belongs_to_its_solver(test, device):
