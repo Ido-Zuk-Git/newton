@@ -3456,7 +3456,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             row_schedule: Row order of the matrix-free sweeps.
                 ``"interleaved"`` sweeps every row family in each iteration: the dense rows,
                 the free-body contact rows, then the joint-friction rows and the velocity limits.
-                Every schedule sweeps the joint-friction rows after the contact rows of each sweep.
+                Every schedule sweeps the joint-friction rows after the contact rows of each sweep and
+                of each pinch block solve.
                 ``"contact_then_internal"``
                 runs every iteration of the contact rows first, then every iteration of the
                 internal rows (drive, mimic, connect, joint-limit and joint-friction rows) and

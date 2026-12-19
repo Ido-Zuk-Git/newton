@@ -18,7 +18,8 @@ resting on the table converges at the mass ratio again, between the block that h
 row the sweep solves alone: at 2 substeps x 16 iterations two descending arms pressed such a box 5 mm into the table.
 
 The search runs once per step (the rows are fixed for the step); every sweep of the step then solves the blocks at its
-iteration boundaries (``SolverSteel._launch_pgs_solve``), and a step without a block keeps the fused sweep.
+iteration boundaries (``SolverSteel._launch_pgs_solve``), and a step without a block keeps the fused sweep. Each block
+solve ends with its world's joint-friction rows, so no contact row moves a joint after its friction row.
 """
 
 from __future__ import annotations
@@ -29,7 +30,12 @@ import numpy as np
 import warp as wp
 
 from .friction_patches import WARP_DETERMINISM_OFF
-from .kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_LOCAL_SOLVE_OWNER_GENERAL
+from .kernels import (
+    PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_JOINT_FRICTION,
+    PGS_LOCAL_SOLVE_OWNER_GENERAL,
+)
 from .pinch import (
     INNER_IMMEDIATE,
     KG,
@@ -546,6 +552,44 @@ def _solve_kernel(free_members: bool):
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(immediate_block_solve)
 
 
+@wp.kernel(enable_backward=False)
+def _joint_friction_after_blocks(
+    blk_ng: wp.array[int],
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    world_dof_indices: wp.array2d[int],
+    rhs: wp.array2d[float],
+    diag: wp.array2d[float],
+    row_mu: wp.array2d[float],
+    J: wp.array3d[float],
+    Y: wp.array3d[float],
+    omega: float,
+    impulses: wp.array2d[float],
+    v_out: wp.array[float],
+):
+    """The joint-friction rows of each world with a block, the sweep's update against the velocity the blocks left."""
+    world = wp.tid()
+    if blk_ng[world] == 0:
+        return
+    for r in range(wp.min(row_count[world], row_type.shape[1])):
+        denom = diag[world, r]
+        if row_type[world, r] != PGS_CONSTRAINT_TYPE_JOINT_FRICTION or denom <= 0.0:
+            continue
+        residual = rhs[world, r]
+        for d in range(J.shape[2]):
+            dof = world_dof_indices[world, d]
+            if dof >= 0:
+                residual += J[world, r, d] * v_out[dof]
+        old = impulses[world, r]
+        new = wp.clamp(old - omega * residual / denom, -row_mu[world, r], row_mu[world, r])
+        impulses[world, r] = new
+        if new != old:
+            for d in range(J.shape[2]):
+                dof = world_dof_indices[world, d]
+                if dof >= 0:
+                    v_out[dof] += Y[world, r, d] * (new - old)
+
+
 class ImmediateBlock:
     """Find, build and solve the pinch blocks of the immediate response's dense rows (the search in ``pinch``)."""
 
@@ -678,3 +722,12 @@ class ImmediateBlock:
             block_dim=32 * WARP_WORLDS,
             device=self.device,
         )  # fmt: skip
+        if solver._joint_friction_warp_kernels:
+            wp.launch(
+                _joint_friction_after_blocks,
+                dim=self.worlds,
+                inputs=[sr.blk_ng, solver._constraint_count, solver._row_type, solver._world_dof_indices, rhs,
+                        solver._diag, solver._row_mu, solver._J_world, solver._Y_world, solver._relaxation],
+                outputs=[solver._impulses, solver._v_out],
+                device=self.device,
+            )  # fmt: skip
