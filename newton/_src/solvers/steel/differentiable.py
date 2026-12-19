@@ -1810,10 +1810,8 @@ class DifferentiableStep:
                     int(solver._regularization_enabled),
                     solver._relaxation,
                     int(k < friction_start),
-                    int(patches),
+                    _sweep_patches(solver, patches),
                     c.ring,
-                    int(patches and solver._friction_patch_ellipsoid),
-                    c.ellipsoid_partner,
                     c.drive_bias,
                     c.drive_velocity_scale,
                     c.drive_impulse_scale,
@@ -3949,10 +3947,8 @@ class DifferentiableStep:
                     int(solver._regularization_enabled),
                     1.0,
                     0,
-                    int(patches),
+                    _sweep_patches(solver, patches),
                     c.ring,
-                    int(patches and solver._friction_patch_ellipsoid),
-                    c.ellipsoid_partner,
                     c.drive_bias,
                     c.drive_velocity_scale,
                     c.drive_impulse_scale,
@@ -4492,7 +4488,7 @@ class DifferentiableStep:
                 _ellipsoid_partners,
                 dim=solver._world_count,
                 inputs=[c.row_count, c.row_type, c.row_parent, c.row_mu],
-                outputs=[c.ellipsoid_partner],
+                outputs=[c.ellipsoid_partner, c.ring],
                 device=device,
                 record_tape=False,
             )
@@ -8045,6 +8041,13 @@ def _delassus_dense_ordered(
         world_diag[world, i] = diagonal
 
 
+def _sweep_patches(solver: SolverSteel, patches: bool) -> int:
+    """The dense sweeps' ``patches`` flag: 0 without patches, 1 with anchors, 2 with the patch ellipsoid."""
+    if not patches:
+        return 0
+    return 2 if solver._friction_patch_ellipsoid else 1
+
+
 @wp.kernel
 def _dense_pgs_sweep(
     row_count: wp.array[int],
@@ -8060,8 +8063,6 @@ def _dense_pgs_sweep(
     skip_friction: int,
     patches: int,
     ring: wp.array2d[int],
-    ellipsoid: int,
-    ellipsoid_partner: wp.array2d[int],
     drive_bias: wp.array2d[float],
     drive_velocity_scale: wp.array2d[float],
     drive_impulse_scale: wp.array2d[float],
@@ -8086,9 +8087,9 @@ def _dense_pgs_sweep(
             impulses_out[world, i] = impulses_in[world, i]
         elif _is_friction_row(kind) and skip_friction != 0:
             impulses_out[world, i] = 0.0
-        elif _coupled_first(ellipsoid, ellipsoid_partner, world, i) != -1:
+        elif _coupled_first(patches, row_type, row_parent, ring, world, i) != -1:
             # A coupled patch: the lower anchor solves both anchors' rows on the patch ellipsoid, the upper one skips.
-            first = ellipsoid_partner[world, i]
+            first = _coupled_first(patches, row_type, row_parent, ring, world, i)
             if first >= 0:
                 load = _ring_load(
                     row_type, ring, impulses_in, impulses_out, world, row_parent[world, i], i, m, pair_load
@@ -8099,7 +8100,7 @@ def _dense_pgs_sweep(
                     if ja < i:
                         impulse_a = impulses_out[world, ja]
                     w_a += C[world, i, ja] * impulse_a
-                w_a += _early_rows(ellipsoid, ellipsoid_partner, C, impulses_in, impulses_out, world, i, i)
+                w_a += _early_rows(patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i)
                 residuals[world, i] = w_a
                 w_b = rhs[world, i + 1]
                 for jb in range(m):
@@ -8107,7 +8108,7 @@ def _dense_pgs_sweep(
                     if jb < i:
                         impulse_b = impulses_out[world, jb]
                     w_b += C[world, i + 1, jb] * impulse_b
-                w_b += _early_rows(ellipsoid, ellipsoid_partner, C, impulses_in, impulses_out, world, i + 1, i)
+                w_b += _early_rows(patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i + 1, i)
                 residuals[world, i + 1] = w_b
                 w_c = rhs[world, first]
                 for jc in range(m):
@@ -8115,7 +8116,7 @@ def _dense_pgs_sweep(
                     if jc < i:
                         impulse_c = impulses_out[world, jc]
                     w_c += C[world, first, jc] * impulse_c
-                w_c += _early_rows(ellipsoid, ellipsoid_partner, C, impulses_in, impulses_out, world, first, i)
+                w_c += _early_rows(patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, first, i)
                 residuals[world, first] = w_c
                 w_d = rhs[world, first + 1]
                 for jd in range(m):
@@ -8123,7 +8124,9 @@ def _dense_pgs_sweep(
                     if jd < i:
                         impulse_d = impulses_out[world, jd]
                     w_d += C[world, first + 1, jd] * impulse_d
-                w_d += _early_rows(ellipsoid, ellipsoid_partner, C, impulses_in, impulses_out, world, first + 1, i)
+                w_d += _early_rows(
+                    patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, first + 1, i
+                )
                 residuals[world, first + 1] = w_d
                 rows = wp.vec4i(i, i + 1, first, first + 1)
                 total = row_mu[world, i] + row_mu[world, first]
@@ -8161,7 +8164,7 @@ def _dense_pgs_sweep(
                 if j < i:
                     impulse = impulses_out[world, j]
                 w += C[world, i, j] * impulse
-            w += _early_rows(ellipsoid, ellipsoid_partner, C, impulses_in, impulses_out, world, i, i)
+            w += _early_rows(patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i)
             residuals[world, i] = w
             residual = residuals[world, i]
             denom = diag[world, i]
@@ -8220,7 +8223,7 @@ def _dense_pgs_sweep(
                             impulse_k = impulses_out[world, k]
                         w_sibling += C[world, sibling, k] * impulse_k
                     w_sibling += _early_rows(
-                        ellipsoid, ellipsoid_partner, C, impulses_in, impulses_out, world, sibling, i
+                        patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, sibling, i
                     )
                     residuals[world, sibling] = w_sibling
                     trial = _friction_pair(
@@ -8258,8 +8261,6 @@ def _dense_pgs_sweep_tiled(
     skip_friction: int,
     patches: int,
     ring: wp.array2d[int],
-    ellipsoid: int,
-    ellipsoid_partner: wp.array2d[int],
     drive_bias: wp.array2d[float],
     drive_velocity_scale: wp.array2d[float],
     drive_impulse_scale: wp.array2d[float],
@@ -8284,8 +8285,8 @@ def _dense_pgs_sweep_tiled(
             impulses_out[world, i] = impulses_in[world, i]
         elif _is_friction_row(kind) and skip_friction != 0:
             impulses_out[world, i] = 0.0
-        elif _coupled_first(ellipsoid, ellipsoid_partner, world, i) != -1:
-            first = ellipsoid_partner[world, i]
+        elif _coupled_first(patches, row_type, row_parent, ring, world, i) != -1:
+            first = _coupled_first(patches, row_type, row_parent, ring, world, i)
             if first >= 0:
                 load = _ring_load(
                     row_type, ring, impulses_in, impulses_out, world, row_parent[world, i], i, m, pair_load
@@ -8300,7 +8301,7 @@ def _dense_pgs_sweep_tiled(
                             impulse_a = impulses_out[world, ja]
                         partial_a += C[world, rows[block_row], ja] * impulse_a
                     early = _early_rows(
-                        ellipsoid, ellipsoid_partner, C, impulses_in, impulses_out, world, rows[block_row], i
+                        patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, rows[block_row], i
                     )
                     r[block_row] = rhs[world, rows[block_row]] + wp.tile_extract(wp.tile_sum(wp.tile(partial_a)), 0)
                     r[block_row] = r[block_row] + early
@@ -8335,7 +8336,7 @@ def _dense_pgs_sweep_tiled(
                     impulse = impulses_out[world, j]
                 partial += C[world, i, j] * impulse
             residual = rhs[world, i] + wp.tile_extract(wp.tile_sum(wp.tile(partial)), 0)
-            residual += _early_rows(ellipsoid, ellipsoid_partner, C, impulses_in, impulses_out, world, i, i)
+            residual += _early_rows(patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i)
             residuals[world, i] = residual
             denom = diag[world, i]
             if kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
@@ -8393,7 +8394,7 @@ def _dense_pgs_sweep_tiled(
                         partial_sibling += C[world, sibling, k] * impulse_k
                     w_sibling = rhs[world, sibling] + wp.tile_extract(wp.tile_sum(wp.tile(partial_sibling)), 0)
                     w_sibling += _early_rows(
-                        ellipsoid, ellipsoid_partner, C, impulses_in, impulses_out, world, sibling, i
+                        patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, sibling, i
                     )
                     residuals[world, sibling] = w_sibling
                     trial = _friction_pair(
@@ -8635,17 +8636,24 @@ def _adj_friction_pair(
 
 
 @wp.func
-def _coupled_first(ellipsoid: int, ellipsoid_partner: wp.array2d[int], world: int, i: int):
-    """Row ``i``'s coupled-patch mark: the partner's first tangent row, -2 on an upper anchor, else -1."""
-    if ellipsoid != 0:
-        return ellipsoid_partner[world, i]
-    return -1
+def _coupled_first(
+    patches: int, row_type: wp.array2d[int], row_parent: wp.array2d[int], ring: wp.array2d[int], world: int, i: int
+):
+    """Row ``i``'s coupled-patch mark when ``patches`` is 2: the partner's first tangent row on a lower anchor's first
+    tangent row, -2 on an upper anchor's, else -1."""
+    mark = int(-1)
+    if patches == 2 and i > 0:
+        if row_type[world, i] == PGS_CONSTRAINT_TYPE_FRICTION and row_parent[world, i] == i - 1:
+            mark = ring[world, i]
+    return mark
 
 
 @wp.func
 def _early_rows(
-    ellipsoid: int,
-    ellipsoid_partner: wp.array2d[int],
+    patches: int,
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    ring: wp.array2d[int],
     C: wp.array3d[float],
     impulses_in: wp.array2d[float],
     impulses_out: wp.array2d[float],
@@ -8655,9 +8663,9 @@ def _early_rows(
 ):
     """Residual of ``row`` from upper-anchor rows after ``i`` that a coupled patch before ``i`` already wrote."""
     total = float(0.0)
-    if ellipsoid != 0:
+    if patches == 2:
         for lower in range(i):
-            upper = ellipsoid_partner[world, lower]
+            upper = _coupled_first(patches, row_type, row_parent, ring, world, lower)
             if upper > i:
                 total += C[world, row, upper] * (impulses_out[world, upper] - impulses_in[world, upper])
                 total += C[world, row, upper + 1] * (impulses_out[world, upper + 1] - impulses_in[world, upper + 1])
@@ -9587,18 +9595,26 @@ def _ellipsoid_partners(
     row_mu: wp.array2d[float],
     # outputs
     partner: wp.array2d[int],
+    ring: wp.array2d[int],
 ):
-    """Mark each coupled patch's lower anchor with its partner's first tangent row (coupled_patch_partner)."""
+    """Mark each coupled patch's lower anchor with its partner's first tangent row (coupled_patch_partner).
+
+    The dense sweeps read the marks from the ring's friction rows, which carry no region label.
+    """
     world = wp.tid()
     m = row_count[world]
     for i in range(m):
         partner[world, i] = -1
+        if row_type[world, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+            ring[world, i] = -1
     for n in range(m):
         if row_type[world, n] == PGS_CONSTRAINT_TYPE_CONTACT and n + 2 < m:
             other = coupled_patch_partner(row_parent, row_mu, world, n)
             if other > n and other + 2 < m:
                 partner[world, n + 1] = other + 1
                 partner[world, other + 1] = -2
+                ring[world, n + 1] = other + 1
+                ring[world, other + 1] = -2
 
 
 @wp.func

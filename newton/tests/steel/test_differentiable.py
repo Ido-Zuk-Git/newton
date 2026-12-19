@@ -1666,8 +1666,6 @@ def _pair_sweep(device, a, c, d, rhs, seed=(0.0, 1.0, 0.0)):
                 0,
                 0,
                 array([[0, 0, 0]], int),
-                0,
-                array([[-1, -1, -1]], int),
                 *(array([[0.0]]) for _ in range(4)),
                 array([[0.0, 0.0, 0.0]]),
             ],
