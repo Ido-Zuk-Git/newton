@@ -4211,7 +4211,8 @@ class TestSolverSteelVmm(unittest.TestCase):
         """4B-P1: dense+grouped J/Y VMM on serial & colored propagation routes with mixed self-contact, torsion retry, and exclusions."""
         from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_TORSION  # noqa: PLC0415
 
-        def _add_mixed_world(builder, cfg, *, extra_self_pairs: int = 1):
+        def _add_mixed_world(builder, cfg, *, extra_self_pairs: int = 1, torsion: bool = True):
+            shape_attrs = {"steel:min_torsional_patch_radius": 0.04} if torsion else None
             # Articulation A (4 DOFs, non-adjacent l0 & l3 boxes overlapping at z=0.25 -> same-articulation self-contact).
             for pair_i in range(extra_self_pairs):
                 x0 = 0.45 * pair_i
@@ -4225,7 +4226,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                     hy=0.06,
                     hz=0.06,
                     cfg=cfg,
-                    custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+                    custom_attributes=shape_attrs,
                 )
                 builder.add_shape_box(
                     l3,
@@ -4233,7 +4234,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                     hy=0.06,
                     hz=0.06,
                     cfg=cfg,
-                    custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+                    custom_attributes=shape_attrs,
                 )
                 j0 = builder.add_joint_prismatic(
                     -1,
@@ -4261,7 +4262,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 hy=0.05,
                 hz=0.05,
                 cfg=cfg,
-                custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+                custom_attributes=shape_attrs,
             )
             k0 = builder.add_joint_prismatic(
                 -1, b0, parent_xform=wp.transform((fx, 0.0, 0.049), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
@@ -4278,20 +4279,29 @@ class TestSolverSteelVmm(unittest.TestCase):
                 hy=0.05,
                 hz=0.05,
                 cfg=cfg,
-                custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+                custom_attributes=shape_attrs,
             )
             builder.add_ground_plane(cfg=cfg)
 
         worlds = 256
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
         tmpl = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(tmpl)
-        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
-        _add_mixed_world(tmpl, cfg, extra_self_pairs=1)
+        _add_mixed_world(tmpl, cfg, extra_self_pairs=1, torsion=True)
         b = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(b)
         b.replicate(tmpl, copy_count=worlds, spacing=(2.5, 2.5, 0.0))
         model = b.finalize(device=self.device)
         model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
+
+        tmpl_nt = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(tmpl_nt)
+        _add_mixed_world(tmpl_nt, cfg, extra_self_pairs=1, torsion=False)
+        b_nt = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b_nt)
+        b_nt.replicate(tmpl_nt, copy_count=worlds, spacing=(2.5, 2.5, 0.0))
+        model_nt = b_nt.finalize(device=self.device)
+        model_nt.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING))
 
         recorded_counts: dict[bool, tuple[int, int]] = {}
         for solve_mode, same_art_prop, dev_torsion in (
@@ -4300,10 +4310,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             ("serial", False, False),
             ("colored", False, False),
         ):
-            m_run = model
-            if not dev_torsion:
-                m_run = b.finalize(device=self.device)
-                m_run.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING))
+            m_run = model if dev_torsion else model_nt
             p_run = newton.CollisionPipeline(m_run, include_static_kinematic_pairs=False)
             c_run = p_run.contacts()
             common = {
@@ -4388,11 +4395,9 @@ class TestSolverSteelVmm(unittest.TestCase):
         self.assertGreater(p_true, p_false, "True must move same-articulation contacts to propagation")
 
         # Verify colored+immediate (_color_immediate) remains excluded from dense VMM.
-        m_imm = b.finalize(device=self.device)
-        m_imm.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING))
         with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
             s_cimm = _make_vmm_solver(
-                m_imm,
+                model_nt,
                 articulated_contact_response="immediate",
                 solve_mode="colored",
                 enable_joint_limits=True,
