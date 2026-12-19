@@ -12,7 +12,7 @@ import newton
 from newton._src.solvers.steel import vmm as _vmm
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton.solvers import SolverBase, SolverSteel
-from newton.tests.steel._fixtures import _build_four_bar, _heap
+from newton.tests.steel._fixtures import CONTACT_MAX, _build_four_bar, _heap
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
 
 RUN_TO_RUN = wp.DeterministicMode.RUN_TO_RUN
@@ -512,6 +512,44 @@ def test_restore_undoes_resets(test, device):
                 np.testing.assert_array_equal(sleeping.last_parent_wrenches.numpy()[asleep], latched)
 
 
+def test_restore_replays_patch_frames(test, device):
+    """Replay the carried patch frames exactly after unrelated steps, through a sleeping pair's frozen carry."""
+    model, sled = _heap_and_sled(device)
+    options = {"contact_warmstart": True, "enable_sleeping": True, "sleep_quiet_time": 0.05, "iterations": 16}
+    sim = _Sim(model, options, {"contact_matching": "sticky"})
+    awake = sim.solver._sleeping.body_awake
+
+    def drag(steps, force):
+        wrench = np.zeros((model.body_count, 6), dtype=np.float32)
+        wrench[sled, :3] = force
+        for _ in range(steps):
+            sim.states[sim.tick % 2].body_f.assign(wrench)
+            state_in, state_out = sim.states[sim.tick % 2], sim.states[(sim.tick + 1) % 2]
+            sim.pipeline.collide(state_in, sim.contacts)
+            sim.solver.step(state_in, state_out, sim.control, sim.contacts, DT)
+            sim.tick += 1
+
+    drag(150, (3.0, 0.0, 0.0))
+    test.assertFalse(awake.numpy()[:sled].any())
+    history, end = sim.solver.step_history(sim.pipeline), sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history)
+    saved = sim.save_state()
+    # Released, the sled comes to rest and its pair is carried frozen, members included.
+    reference = sim.run(20)
+    test.assertEqual(awake.numpy()[sled], 0)
+    sim.solver.save_step_history(end)
+    patches = {name: array.numpy().copy() for name, array in end.buffers.items() if "friction_patches" in name}
+    # Unrelated steps: the sled hops, so its contacts leave the frames and return at other rows.
+    sim.load_state(saved)
+    drag(10, (3.0, 0.0, 40.0))
+    sim.load_state(saved)
+    sim.solver.restore_step_history(history, contacts=sim.contacts)
+    test.assertEqual(sim.run(20), reference)
+    sim.solver.save_step_history(end)
+    for name, array in patches.items():
+        test.assertEqual(end.buffers[name].numpy().tobytes(), array.tobytes(), name)
+
+
 def test_history_reports_saved_buffers(test, device):
     """Expose the saved contents and tags, and report how live buffers differ from them."""
     sim = _Sim(_contact_scene(device), WARM, LATEST)
@@ -565,6 +603,7 @@ def test_history_belongs_to_its_solver(test, device):
     with test.assertRaises(ValueError):
         second.restore_step_history(history)
     test.assertIn("friction_patches.previous.anchor_a", history.buffer_names)
+    test.assertIn("friction_patches.current.anchor_a", history.buffer_names)
     test.assertGreater(history.nbytes, 0)
 
 
@@ -574,6 +613,23 @@ def _four_bars(device, global_four_bar=False):
     if global_four_bar:
         builder.add_builder(_build_four_bar(), xform=wp.transform(wp.vec3(0.0, 1.0, 0.0), wp.quat_identity()))
     return builder.finalize(device=device)
+
+
+def _heap_and_sled(device):
+    """A small heap of boxes beside a wider box, the sled, resting on the ground."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.rigid_gap = 0.002
+    builder.add_ground_plane()
+    for ix, iy, iz in itertools.product(range(3), range(3), range(2)):
+        body = builder.add_body(
+            xform=wp.transform(wp.vec3((ix - 1.5) * 0.042, (iy - 1.5) * 0.042, 0.021 + iz * 0.041), wp.quat_identity())
+        )
+        builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.02)
+    sled = builder.add_body(xform=wp.transform(wp.vec3(0.5, 0.0, 0.031), wp.quat_identity()))
+    builder.add_shape_box(sled, hx=0.06, hy=0.04, hz=0.03)
+    model = builder.finalize(device=device)
+    model.rigid_contact_max = CONTACT_MAX
+    return model, sled
 
 
 def _rod(device, inextensible):
@@ -611,6 +667,7 @@ for _fn in (
     test_capture_rejects_host_buffer_parity,
     test_closed_solver_rejects_history,
     test_restore_undoes_resets,
+    test_restore_replays_patch_frames,
     test_history_reports_saved_buffers,
     test_restore_checks_contacts,
     test_history_belongs_to_its_solver,

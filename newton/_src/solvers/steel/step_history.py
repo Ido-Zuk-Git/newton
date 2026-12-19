@@ -300,12 +300,15 @@ def _history_buffers(solver: SolverSteel):
             yield f"warm_start.history_{name}", attr(solver, f"_ws_history_{name}"), _ROWS_CONTACT, None
     if solver._friction_anchors_enabled:
         patches = solver._friction_patches
-        previous = patches.previous
-        for name in sorted(_CARRIED_HISTORY_FIELDS):
-            capacity = None
-            if patches._vmm_enabled:
-                capacity = patches.capacity * (2 if name in ("keys", "indices") else 1)
-            yield f"friction_patches.previous.{name}", attr(previous, name), _ROWS_CONTACT, capacity
+        # The next step stores its current frame into the previous one, including rows it does not rebuild,
+        # such as patch members and frozen pairs, so both frames are history.
+        for frame_name in ("previous", "current"):
+            frame = getattr(patches, frame_name)
+            for name in sorted(_CARRIED_HISTORY_FIELDS):
+                capacity = None
+                if patches._vmm_enabled:
+                    capacity = patches.capacity * (2 if name in ("keys", "indices") else 1)
+                yield f"friction_patches.{frame_name}.{name}", attr(frame, name), _ROWS_CONTACT, capacity
         yield "friction_patches.previous_q", attr(patches, "previous_q"), _ROWS_CONTACT, None
     if solver._sleeping is not None:
         sleeping = solver._sleeping
