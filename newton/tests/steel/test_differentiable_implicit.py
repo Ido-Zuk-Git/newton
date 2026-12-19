@@ -656,7 +656,7 @@ def _check_cable_slip_gradient(test, device, overrides, torsion_radius=0.0):
 
 
 def test_point_friction_rolling_capsule_gradient_matches_finite_difference(test, device):
-    """A capsule rolling on its two end contacts: point friction leaves their axial friction a free internal force."""
+    """A capsule rolling on its two end contacts: point friction leaves their axial friction a free squeezing force."""
     settle, dt, radius = 3, 1.0 / 240.0, 0.02
     options = {
         k: v
