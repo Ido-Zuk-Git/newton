@@ -3480,9 +3480,9 @@ class TestSolverSteelVmm(unittest.TestCase):
             m.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
             return m
 
-        # Exercise BOTH shared torsion links (max_rows=512) and global torsion links (max_rows=2048).
+        # Exercise BOTH shared torsion links (max_rows=512) and global torsion links (max_rows=4096).
         seen_link_modes: set[bool] = set()
-        for max_rows, worlds, anchor_beta in ((512, 256, 0.2), (2048, 64, 0.0)):
+        for max_rows, worlds, anchor_beta in ((512, 256, 0.2), (4096, 64, 0.0)):
             model = _build_torsion_model(worlds)
             pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
             contacts = pipe.contacts()
@@ -3507,6 +3507,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 )
             try:
                 seen_link_modes.add(bool(vmm._mfgs_torsion_links))
+                self.assertEqual(vmm._mfgs_torsion_link_rows is None, bool(vmm._mfgs_torsion_links))
                 st = vmm.virtual_memory_stats()
                 self.assertTrue(st["dense_vmm_enabled"])
                 self.assertLess(st["mapped_dense_rows"], max_rows)
@@ -3535,12 +3536,24 @@ class TestSolverSteelVmm(unittest.TestCase):
                 wp.synchronize()
                 self.assertLess(vmm._vmm_mapped_dense_rows, max_rows)
 
-                # Confirm nonzero torsion spin impulses were actually solved.
+                # Confirm nonzero torsion spin impulses and nonzero sliding-budget tangent correction.
                 rt = vmm._row_type.numpy()
                 imp = vmm._impulses.numpy()
                 spin_mask = rt == int(PGS_CONSTRAINT_TYPE_TORSION)
                 self.assertTrue(np.any(spin_mask), "Expected active torsion spin rows")
                 self.assertGreater(float(np.max(np.abs(imp[spin_mask]))), 0.0)
+                n_cnt = int(vmm._constraint_count.numpy()[0])
+                w0_imp = imp[0, :n_cnt]
+                w0_rt = rt[0, :n_cnt]
+                # Normal rows with nonzero tangent impulses strictly below the uncoupled cone mu*fn prove rescaling.
+                rescaled = False
+                for r_idx in range(n_cnt - 2):
+                    if w0_rt[r_idx] == 0 and w0_imp[r_idx] > 0.0:
+                        t_norm = float(np.hypot(w0_imp[r_idx + 1], w0_imp[r_idx + 2]))
+                        if t_norm > 0.0 and t_norm < 0.6 * float(w0_imp[r_idx]) * 0.999:
+                            rescaled = True
+                            break
+                self.assertTrue(rescaled, "Expected nonzero coupled-ellipsoid tangent rescale on sliding+spinning foot")
                 np.testing.assert_array_equal(vmm._constraint_count.numpy(), ref._constraint_count.numpy())
                 np.testing.assert_array_equal(imp, ref._impulses.numpy())
                 np.testing.assert_array_equal(s_v0.body_q.numpy(), s_r0.body_q.numpy())
@@ -3605,8 +3618,9 @@ class TestSolverSteelVmm(unittest.TestCase):
             SolverSteel.register_custom_attributes(b)
             cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
             # World 0: 3 articulated feet -> 12 dense contacts (36 base + 3 spin = 39 > initial_rows=32).
-            # Worlds 1..127: 1 articulated foot each -> 4-corner multi-member group that must stay acyclic on retry.
-            for w_idx in range(128):
+            # Worlds 1..255: 1 articulated foot each -> 4-corner multi-member group that must stay acyclic on retry.
+            # 256 * 512 * 12 * 4 = 6 MiB (>= 4 MiB dense VMM threshold).
+            for w_idx in range(256):
                 b.begin_world()
                 n_boxes = 3 if w_idx == 0 else 1
                 for k in range(n_boxes):
