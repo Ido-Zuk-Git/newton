@@ -340,6 +340,7 @@ from .kernels import (
     zero_unattached_parent_wrenches,
 )
 from .propagation_block import PropagationBlock
+from .provider_response import ProviderPropagation
 from .rod import RodMaterial, build_propagation_rod_loop_rows
 from .sleeping import _publish_body_awake, _SleepState
 from .sparse_contact import (
@@ -1314,7 +1315,7 @@ class _SteelModelPlan:
     world_count: int
 
     @classmethod
-    def build(cls, model: Model, kinematic_dof_mask: np.ndarray) -> "_SteelModelPlan":
+    def build(cls, model: Model, kinematic_dof_mask: np.ndarray, *, dense_response: bool = False) -> "_SteelModelPlan":
         """Build the immutable response layout from physical model topology.
 
         Global articulations (world ``-1``) are solved in world 0. An articulation's tree
@@ -1382,6 +1383,10 @@ class _SteelModelPlan:
             single = np.flatnonzero(tree_count == 1)
             single_joint = first_joints[single]
             free_rigid = single[(joint_type[single_joint] == int(JointType.FREE)) & (joint_parent[single_joint] == -1)]
+            if dense_response:
+                # A provider can change every entry of L, including coupling
+                # between rotation and translation of a single free root.
+                free_rigid = free_rigid[:0]
             is_free_rigid[free_rigid] = 1
             free_rigid_body_indices = joint_child[first_joints[free_rigid]]
 
@@ -2602,6 +2607,11 @@ class SolverSteel(SolverBase, CouplingInterface):
     )
 
     # Constructor options. Most are fixed at construction; the _StepOption ones are read at every step.
+    @property
+    def _response_provider(self):
+        """Private, construction-only extension. No cross-version compatibility guarantee."""
+        return self._installed_response
+
     solve_mode = _ConstructionOption()
     iterations = _ConstructionOption()
     baumgarte = _StepOption(lambda name, value: float(value))
@@ -4213,6 +4223,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_torsion_device = bool(contact_torsion_device)
         self._compliance = None
         super().__init__(model)
+        response_provider = self._kernel_overrides.get("response_provider")
+        self._installed_response = response_provider
         self._solve_mode = solve_mode
         if model.requires_grad:
             raise NotImplementedError("SolverSteel does not support gradients (model.requires_grad=True).")
@@ -4624,9 +4636,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                         "contact torsion with contact_compliance=True",
                         self._contact_torsion_enabled and self._contact_compliance and colored,
                     ),
-                    # Sleeping is tested only with the colored sweep, not with the serial sweep's
-                    # torsion and same-articulation rows.
-                    ("enable_sleeping=True", bool(enable_sleeping) and not colored),
+                    # The provider's serial projection uses ordinary body rows only.
+                    # Native serial tree paths and torsion still require separate validation.
+                    (
+                        "enable_sleeping=True",
+                        bool(enable_sleeping)
+                        and not colored
+                        and (
+                            response_provider is None
+                            or self._contact_torsion_enabled
+                            or self._propagation_same_articulation_rows
+                        ),
+                    ),
                     (f"friction_mode={self._friction_mode!r}", self._friction_mode != "fixed_normal" and not colored),
                 )
                 if requested
@@ -4767,7 +4788,31 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._update_kinematic_state()
         # Fully kinematic free bodies are removed from the response mapping; their
         # prescribed motion enters the contact targets of the rows that touch them.
-        self._model_plan = _SteelModelPlan.build(model, self._kinematic_dof_mask_host)
+        self._model_plan = _SteelModelPlan.build(
+            model, self._kinematic_dof_mask_host, dense_response=response_provider is not None
+        )
+        if response_provider is not None:
+            if not all(callable(getattr(response_provider, name, None)) for name in ("prepare", "finish")):
+                raise TypeError("response_provider must implement prepare and finish")
+            for condition, option in (
+                # Providers address raw joint velocities. Prescribed roots can be
+                # omitted from the factored response, invalidating that indexing.
+                (np.any(self._kinematic_dof_mask_host), "kinematic DOFs"),
+                (self._ivt_buffers is not None, "implicit velocity terms"),
+                (self._enable_bilateral_preelimination, "bilateral pre-elimination"),
+                (self._velocity_iterations, "velocity iterations"),
+                (
+                    self._enable_sleeping and not callable(getattr(response_provider, "mark_awake", None)),
+                    "sleeping without mark_awake",
+                ),
+                (self._propagation_same_articulation_rows, "tree path refinement"),
+                (self._propagation_interval != 1, "deferred propagation"),
+                (self._update_mass_matrix_interval != 1, "cached mass factors"),
+                (self._mass_solve != "cholesky", "articulated-body response"),
+                (np.any(self._model_plan.loop_joint_articulation >= 0), "loop joints"),
+            ):
+                if condition:
+                    raise ValueError(f"response_provider is incompatible with {option}")
         if self._color_immediate:
             # With one responding articulation per world, each contact conflicts
             # with every other contact in that world. Its colors are singletons
@@ -4955,6 +5000,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
         )
         self._articulation_constraint_max = self._requested_dense_max_constraints
+        if self._response_provider is not None and self._connect_count:
+            raise ValueError("response_provider is incompatible with loop closures")
         self._setup_diagonal_mass(model)
         self._setup_sparse_diagonal(model)
         self._setup_sparse_mass_matrix(model)
@@ -5227,6 +5274,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_torsion_next = wp.full(propagation_torsion_shape, -1, dtype=wp.int32, device=model.device)
         self._no_torsion_radius = wp.zeros(1, dtype=wp.float32, device=model.device)
         self._allocate_propagation_buffers(model)
+        self._provider_propagation = None
+        if self._propagation_active and response_provider is not None:
+            self._provider_propagation = ProviderPropagation(self)
         if (
             self._rod_material is not None
             and self._propagation_active
@@ -8956,7 +9006,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         the dense row and response storage.
         """
         self._diagonal_mass_sizes = frozenset()
-        if not self._kernel_overrides.get("diagonal_mass", True):
+        if self._response_provider is not None or not self._kernel_overrides.get("diagonal_mass", True):
             return
         # The propagation response builds its responses from dense factors.
         if self._articulated_contact_response != "immediate":
@@ -9070,6 +9120,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._paired_response_secondary_groups = None
         self._paired_factor_coordinates = False
         self._factor_coordinate_contact_triples = False
+        if self._response_provider is not None:
+            # Paired solves cache inverse factors before prepare replaces L.
+            return
         candidate_sizes = frozenset(
             size
             for size in self._size_groups
@@ -9649,7 +9702,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._sparse_topology_groups = ()
         self._sparse_topos_by_size = {}
         if (
-            not self._kernel_overrides.get("sparse_mass_matrix", True)
+            self._response_provider is not None
+            or not self._kernel_overrides.get("sparse_mass_matrix", True)
             or self._mass_solve == "articulated_body"
             or self._sparse_diagonal_contact_solve
         ):
@@ -13146,6 +13200,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stage 4: constraint rows, responses Y = H^-1 J^T, diagonals and right-hand sides.
         self._profile_stage("rows")
+        provider = self._response_provider
+        if provider is not None:
+            provider.prepare(self, state_in, state_aug, control, contacts, dt)
         self._stage4_build_rows(state_in, state_aug, control, contacts, dt)
         if body_parent_f is not None and self._preelim_active and self._connect_count:
             wp.launch(
@@ -13159,6 +13216,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
         self._profile_stage("solve")
         self._solve_matrix_free(state_in, state_aug, contacts, dt)
+        if provider is not None:
+            provider.finish(self, state_in, state_aug, control, contacts, dt)
         if self._ivt_buffers is not None:
             self._profile_stage("velocity_terms")
             self._apply_implicit_velocity_terms(state_in, state_aug, stage3_qd, dt)
@@ -18361,7 +18420,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._propagation_serial_units:
             self._propagation_needs_body_map = True
 
-        if self._propagation_cached_response and model.device.is_cuda:
+        if self._response_provider is None and self._propagation_cached_response and model.device.is_cuda:
             cache_bodies = min(self._max_propagation_bodies, self._propagation_cached_response_body_max)
             for size in self._propagation_tree_sizes:
                 # The cached-response setup kernel covers 0/1-DOF and free-root trees only.
@@ -19549,6 +19608,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._propagation_joint_S_flat],
             device=model.device,
         )
+        if self._provider_propagation is not None:
+            # Kinematics above still drive the native twist refresh.
+            return
         material = None
         if self._rod_material is not None:
             material = self._rod_material.scatter_joint_blocks(model)
@@ -19776,7 +19838,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._propagation_body_split_seen, self._propagation_joint_split],
             device=model.device,
         )
-        for size in self._propagation_tree_sizes:
+        tree_sizes = self._propagation_tree_sizes
+        if self._provider_propagation is not None:
+            self._provider_propagation.project(self, state_aug)
+            tree_sizes = ()
+        for size in tree_sizes:
             arts = self._propagation_tree_arts[size]
             n_arts = self._propagation_tree_art_count[size]
             factor_inputs = [
@@ -20187,6 +20253,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Worlds on the cached path apply the cached responses; the tree walk skips them.
         """
+        if self._provider_propagation is not None:
+            self._provider_propagation.apply(self)
+            return
         model = self.model
         if self._propagation_cached_gemv_kernel is not None:
             wpb = _PROPAGATION_WORLDS_PER_BLOCK
@@ -21074,6 +21143,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._sparse_diagonal_contact_solve
             # Its row passes take no global torsion lists.
             and self._mfgs_torsion_link_rows is None
+            and self._provider_propagation is None  # The fused tree walk assumes the original inertia.
             and bool(self._kernel_overrides.get("propagation_latency_fused", True))
             and 0 < self._world_count <= model.device.sm_count
             # Ordered (deterministic) rows step the momentum in row order, which the loop does not.
