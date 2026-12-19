@@ -775,7 +775,7 @@ def test_spin_couples_are_reported_about_the_row_axis(test, device):
                 wp.array([0, 1], dtype=int),
                 inv_dt,
             ],
-            outputs=[wrench],
+            outputs=[wrench, None],
         )
     couple = impulse * inv_dt * axis
     np.testing.assert_allclose(contact_f.numpy()[0], [0, 0, 0, *couple], rtol=1.0e-6, atol=1.0e-9)

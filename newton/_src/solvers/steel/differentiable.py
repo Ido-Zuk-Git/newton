@@ -4405,7 +4405,7 @@ class DifferentiableStep:
                         c.patch_view if solver._friction_anchors_enabled else solver._friction_patches.view,
                         inv_dt,
                     ],
-                    outputs=[o.contact_wrench, o.dense_slot_contact, None],
+                    outputs=[o.contact_wrench, o.dense_slot_contact, None, None],
                     device=device,
                 )
                 if solver._free_rigid_angular_rows:
@@ -4435,7 +4435,7 @@ class DifferentiableStep:
                             impulses,
                             inv_dt,
                         ],
-                        outputs=[o.contact_wrench],
+                        outputs=[o.contact_wrench, None],
                         device=device,
                     )
                 if solver._contact_torsion_enabled:
@@ -4469,7 +4469,7 @@ class DifferentiableStep:
                             model.shape_body,
                             inv_dt,
                         ],
-                        outputs=[o.contact_wrench],
+                        outputs=[o.contact_wrench, None],
                         device=device,
                     )
             prescale = None
