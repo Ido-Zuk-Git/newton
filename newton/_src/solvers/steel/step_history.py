@@ -186,6 +186,9 @@ class StepHistory:
             self._restore_all()
         solver._coupling_history_snapshot_pending = False
         solver._coupling_history_restore_pending = False
+        if solver._differentiable_step is not None:
+            # The restored patch history is constant to the tape, as after an untaped step.
+            solver._differentiable_step._patch_history_buffers = None
 
     def _restore_all(self) -> None:
         for field in self._fields:

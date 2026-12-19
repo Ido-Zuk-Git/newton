@@ -2210,20 +2210,6 @@ class _FrictionGapOption(_StepOption):
         super().__set__(instance, value)
 
 
-class SteelStepHistory:
-    """Buffers of :meth:`SolverSteel.save_step_history`: the carried patch anchors and warm-start impulses."""
-
-    def __init__(self, solver: "SolverSteel"):
-        self.solver = solver
-        self.warmstart = {
-            name: wp.empty_like(value)
-            for name, value in vars(solver).items()
-            if name.startswith("_ws_") and isinstance(value, wp.array)
-        }
-        patches = solver._friction_patches
-        self.patches = patches.history_buffers() if solver._friction_anchors_enabled and patches.view.enabled else None
-
-
 class SolverSteel(SolverBase, CouplingInterface):
     """Reduced-coordinate articulated dynamics with a projected Gauss-Seidel constraint solve.
 
@@ -6871,8 +6857,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         and the restore does not repeat; map the capacity first (see :meth:`prepare_for_capture`).
 
         The tags in :attr:`StepHistory.tag_names <newton.solvers.SolverSteel.StepHistory.tag_names>` are
-        restored as saved and compared for equality only; contact generations only grow, so a restored
-        tag cannot alias a later frame. The solver uses the restored contact history on the saved contact
+        restored as saved and compared for equality only; contact generations only grow until they wrap
+        after 2**31 collisions, so before that a restored tag cannot alias a later frame. The solver uses the restored contact history on the saved contact
         set itself or on a new set the contact matcher matched against it, so collide into the
         ``Contacts`` the history was saved with before the next step. A step on any other contact set,
         such as a later frame of the same buffer or another ``Contacts`` buffer, starts that history cold
@@ -6881,6 +6867,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         A restore copies into the solver's existing arrays and never replaces them, so CUDA graphs
         captured before it stay valid. The copies are launched on the device without host
         synchronization and can be captured, with the same exception as :meth:`save_step_history`.
+        With ``differentiable=True``, a recomputed forward can restore the history before it replays its
+        steps under a :class:`warp.Tape`; the restored friction-patch history is a constant of the tape,
+        as after an untaped step.
 
         Args:
             history: A history filled by :meth:`save_step_history` of this solver.
@@ -14748,45 +14737,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._status_snapshot_event = wp.Event(device)
             wp.get_stream(device).record_event(self._status_snapshot_event)
         self._status_snapshot_checked = False
-
-    def save_step_history(self, history: SteelStepHistory | None = None) -> SteelStepHistory:
-        """Copy the history a step carries into the next (friction-patch anchors, contact warm start).
-
-        Pass a previous result of this solver to reuse its buffers, as inside a captured graph. Restore it with
-        :meth:`restore_step_history` before replaying a step, e.g. a recomputed forward inside a backward pass.
-        Requires ``update_mass_matrix_interval=1``: the mass-matrix refresh cadence and cached factors are not saved.
-
-        .. experimental::
-
-            The carried state covered may change without prior notice.
-        """
-        self._check_step_history(history)
-        if history is None:
-            history = SteelStepHistory(self)
-        for name, copy in history.warmstart.items():
-            wp.copy(copy, getattr(self, name))
-        if history.patches is not None:
-            self._friction_patches.copy_history(history.patches)
-        return history
-
-    def restore_step_history(self, history: SteelStepHistory) -> None:
-        """Restore the history saved by :meth:`save_step_history` into this solver.
-
-        .. experimental::
-
-            The carried state covered may change without prior notice.
-        """
-        self._check_step_history(history)
-        for name, copy in history.warmstart.items():
-            wp.copy(getattr(self, name), copy)
-        if history.patches is not None:
-            self._friction_patches.copy_history(history.patches, restore=True)
-
-    def _check_step_history(self, history: SteelStepHistory | None) -> None:
-        if self._update_mass_matrix_interval != 1:
-            raise ValueError("step history requires update_mass_matrix_interval=1")
-        if history is not None and history.solver is not self:
-            raise ValueError("history belongs to another solver")
 
     def differentiable_diagnostics(self, state_out: State) -> DifferentiableDiagnostics:
         """Return the per-world backward diagnostics of the step that wrote ``state_out``.

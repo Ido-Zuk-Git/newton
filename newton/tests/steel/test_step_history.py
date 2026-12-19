@@ -494,7 +494,7 @@ def test_restore_undoes_resets(test, device):
             asleep = sleeping.body_awake.numpy() == 0 if sleeping is not None else None
             reference = sim.run(6)
             if sleeping is not None:
-                # Bodies asleep throughout publish their latched wrench, which is exact run to run.
+                # Bodies asleep at the save and at the end publish their latched wrench, which is exact run to run.
                 asleep &= sleeping.body_awake.numpy() == 0
                 test.assertTrue(asleep.any())
                 latched = sleeping.last_parent_wrenches.numpy()[asleep]
