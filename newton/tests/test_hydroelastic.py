@@ -28,6 +28,7 @@ from newton._src.geometry.contact_reduction_hydroelastic import (
 )
 from newton._src.geometry.sdf_hydroelastic import (
     _MAX_DETERMINISTIC_PAIR_ISO_VOXELS,
+    _MAX_FACE_FINGERPRINT,
     _extract_mc_corner_pair,
     _mc_corner_offset,
     classify_hydroelastic_contact,
@@ -4098,9 +4099,10 @@ def test_hydroelastic_traversal_buffers_have_headroom(test, device):
     test.assertEqual(reducer.contact_nbin_entry.shape[0], 0)
 
 
-def _build_bare_hydroelastic_sdf(device, deterministic, total_num_active_tiles=2048):
+def _build_bare_hydroelastic_sdf(device, deterministic, total_num_active_tiles=2048, config=None):
     """Build a HydroelasticSDF from sizes alone; one iso voxel slot per 256 active tiles."""
     return HydroelasticSDF(
+        config=config,
         num_shape_pairs=1,
         total_num_tiles=8 * total_num_active_tiles,
         total_num_active_tiles=total_num_active_tiles,
@@ -4126,7 +4128,7 @@ def test_buffer_overflow_warning(test, device):
     n_peaks = hydro._stage_count_peak.shape[0]
 
     def set_peaks(**peaks):
-        index = {"voxels": 4, "faces": 5, "pair_voxels": 6}
+        index = {"broad": 0, "voxels": 4, "faces": 5, "pair_voxels": 6, "hashtable": 7}
         values = np.zeros(n_peaks, dtype=np.int32)
         for name, value in peaks.items():
             values[index[name]] = value
@@ -4149,8 +4151,29 @@ def test_buffer_overflow_warning(test, device):
     with test.assertWarnsRegex(newton.NewtonWarning, r"face contacts: .*deterministic limit.*NOT_GUARANTEED"):
         hydro._warn_buffer_overflow()
 
+    # The counter sums the voxels of every pair over the limit.
     set_peaks(pair_voxels=3)
-    with test.assertWarnsRegex(newton.NewtonWarning, r"one shape pair: 3 over the deterministic limit"):
+    with test.assertWarnsRegex(
+        newton.NewtonWarning, r"3 iso voxels dropped across shape pairs exceeding the per-pair limit of 419,430"
+    ):
+        hydro._warn_buffer_overflow()
+
+    # The same read returns the failed hashtable inserts, which the poll reports in its own warning.
+    set_peaks(hashtable=5)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        test.assertEqual(hydro._warn_buffer_overflow(), 5)
+    test.assertEqual(caught, [], "Hashtable failures alone are not a buffer overflow")
+
+    # A buffer_fraction below 1 shrinks every buffer, so the warning names it before the multiplier.
+    hydro = _build_bare_hydroelastic_sdf(
+        device, deterministic=False, config=HydroelasticSDF.Config(buffer_fraction=0.25)
+    )
+    set_peaks(broad=hydro.max_num_blocks_broad + 1)
+    with test.assertWarnsRegex(
+        newton.NewtonWarning,
+        r"broad phase blocks: .*increase HydroelasticSDF.Config.buffer_fraction \(now 0.25\) or buffer_mult_broad",
+    ):
         hydro._warn_buffer_overflow()
 
 
@@ -4202,6 +4225,11 @@ def test_deterministic_many_worlds_keep_all_iso_voxels(test, device):
         test.assertGreater(voxel_count, _MAX_DETERMINISTIC_PAIR_ISO_VOXELS, "Scene too small to exercise the limit")
         test.assertLessEqual(voxel_count, hydro.max_num_iso_voxels, "Iso voxel buffer overflowed")
         test.assertEqual(int(hydro._pair_voxel_overflow.numpy()[0]), 0)
+        # Fingerprints count from each pair's first voxel, so they stay below the bit that sort keys reserve.
+        face_count = min(int(hydro.contact_reduction.contact_count.numpy()[0]), hydro.max_num_face_contacts)
+        fingerprints = hydro.contact_reduction.reducer.contact_fingerprints.numpy()[1 : face_count + 1]
+        test.assertGreater(face_count, 0)
+        test.assertLess(int(fingerprints.max()), _MAX_FACE_FINGERPRINT)
 
         count = int(contacts.rigid_contact_count.numpy()[0])
         shape0 = contacts.rigid_contact_shape0.numpy()[:count]

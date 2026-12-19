@@ -378,7 +378,7 @@ _TILE_THREADS = 64
 # Block-size range of the serial kernels, whose threads each walk one articulation (or one row of it).
 _SERIAL_KERNEL_MIN_BLOCK_DIM = 8
 _SERIAL_KERNEL_MAX_BLOCK_DIM = 64
-_SERIAL_KERNEL_BLOCK_DIMS = (8, 16, 32, 64, 128, 256, 512, 1024)
+_SERIAL_KERNEL_BLOCK_DIMS = (8, 16, 32, 64, 128, 256, 512)
 # PhysX's default rigid-body angular damping [1/s].
 _DEFAULT_ANGULAR_DAMPING = 0.05
 # Namespace of the PhysX-schema custom attributes registered by register_custom_attributes().
@@ -3120,8 +3120,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 anchor-distance bounds of root DISTANCE joints, as unilateral rows. When ``False``
                 or ``None`` (the default), all of these limits are ignored and use no
                 ``articulation_constraint_max`` capacity; with ``None`` the constructor also warns
-                if a tree PRISMATIC, REVOLUTE or D6 DOF has a limit below ``MAXVAL`` in magnitude, leaving
-                out DOFs that are kinematic at construction and joints another coupled entry simulates.
+                if a tree PRISMATIC, REVOLUTE or D6 DOF that is not kinematic at construction has a limit
+                below ``MAXVAL`` in magnitude, or such a root DISTANCE joint has a bound these rows enforce,
+                leaving out joints another coupled entry simulates.
                 The attribute reads ``False`` for both. Ignoring limits by default matches the Steel
                 reference implementation this solver is ported from.
             joint_limit_activation_gap: Distance from a finite position limit [m or rad] at
@@ -3244,8 +3245,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 or without response DOFs, at most the pipeline's contact capacity, plus twelve rows per
                 free body with velocity limits. The result is at least 512 and at most 1024: every world
                 pays for the capacity in memory (about 170 bytes per row) and, at large world counts, in
-                sweep time, whether it uses the rows or not. Under the ``"propagation"`` response, or
-                without free bodies, it is 512. The attribute reads the resolved capacity. An explicit
+                sweep time, whether it uses the rows or not. The estimate counts every shape pair of the
+                world, also pairs that cannot touch, so about 12 free shapes on a ground plane (8 with
+                rolling and spin friction) already get 1024 rows, about 86 KiB more per world than 512.
+                Under the ``"propagation"`` response, or without shapes, it counts only the velocity-limit
+                rows, and without free bodies it is 512. The attribute reads the resolved capacity. An explicit
                 value is used as given. On CUDA, once these rows no longer fit the sweep's
                 shared memory beside ``articulation_constraint_max`` and the world's response DOFs
                 (about 12,000 in total), the sweep keeps their impulses in global memory: the
@@ -7179,17 +7183,32 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Warn that the finite position limits of dynamic tree joint DOFs are ignored, if any DOF has one."""
         if not model.joint_count:
             return
-        limit_joint = np.isin(
-            model.joint_type.numpy(), (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6))
-        ) & (model.joint_articulation.numpy() >= 0)
+        joint_type = model.joint_type.numpy()
+        joint_articulation = model.joint_articulation.numpy()
+        dof_start = model.joint_qd_start.numpy()
+        lower = model.joint_limit_lower.numpy()
+        upper = model.joint_limit_upper.numpy()
+        # Limits cannot move a kinematic DOF, so only DOFs dynamic at construction count.
+        dynamic = self._kinematic_dof_mask_host == 0
+        simulated = joint_articulation >= 0
         if isinstance(model, ModelView):
             # Another coupled entry or the coupling algorithm simulates these joints.
-            limit_joint[model.coupling_disabled_joints.numpy()] = False
-        # Limits cannot move a kinematic DOF, so only DOFs dynamic at construction count.
-        limit_dof = np.repeat(limit_joint, np.diff(model.joint_qd_start.numpy())) & (self._kinematic_dof_mask_host == 0)
-        # Bounds at or beyond the builder's unlimited default MAXVAL get no row when limits are enabled.
-        finite = (np.abs(model.joint_limit_lower.numpy()) < MAXVAL) | (np.abs(model.joint_limit_upper.numpy()) < MAXVAL)
+            simulated[model.coupling_disabled_joints.numpy()] = False
+        limit_joint = (
+            np.isin(joint_type, (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6))) & simulated
+        )
+        limit_dof = np.repeat(limit_joint, np.diff(dof_start)) & dynamic
+        # The builder's default +/-MAXVAL bounds stand for unlimited joints, so only tighter ones count.
+        finite = (np.abs(lower) < MAXVAL) | (np.abs(upper) < MAXVAL)
         limited = int(np.count_nonzero(limit_dof & finite))
+        # A root DISTANCE joint holds its anchor-distance bounds on its first DOF, as the limit rows read them.
+        distance = np.flatnonzero(
+            (joint_type == int(JointType.DISTANCE)) & simulated & (model.joint_parent.numpy() < 0)
+        )
+        distance = distance[distance == model.articulation_start.numpy()[joint_articulation[distance]]]
+        first = dof_start[distance]
+        bounded = ((lower[first] > 0.0) & (lower[first] < MAXVAL)) | ((upper[first] >= 0.0) & (upper[first] < MAXVAL))
+        limited += int(np.count_nonzero(bounded & dynamic[first]))
         if limited:
             warnings.warn(
                 f"SolverSteel ignores the finite position limits of {limited} joint DOF(s) because "
@@ -7332,12 +7351,15 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _auto_free_body_constraint_max(self, model) -> int:
         """Size ``free_body_constraint_max`` for the busiest world's estimated free-body contacts and velocity limits."""
-        if (
-            not self._has_free_rigid_bodies
-            or self._articulated_contact_response != "immediate"
-            or not model.shape_count
-        ):
+        if not self._has_free_rigid_bodies:
             return _AUTO_FREE_BODY_CONSTRAINT_MIN
+        rows = 0
+        if self._has_rigid_body_velocity_limits:
+            # Two rows per axis of each limited free body.
+            rows = 12 * int(self._max_free_rigid_bodies_per_world)
+        if self._articulated_contact_response != "immediate" or not model.shape_count:
+            # Free-body contacts use the propagation rows, or there are none.
+            return min(max(rows, _AUTO_FREE_BODY_CONSTRAINT_MIN), _AUTO_FREE_BODY_CONSTRAINT_MAX)
         # Shared with the collision pipeline's capacity estimate and articulation_constraint_max.
         from ...sim.collide import _estimate_rigid_contact_max, _estimate_rigid_contacts_per_pair_world  # noqa: PLC0415
         from .contact_angular_friction import _free_rigid_route_body_mask  # noqa: PLC0415
@@ -7353,10 +7375,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             contact_max = _estimate_rigid_contact_max(model)
         # A normal row and a sliding-friction pair, and the rolling pair and spin row when angular rows are on.
         rows_per_contact = _FREE_BODY_ROWS_PER_CONTACT + 3 * int(self._free_rigid_angular_rows)
-        rows = rows_per_contact * min(contacts, int(contact_max))
-        if self._has_rigid_body_velocity_limits:
-            # Two rows per axis of each limited free body.
-            rows += 12 * int(self._max_free_rigid_bodies_per_world)
+        rows += rows_per_contact * min(contacts, int(contact_max))
         return min(max(rows, _AUTO_FREE_BODY_CONSTRAINT_MIN), _AUTO_FREE_BODY_CONSTRAINT_MAX)
 
     def _build_mimic_plan(self, model) -> None:
@@ -25798,9 +25817,18 @@ def _get_pgs_solve_mf_gs_kernel(
         # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
         # coefficients are already in registers. One row spanning more than a warp makes the dense pass worth deferring.
         if D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH:
+            # Only the rows the rebuild sums count, so stateless velocity-limit rows are left out.
+            affine_rows, affine_row = "m_dense", ""
+            if stateless_velocity_limits:
+                momentum_init += f"""
+    int affine_rows = 0;
+    for (int i = lane; i < m_dense; i += 32) affine_rows += (s_meta_dense[i] & {type_mask}) != {vlim_type};
+    for (int o = 16; o; o >>= 1) affine_rows += __shfl_xor_sync(MASK, affine_rows, o);"""
+                affine_rows = "affine_rows"
+                affine_row = f"\n                    && (s_meta_dense[i] & {type_mask}) != {vlim_type}"
             count_response = lanes(f"                    if ({{d}} < {D}) support += cur_dY_{{k}} != 0.0f;")
             dense_consume += f"""
-                if (iter == 0 && m_dense > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild) {{
+                if (iter == 0 && {affine_rows} > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild{affine_row}) {{
                     int support = 0;
 {count_response}
                     for (int o = 16; o; o >>= 1) support += __shfl_xor_sync(MASK, support, o);
