@@ -4283,6 +4283,78 @@ class TestSolverSteelVmm(unittest.TestCase):
             )
             builder.add_ground_plane(cfg=cfg)
 
+        def _assert_finite_bitwise_equal(a: np.ndarray, b: np.ndarray, label: str = "") -> None:
+            self.assertEqual(a.dtype, b.dtype, label)
+            self.assertEqual(a.shape, b.shape, label)
+            self.assertTrue(np.all(np.isfinite(a)), f"non-finite a ({label})")
+            self.assertTrue(np.all(np.isfinite(b)), f"non-finite b ({label})")
+            np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8), err_msg=label)
+
+        def _verify_torsion_links(solver_vmm, solver_ref, check_worlds: tuple[int, ...]) -> None:
+            d_cnt_v = solver_vmm._constraint_count.numpy()
+            p_cnt_v = solver_vmm._propagation_constraint_count.numpy()
+            d_rt_v = solver_vmm._row_type.numpy()
+            d_rt_r = solver_ref._row_type.numpy()
+            d_par_v = solver_vmm._row_parent.numpy()
+            d_par_r = solver_ref._row_parent.numpy()
+            d_imp_v = solver_vmm._impulses.numpy()
+            p_rt_v = solver_vmm._propagation_row_type.numpy()
+            p_imp_v = solver_vmm._propagation_impulses.numpy()
+            p_head_v = solver_vmm._propagation_torsion_head.numpy()
+            p_head_r = solver_ref._propagation_torsion_head.numpy()
+            p_first_v = solver_vmm._propagation_torsion_first.numpy()
+            p_first_r = solver_ref._propagation_torsion_first.numpy()
+            p_next_v = solver_vmm._propagation_torsion_next.numpy()
+            p_next_r = solver_ref._propagation_torsion_next.numpy()
+            _assert_finite_bitwise_equal(p_head_v, p_head_r, "prop torsion head")
+            _assert_finite_bitwise_equal(p_first_v, p_first_r, "prop torsion first")
+            _assert_finite_bitwise_equal(p_next_v, p_next_r, "prop torsion next")
+            for w_i in check_worlds:
+                n_dense = int(d_cnt_v[w_i])
+                np_w = int(p_cnt_v[w_i])
+                _assert_finite_bitwise_equal(d_rt_v[w_i, :n_dense], d_rt_r[w_i, :n_dense], f"dense row_type w={w_i}")
+                _assert_finite_bitwise_equal(
+                    d_par_v[w_i, :n_dense], d_par_r[w_i, :n_dense], f"dense row_parent w={w_i}"
+                )
+                dense_spins = [r for r in range(n_dense) if int(d_rt_v[w_i, r]) == int(PGS_CONSTRAINT_TYPE_TORSION)]
+                self.assertGreater(len(dense_spins), 0, f"Expected active dense spin rows in w={w_i}")
+                max_d_spin_imp = 0.0
+                for sp in dense_spins:
+                    host = int(d_par_v[w_i, sp])
+                    self.assertGreaterEqual(host, 0)
+                    self.assertLess(host, n_dense)
+                    self.assertEqual(int(d_rt_v[w_i, host]), int(PGS_CONSTRAINT_TYPE_CONTACT))
+                    self.assertLess(host + 2, n_dense)
+                    self.assertEqual(int(d_rt_v[w_i, host + 1]), int(PGS_CONSTRAINT_TYPE_FRICTION))
+                    self.assertEqual(int(d_par_v[w_i, host + 1]), host)
+                    self.assertEqual(int(d_rt_v[w_i, host + 2]), int(PGS_CONSTRAINT_TYPE_FRICTION))
+                    self.assertEqual(int(d_par_v[w_i, host + 2]), host)
+                    max_d_spin_imp = max(max_d_spin_imp, abs(float(d_imp_v[w_i, sp])))
+                self.assertGreater(max_d_spin_imp, 0.0, f"Expected nonzero dense torsion response in w={w_i}")
+
+                # Walk propagation torsion head -> spin -> first -> member contact chains.
+                sp = int(p_head_v[w_i])
+                self.assertGreaterEqual(sp, 0, f"Expected nonempty prop torsion head in w={w_i}")
+                seen_spins: set[int] = set()
+                max_p_spin_imp = 0.0
+                while sp >= 0:
+                    self.assertNotIn(sp, seen_spins, f"Cycle in prop torsion spin list w={w_i}")
+                    seen_spins.add(sp)
+                    self.assertLess(sp, np_w)
+                    self.assertEqual(int(p_rt_v[w_i, sp]), int(PGS_CONSTRAINT_TYPE_TORSION))
+                    max_p_spin_imp = max(max_p_spin_imp, abs(float(p_imp_v[w_i, sp])))
+                    slot = int(p_first_v[w_i, sp])
+                    self.assertGreaterEqual(slot, 0, f"Empty member list for prop spin {sp} in w={w_i}")
+                    seen_slots: set[int] = set()
+                    while slot >= 0:
+                        self.assertNotIn(slot, seen_slots, f"Cycle in prop torsion member list w={w_i}")
+                        seen_slots.add(slot)
+                        self.assertLess(slot, np_w)
+                        self.assertEqual(int(p_rt_v[w_i, slot]), int(PGS_CONSTRAINT_TYPE_CONTACT))
+                        slot = int(p_next_v[w_i, slot])
+                    sp = int(p_next_v[w_i, sp])
+                self.assertGreater(max_p_spin_imp, 0.0, f"Expected nonzero prop torsion response in w={w_i}")
+
         worlds = 256
         cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
         tmpl = newton.ModelBuilder()
@@ -4364,27 +4436,38 @@ class TestSolverSteelVmm(unittest.TestCase):
                 self.assertGreater(p_cnt, 0, "Expected active propagation contact rows")
                 if solve_mode == "colored" and dev_torsion:
                     recorded_counts[same_art_prop] = (d_cnt, p_cnt)
+                    d_rt = vmm._row_type.numpy()[0, :d_cnt]
+                    p_rt = vmm._propagation_row_type.numpy()[0, :p_cnt]
                     if not same_art_prop:
                         # Self-contact routes to dense alongside joint rows; both dense & prop spin rows active.
-                        d_rt = vmm._row_type.numpy()[0, :d_cnt]
-                        p_rt = vmm._propagation_row_type.numpy()[0, :p_cnt]
                         self.assertTrue(
                             np.any(d_rt == int(PGS_CONSTRAINT_TYPE_CONTACT)),
                             "Expected same-articulation self-contact in dense rows",
                         )
                         self.assertTrue(np.any(d_rt == int(PGS_CONSTRAINT_TYPE_TORSION)))
                         self.assertTrue(np.any(p_rt == int(PGS_CONSTRAINT_TYPE_TORSION)))
+                    else:
+                        # True routing moves same-articulation contacts & their spin rows out of dense into propagation.
+                        self.assertFalse(
+                            np.any(d_rt == int(PGS_CONSTRAINT_TYPE_CONTACT)),
+                            "Expected zero dense contact rows when propagation_same_articulation_rows=True",
+                        )
+                        self.assertFalse(
+                            np.any(d_rt == int(PGS_CONSTRAINT_TYPE_TORSION)),
+                            "Expected zero dense torsion rows when propagation_same_articulation_rows=True",
+                        )
+                        self.assertTrue(np.any(p_rt == int(PGS_CONSTRAINT_TYPE_TORSION)))
 
-                self.assertTrue(np.all(np.isfinite(s_v0.body_q.numpy())))
-                self.assertTrue(np.all(np.isfinite(s_v0.body_qd.numpy())))
-                np.testing.assert_array_equal(vmm._constraint_count.numpy(), ref._constraint_count.numpy())
-                np.testing.assert_array_equal(
-                    vmm._propagation_constraint_count.numpy(), ref._propagation_constraint_count.numpy()
+                _assert_finite_bitwise_equal(vmm._constraint_count.numpy(), ref._constraint_count.numpy(), "d_cnt")
+                _assert_finite_bitwise_equal(
+                    vmm._propagation_constraint_count.numpy(), ref._propagation_constraint_count.numpy(), "p_cnt"
                 )
-                np.testing.assert_array_equal(vmm._impulses.numpy(), ref._impulses.numpy())
-                np.testing.assert_array_equal(vmm._propagation_impulses.numpy(), ref._propagation_impulses.numpy())
-                np.testing.assert_array_equal(s_v0.body_q.numpy(), s_r0.body_q.numpy())
-                np.testing.assert_array_equal(s_v0.body_qd.numpy(), s_r0.body_qd.numpy())
+                _assert_finite_bitwise_equal(vmm._impulses.numpy(), ref._impulses.numpy(), "d_imp")
+                _assert_finite_bitwise_equal(
+                    vmm._propagation_impulses.numpy(), ref._propagation_impulses.numpy(), "p_imp"
+                )
+                _assert_finite_bitwise_equal(s_v0.body_q.numpy(), s_r0.body_q.numpy(), "body_q")
+                _assert_finite_bitwise_equal(s_v0.body_qd.numpy(), s_r0.body_qd.numpy(), "body_qd")
             finally:
                 vmm.close()
 
@@ -4464,6 +4547,9 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertEqual(vmm_a._vmm_mapped_dense_rows, 32)
             sa_r0, sa_r1, ctrl_a = m_asym.state(), m_asym.state(), m_asym.control()
             sa_v0, sa_v1 = m_asym.state(), m_asym.state()
+            # Nonzero sliding + yaw spin velocity so dense & propagation torsion rows produce nonzero response.
+            sa_r0.joint_qd.fill_(2.5)
+            sa_v0.joint_qd.fill_(2.5)
             newton.eval_fk(m_asym, sa_r0.joint_q, sa_r0.joint_qd, sa_r0)
             newton.eval_fk(m_asym, sa_v0.joint_q, sa_v0.joint_qd, sa_v0)
             p_asym.collide(sa_r0, c_asym)
@@ -4473,16 +4559,191 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertGreater(int(ref_a._constraint_count.numpy()[0]), 32)
             self.assertGreater(vmm_a._vmm_mapped_dense_rows, 32)
             self.assertFalse(bool(np.any(vmm_a.constraint_overflow.numpy())))
-            np.testing.assert_array_equal(vmm_a._constraint_count.numpy(), ref_a._constraint_count.numpy())
-            np.testing.assert_array_equal(
-                vmm_a._propagation_constraint_count.numpy(), ref_a._propagation_constraint_count.numpy()
+            _verify_torsion_links(vmm_a, ref_a, (0, 1))
+            _assert_finite_bitwise_equal(vmm_a._constraint_count.numpy(), ref_a._constraint_count.numpy(), "asym d_cnt")
+            _assert_finite_bitwise_equal(
+                vmm_a._propagation_constraint_count.numpy(), ref_a._propagation_constraint_count.numpy(), "asym p_cnt"
             )
-            np.testing.assert_array_equal(vmm_a._impulses.numpy(), ref_a._impulses.numpy())
-            np.testing.assert_array_equal(vmm_a._propagation_impulses.numpy(), ref_a._propagation_impulses.numpy())
-            np.testing.assert_array_equal(sa_v1.body_q.numpy(), sa_r1.body_q.numpy())
-            np.testing.assert_array_equal(sa_v1.body_qd.numpy(), sa_r1.body_qd.numpy())
+            _assert_finite_bitwise_equal(vmm_a._impulses.numpy(), ref_a._impulses.numpy(), "asym d_imp")
+            _assert_finite_bitwise_equal(
+                vmm_a._propagation_impulses.numpy(), ref_a._propagation_impulses.numpy(), "asym p_imp"
+            )
+            _assert_finite_bitwise_equal(sa_v1.body_q.numpy(), sa_r1.body_q.numpy(), "asym body_q")
+            _assert_finite_bitwise_equal(sa_v1.body_qd.numpy(), sa_r1.body_qd.numpy(), "asym body_qd")
         finally:
             vmm_a.close()
+
+    def test_vmm_propagation_dense_jy_latency_fused_and_static_floor(self):
+        """4B-P1: eligible low-world latency_fused colored path + forced ordinary control + discriminating >32 static floor."""
+
+        def _assert_finite_bitwise_equal(a: np.ndarray, b: np.ndarray, label: str = "") -> None:
+            self.assertEqual(a.dtype, b.dtype, label)
+            self.assertEqual(a.shape, b.shape, label)
+            self.assertTrue(np.all(np.isfinite(a)), f"non-finite a ({label})")
+            self.assertTrue(np.all(np.isfinite(b)), f"non-finite b ({label})")
+            np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8), err_msg=label)
+
+        w_fused = min(64, int(wp.get_device(self.device).sm_count))
+        # Ensure 4 MiB threshold clears for both world and grouped size-4 J/Y: w_fused * hard_rows * 4 * 4 >= 4 MiB.
+        hard_rows = max(4096, ((4 * 1024 * 1024 + (w_fused * 16 - 1)) // (w_fused * 16) + 31) // 32 * 32)
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+        tmpl = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(tmpl)
+        # Articulation with self-contact (routes to dense) + articulation foot on ground (routes to propagation).
+        l0 = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.20), wp.quat_identity()))
+        l1 = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.25), wp.quat_identity()))
+        l2 = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.28), wp.quat_identity()))
+        l3 = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.31), wp.quat_identity()))
+        tmpl.add_shape_box(l0, hx=0.06, hy=0.06, hz=0.06, cfg=cfg)
+        tmpl.add_shape_box(l3, hx=0.06, hy=0.06, hz=0.06, cfg=cfg)
+        j0 = tmpl.add_joint_prismatic(
+            -1,
+            l0,
+            parent_xform=wp.transform((0.0, 0.0, 0.20), wp.quat_identity()),
+            axis=(1.0, 0.0, 0.0),
+            limit_lower=-0.05,
+            limit_upper=0.05,
+            target_ke=50.0,
+            target_kd=5.0,
+        )
+        j1 = tmpl.add_joint_revolute(l0, l1, axis=(0.0, 1.0, 0.0))
+        j2 = tmpl.add_joint_revolute(l1, l2, axis=(0.0, 0.0, 1.0))
+        j3 = tmpl.add_joint_prismatic(l2, l3, axis=(0.0, 0.0, 1.0))
+        tmpl.add_articulation([j0, j1, j2, j3])
+        b0 = tmpl.add_link(xform=wp.transform((-0.45, 0.0, 0.049), wp.quat_identity()))
+        b1 = tmpl.add_link(xform=wp.transform((-0.45, 0.0, 0.049), wp.quat_identity()))
+        b2 = tmpl.add_link(xform=wp.transform((-0.45, 0.0, 0.049), wp.quat_identity()))
+        b3 = tmpl.add_link(xform=wp.transform((-0.45, 0.0, 0.049), wp.quat_identity()))
+        tmpl.add_shape_box(b3, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+        k0 = tmpl.add_joint_prismatic(
+            -1, b0, parent_xform=wp.transform((-0.45, 0.0, 0.049), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
+        )
+        k1 = tmpl.add_joint_prismatic(b0, b1, axis=(0.0, 1.0, 0.0))
+        k2 = tmpl.add_joint_prismatic(b1, b2, axis=(0.0, 0.0, 1.0))
+        k3 = tmpl.add_joint_revolute(b2, b3, axis=(0.0, 0.0, 1.0))
+        tmpl.add_articulation([k0, k1, k2, k3])
+        tmpl.add_ground_plane(cfg=cfg)
+
+        b = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b)
+        b.replicate(tmpl, copy_count=w_fused, spacing=(2.5, 2.5, 0.0))
+        model = b.finalize(device=self.device)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+
+        for want_fused in (True, False):
+            common = {
+                "articulated_contact_response": "propagation",
+                "solve_mode": "colored",
+                "propagation_same_articulation_rows": False,
+                "enable_joint_limits": True,
+                "articulation_constraint_max": hard_rows,
+                "free_body_constraint_max": 128,
+                "nesterov_momentum": False,
+                "contact_torsion_device": False,
+                "iterations": 6,
+                "velocity_iterations": 0,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+                "warn_constraint_overflow": False,
+            }
+            ov = {"propagation_latency_fused": want_fused}
+            with kernel_overrides(ov):
+                ref = SolverSteel(model, **common, virtual_memory_buffers=False)
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                with kernel_overrides(ov):
+                    vmm = _make_vmm_solver(
+                        model,
+                        **common,
+                        virtual_memory_buffers=True,
+                        virtual_memory_initial_rows=32,
+                        virtual_memory_min_worlds=0,
+                    )
+            try:
+                self.assertEqual(bool(vmm._latency_fused), want_fused, f"Expected _latency_fused={want_fused}")
+                self.assertEqual(bool(ref._latency_fused), want_fused)
+                if want_fused:
+                    self.assertIsNone(vmm._propagation_block_branch, "Expected pblock is None for latency_fused")
+                st = vmm.virtual_memory_stats()
+                self.assertTrue(st["dense_vmm_enabled"])
+                self.assertLess(st["mapped_dense_rows"], hard_rows)
+                self.assertGreater(len(st["dense_j_group_sizes"]), 0)
+
+                s_r0, s_r1, ctrl = model.state(), model.state(), model.control()
+                s_v0, s_v1 = model.state(), model.state()
+                newton.eval_fk(model, s_r0.joint_q, s_r0.joint_qd, s_r0)
+                newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+                for _ in range(2):
+                    pipe.collide(s_r0, contacts)
+                    ref.step(s_r0, s_r1, ctrl, contacts, 1.0 / 240.0)
+                    vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+                    s_r0, s_r1 = s_r1, s_r0
+                    s_v0, s_v1 = s_v1, s_v0
+                wp.synchronize()
+
+                d_cnt = int(vmm._constraint_count.numpy()[0])
+                p_cnt = int(vmm._propagation_constraint_count.numpy()[0])
+                self.assertGreater(d_cnt, 0)
+                self.assertGreater(p_cnt, 0)
+                self.assertTrue(np.any(vmm._row_type.numpy()[0, :d_cnt] == int(PGS_CONSTRAINT_TYPE_CONTACT)))
+                _assert_finite_bitwise_equal(vmm._constraint_count.numpy(), ref._constraint_count.numpy(), "lf d_cnt")
+                _assert_finite_bitwise_equal(
+                    vmm._propagation_constraint_count.numpy(), ref._propagation_constraint_count.numpy(), "lf p_cnt"
+                )
+                _assert_finite_bitwise_equal(vmm._impulses.numpy(), ref._impulses.numpy(), "lf d_imp")
+                _assert_finite_bitwise_equal(
+                    vmm._propagation_impulses.numpy(), ref._propagation_impulses.numpy(), "lf p_imp"
+                )
+                _assert_finite_bitwise_equal(s_v0.body_q.numpy(), s_r0.body_q.numpy(), "lf body_q")
+                _assert_finite_bitwise_equal(s_v0.body_qd.numpy(), s_r0.body_qd.numpy(), "lf body_qd")
+            finally:
+                vmm.close()
+
+        # Discriminating pre-contact static floor: > 32 static dense rows per world must raise initial mapping above 32
+        # before any step runs.
+        tmpl_fl = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(tmpl_fl)
+        prev = -1
+        joints = []
+        for idx in range(20):
+            lk = tmpl_fl.add_link(xform=wp.transform((0.0, 0.0, 0.1 + 0.05 * idx), wp.quat_identity()))
+            j = tmpl_fl.add_joint_revolute(
+                prev,
+                lk,
+                parent_xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()),
+                axis=(0.0, 1.0, 0.0),
+                limit_lower=-0.5,
+                limit_upper=0.5,
+                target_ke=40.0,
+                target_kd=4.0,
+            )
+            joints.append(j)
+            prev = lk
+        tmpl_fl.add_articulation(joints)
+        b_fl = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b_fl)
+        b_fl.replicate(tmpl_fl, copy_count=w_fused, spacing=(2.5, 2.5, 0.0))
+        m_fl = b_fl.finalize(device=self.device)
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            vmm_fl = _make_vmm_solver(
+                m_fl,
+                articulated_contact_response="propagation",
+                solve_mode="colored",
+                enable_joint_limits=True,
+                articulation_constraint_max=2048,
+                free_body_constraint_max=128,
+                virtual_memory_buffers=True,
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+            )
+        try:
+            static_rows = vmm_fl._max_static_dense_rows_per_world(m_fl)
+            static_aligned = ((static_rows + 31) // 32) * 32
+            self.assertGreater(static_rows, 32, f"Expected >32 static rows, got {static_rows}")
+            self.assertGreater(static_aligned, 32)
+            self.assertTrue(vmm_fl.virtual_memory_stats()["dense_vmm_enabled"])
+            self.assertEqual(vmm_fl._vmm_mapped_dense_rows, static_aligned)
+        finally:
+            vmm_fl.close()
 
 
 if __name__ == "__main__":
