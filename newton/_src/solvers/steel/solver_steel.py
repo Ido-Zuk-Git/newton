@@ -3912,8 +3912,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 hydroelastic shapes with contact torsion. With an articulation of four or more links, the
                 implicit and barrier adjoints also raise with free-body rolling friction, and the barrier adjoint
                 with friction anchors, contact torsion or free-body angular friction, which gave wrong gradients
-                there. Stepping raises ``NotImplementedError`` with virtual-memory or mesh recovery contacts. The production forward also requires
-                ``reuse_kinematics=False``. The mirrored forward
+                there; an eager ``SHAPE_PROPERTIES`` notification repeats these checks. Stepping raises
+                ``NotImplementedError`` with virtual-memory or mesh recovery contacts. The production forward also
+                requires ``reuse_kinematics=False``. The mirrored forward
                 (``DifferentiableOptions(forward="mirrored")``) requires ``solve_mode="serial"``, immediate
                 response, ``update_mass_matrix_interval=1``, no warm start, ``nesterov_momentum=True`` or
                 ``parallel_tree``, and ``velocity_limit_mode="stateless"`` with velocity limits, and with
@@ -6177,8 +6178,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         solver constructed with free-body angular rows, an eager shape notification checks the friction modes and the
         torsional and rolling coefficients they enable on the device and raises :class:`ValueError` for a mode outside
         :class:`~newton.ShapeFrictionMode` or an invalid coefficient, as construction does; a captured one skips
-        this check. With loop-closing
-        REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
+        this check. With ``differentiable=True``, an eager shape notification first repeats the differentiable step's
+        construction checks and raises :class:`ValueError` before applying anything; a captured one skips them. With
+        loop-closing REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
         DOF inputs and axes on the host to warn about the ones a closure ignores. When any DOF carries no
         Steel spring, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_stiffness` on the host, whatever its values, to warn about stiffness
@@ -6207,6 +6209,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.CONSTRAINT_PROPERTIES
         )
         capturing = self.model.device.is_capturing
+        if self._differentiable_step is not None and flags & ModelFlags.SHAPE_PROPERTIES and not capturing:
+            # Friction modes can enable rows the differentiable step rejects.
+            validate_differentiable_model(self)
         recount_coupling = bool(self._symmetric_momentum and flags & coupling_inputs and not capturing)
         if recount_coupling:
             # Before anything reads a replaced array.
