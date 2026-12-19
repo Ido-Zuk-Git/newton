@@ -298,54 +298,52 @@ def _build_chain_and_ball(device, links):
     return builder.finalize(device=device, requires_grad=True)
 
 
-def test_rejects_wrong_gradient_configs_on_long_chains(test, device):
-    """Options with wrong gradients on articulations of four or more links raise there, and are accepted below that."""
+def test_rejects_free_body_rolling_with_articulations(test, device):
+    """Free-body rolling friction beside an articulation needs a small implicit damping and raises under the barrier."""
     # SolverSteel's own defaults; this module's wrapper picks the unrolled adjoint, which accepts them all.
     Steel = newton.solvers.SolverSteel
     barrier = steel.DifferentiableOptions(pgs_adjoint="barrier")
-    short, long = _build_chain_and_ball(device, 3), _build_chain_and_ball(device, 4)
-    Steel(long, differentiable=True, friction_anchor_beta=0.2)
-    Steel(long, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.0)
-    Steel(short, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
-    with test.assertRaisesRegex(ValueError, 'friction_anchor_beta=0 with pgs_adjoint="barrier"'):
-        Steel(long, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
-    if wp.get_device(device).is_cuda:
+    fine = steel.DifferentiableOptions(implicit_regularization=1.0e-4, implicit_refinement=2)
+    chain = _build_chain_and_ball(device, 4)
+    Steel(chain, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
+    if not wp.get_device(device).is_cuda:
         # Free-body angular friction runs on CUDA only.
-        Steel(short, differentiable=True, free_rigid_rolling_friction=0.001)
-        Steel(long, differentiable=True, free_rigid_rolling_friction=0.0)
-        SolverSteel(long, differentiable=True, free_rigid_rolling_friction=0.001)
-        with test.assertRaisesRegex(ValueError, "no free-body rolling friction"):
-            Steel(long, differentiable=True, free_rigid_rolling_friction=0.001)
-        with test.assertRaisesRegex(ValueError, "no free-body rolling friction"):
-            Steel(long, differentiable=True, differentiable_options=barrier, free_rigid_rolling_friction=0.001)
-        # A shape notification that turns on the ball's rolling friction raises before applying it.
-        solver = Steel(long, differentiable=True, free_rigid_torsional_friction=0.001)
-        modes = long.shape_material_friction_mode.numpy()
-        rolling = modes.copy()
-        rolling[np.flatnonzero(long.shape_body.numpy() == 4)] = int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)
-        long.shape_material_friction_mode.assign(rolling)
-        with test.assertRaisesRegex(ValueError, "no free-body rolling friction"):
-            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
-        state_in, state_out = long.state(requires_grad=True), long.state(requires_grad=True)
-        with test.assertRaisesRegex(ValueError, "no free-body rolling friction"):
-            solver.step(state_in, state_out, long.control(), None, _DT)
-        long.shape_material_friction_mode.assign(modes)
+        return
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    ball = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+    builder.add_shape_sphere(ball, radius=0.1)
+    builder.add_ground_plane()
+    lone = builder.finalize(device=device, requires_grad=True)
+    Steel(lone, differentiable=True, free_rigid_rolling_friction=0.001)
+    Steel(lone, differentiable=True, differentiable_options=barrier, free_rigid_rolling_friction=0.001)
+    Steel(chain, differentiable=True, free_rigid_rolling_friction=0.0)
+    Steel(chain, differentiable=True, differentiable_options=fine, free_rigid_rolling_friction=0.001)
+    Steel(chain, differentiable=True, differentiable_options=barrier, free_rigid_torsional_friction=0.001)
+    SolverSteel(chain, differentiable=True, free_rigid_rolling_friction=0.001)
+    with test.assertRaisesRegex(ValueError, "implicit_regularization<=1e-4 with free-body rolling friction"):
+        Steel(chain, differentiable=True, free_rigid_rolling_friction=0.001)
+    with test.assertRaisesRegex(ValueError, "no free-body rolling friction with an articulated body"):
+        Steel(chain, differentiable=True, differentiable_options=barrier, free_rigid_rolling_friction=0.001)
+    # A shape notification that turns on the ball's rolling friction raises before applying it.
+    solver = Steel(chain, differentiable=True, free_rigid_torsional_friction=0.001)
+    modes = chain.shape_material_friction_mode.numpy()
+    rolling = modes.copy()
+    rolling[np.flatnonzero(chain.shape_body.numpy() == 4)] = int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)
+    chain.shape_material_friction_mode.assign(rolling)
+    with test.assertRaisesRegex(ValueError, "with free-body rolling friction"):
         solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
-        solver.step(state_in, state_out, long.control(), None, _DT)
-        if wp.is_mempool_enabled(device):
-            # A replayed notification could not repeat the checks, so capturing one raises.
-            with test.assertRaisesRegex(ValueError, "outside CUDA graph capture"):
-                with wp.ScopedCapture(device, force_module_load=False):
-                    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
-            solver.step(state_in, state_out, long.control(), None, _DT)
-        with test.assertRaisesRegex(ValueError, "no contact torsion or free-body angular friction"):
-            Steel(
-                long,
-                differentiable=True,
-                differentiable_options=barrier,
-                friction_anchor_beta=0.0,
-                free_rigid_torsional_friction=0.001,
-            )
+    state_in, state_out = chain.state(requires_grad=True), chain.state(requires_grad=True)
+    with test.assertRaisesRegex(ValueError, "with free-body rolling friction"):
+        solver.step(state_in, state_out, chain.control(), None, _DT)
+    chain.shape_material_friction_mode.assign(modes)
+    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    solver.step(state_in, state_out, chain.control(), None, _DT)
+    if wp.is_mempool_enabled(device):
+        # A replayed notification could not repeat the checks, so capturing one raises.
+        with test.assertRaisesRegex(ValueError, "outside CUDA graph capture"):
+            with wp.ScopedCapture(device, force_module_load=False):
+                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        solver.step(state_in, state_out, chain.control(), None, _DT)
 
 
 def test_rejects_response_provider(test, device):
@@ -3464,7 +3462,7 @@ class TestSteelDifferentiable(unittest.TestCase):
 for _device in get_test_devices():
     for _test in (
         test_rejects_unsupported_configs,
-        test_rejects_wrong_gradient_configs_on_long_chains,
+        test_rejects_free_body_rolling_with_articulations,
         test_rejects_response_provider,
         test_forward_matches_default,
         test_gradient_matches_finite_difference,

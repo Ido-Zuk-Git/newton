@@ -244,6 +244,26 @@ def _in_ring(row_type: wp.array2d[int], ring: wp.array2d[int], patches: int, wor
 
 
 @wp.func
+def ring_load(
+    row_type: wp.array2d[int],
+    ring: wp.array2d[int],
+    patches: int,
+    world: int,
+    parent: int,
+    m: int,
+    lam: wp.array2d[float],
+) -> float:
+    """Normal load bounding the friction rows of normal row ``parent``: with patches, its region's pooled load."""
+    if patches == 0:
+        return lam[world, parent]
+    load = float(0.0)
+    for j in range(m):
+        if _in_ring(row_type, ring, patches, world, parent, j):
+            load += lam[world, j]
+    return load
+
+
+@wp.func
 def _solve_transposed(
     M: wp.array3d[float],
     perm: wp.array2d[int],
@@ -413,7 +433,7 @@ def pgs_implicit_adjoint(
                     row_class[world, sib] = ROW_SLIDE_TANGENT
         elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
             parent = row_parent[world, i]
-            bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
+            bound = wp.max(row_mu[world, i] * ring_load(row_type, ring, patches, world, parent, m, lam), 0.0)
             tau = lam[world, i]
             if bound <= 0.0 or C[world, i, i] <= 0.0:
                 M[world, i, i] = 1.0
@@ -424,7 +444,10 @@ def pgs_implicit_adjoint(
                 row_class[world, i] = ROW_SPIN_STICK
             else:
                 M[world, i, i] = 1.0
-                M[world, i, parent] = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
+                slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
+                for j in range(m):
+                    if _in_ring(row_type, ring, patches, world, parent, j):
+                        M[world, i, j] = slope
                 row_class[world, i] = ROW_SPIN_SLIDE
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             bound = spin_bound(
@@ -760,7 +783,14 @@ def pgs_implicit_adjoint_tiled(
                             row_class[world, sib] = ROW_SLIDE_TANGENT
         elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
             parent = row_parent[world, i]
-            bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
+            load = lam[world, parent]
+            if patches != 0:
+                part_load = float(0.0)
+                for j in range(lane, m, LANES):
+                    if _in_ring(row_type, ring, patches, world, parent, j):
+                        part_load += lam[world, j]
+                load = wp.tile_extract(wp.tile_sum(wp.tile(part_load)), 0)
+            bound = wp.max(row_mu[world, i] * load, 0.0)
             tau = lam[world, i]
             part = float(0.0)
             for j in range(lane, m, LANES):
@@ -776,7 +806,9 @@ def pgs_implicit_adjoint_tiled(
                 else:
                     slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
                     for j in range(lane, m, LANES):
-                        M[world, i, j] = wp.where(j == i, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+                        M[world, i, j] = wp.where(j == i, 1.0, 0.0) + wp.where(
+                            _in_ring(row_type, ring, patches, world, parent, j), slope, 0.0
+                        )
                     if lane == 0:
                         row_class[world, i] = ROW_SPIN_SLIDE
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:

@@ -38,6 +38,7 @@ from .differentiable_implicit import (
     pair_first_row,
     pair_sticks,
     regularized_compliance,
+    ring_load,
     spin_bound,
     spin_slide_entry,
     spin_sticks,
@@ -374,7 +375,7 @@ def mf_classify_and_compact(
                         row_class[world, sib] = ROW_SLIDE_TANGENT
         elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
             parent = row_parent[world, i]
-            bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
+            bound = wp.max(row_mu[world, i] * ring_load(row_type, ring, patches, world, parent, m, lam), 0.0)
             tau = lam[world, i]
             if bound > 0.0 and diag_raw[world, i] > 0.0:
                 if spin_sticks(tau, w[world, i], diag_raw[world, i], bound, slide_tolerance):
@@ -494,7 +495,7 @@ def mf_classify_rows(
                         cls = ROW_SLIDE_TANGENT
     elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
         parent = row_parent[world, i]
-        bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
+        bound = wp.max(row_mu[world, i] * ring_load(row_type, ring, patches, world, parent, m, lam), 0.0)
         tau = lam[world, i]
         if bound > 0.0 and diag_raw[world, i] > 0.0:
             if spin_sticks(tau, w[world, i], diag_raw[world, i], bound, slide_tolerance):
@@ -882,7 +883,9 @@ def mf_compact_qr_solve(
                 slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
                 for b in range(m_act):
                     j = active_rows[world, b]
-                    M_small[world, b, a] = wp.where(b == a, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+                    M_small[world, b, a] = wp.where(b == a, 1.0, 0.0) + wp.where(
+                        _in_ring(row_type, ring, patches, world, parent, j), slope, 0.0
+                    )
             else:
                 sign_radius = wp.sign(tau) * torsion_radius[world, i]
                 for b in range(m_act):
@@ -1152,7 +1155,9 @@ def mf_compact_qr_solve_tiled(
                 slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
                 for b in range(lane, m_act, LANES):
                     j = active_rows[world, b]
-                    M_small[world, b, a] = wp.where(b == a, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+                    M_small[world, b, a] = wp.where(b == a, 1.0, 0.0) + wp.where(
+                        _in_ring(row_type, ring, patches, world, parent, j), slope, 0.0
+                    )
             else:
                 sign_radius = wp.sign(tau) * torsion_radius[world, i]
                 for b in range(lane, m_act, LANES):
@@ -1442,7 +1447,9 @@ def mf_compact_lu_solve(
                 slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
                 for b in range(m_act):
                     j = active_rows[world, b]
-                    M_small[world, a, b] = wp.where(b == a, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+                    M_small[world, a, b] = wp.where(b == a, 1.0, 0.0) + wp.where(
+                        _in_ring(row_type, ring, patches, world, parent, j), slope, 0.0
+                    )
             else:
                 sign_radius = wp.sign(tau) * torsion_radius[world, i]
                 for b in range(m_act):
@@ -1602,7 +1609,9 @@ def mf_compact_lu_solve_tiled(
                 slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
                 for b in range(lane, m_act, LANES):
                     j = active_rows[world, b]
-                    M_small[world, a, b] = wp.where(b == a, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+                    M_small[world, a, b] = wp.where(b == a, 1.0, 0.0) + wp.where(
+                        _in_ring(row_type, ring, patches, world, parent, j), slope, 0.0
+                    )
             else:
                 sign_radius = wp.sign(tau) * torsion_radius[world, i]
                 for b in range(lane, m_act, LANES):
@@ -1936,8 +1945,15 @@ def gmres_add_sparse_mt(
             if kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
                 y_io[world, i] = y_io[world, i] + xi
                 parent = row_parent[world, i]
-                if row_to_active[world, parent] >= 0:
-                    y_io[world, parent] = y_io[world, parent] - wp.sign(tau) * wp.max(row_mu[world, i], 0.0) * xi
+                slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
+                if patches == 0:
+                    if row_to_active[world, parent] >= 0:
+                        y_io[world, parent] = y_io[world, parent] + slope * xi
+                else:
+                    for b in range(m_act):
+                        j = active_rows[world, b]
+                        if _in_ring(row_type, ring, patches, world, parent, j):
+                            y_io[world, j] = y_io[world, j] + slope * xi
             elif torsion != 0:
                 sign_radius = wp.sign(tau) * torsion_radius[world, i]
                 for b in range(m_act):
@@ -2925,8 +2941,15 @@ def _gmres_apply_mt_world(
             if kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
                 y_out[world, i] = y_out[world, i] + xi
                 parent = row_parent[world, i]
-                if row_to_active[world, parent] >= 0:
-                    y_out[world, parent] = y_out[world, parent] - wp.sign(tau) * wp.max(row_mu[world, i], 0.0) * xi
+                slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
+                if patches == 0:
+                    if row_to_active[world, parent] >= 0:
+                        y_out[world, parent] = y_out[world, parent] + slope * xi
+                else:
+                    for b in range(m_act):
+                        j = active_rows[world, b]
+                        if _in_ring(row_type, ring, patches, world, parent, j):
+                            y_out[world, j] = y_out[world, j] + slope * xi
             elif torsion != 0:
                 sign_radius = wp.sign(tau) * torsion_radius[world, i]
                 for b in range(m_act):
@@ -3399,6 +3422,11 @@ def mf_islands_finalize(
                     a_p = row_to_active[world, parent]
                     if a_p >= 0:
                         _uf_union(island_parent, world, a, a_p)
+                    if patches != 0:
+                        for b in range(m_act):
+                            j = active_rows[world, b]
+                            if _in_ring(row_type, ring, patches, world, parent, j):
+                                _uf_union(island_parent, world, a, b)
             else:
                 for b in range(m_act):
                     j = active_rows[world, b]
@@ -3608,7 +3636,9 @@ def mf_islands_qr_solve(
                     slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
                     for b in range(isl_m):
                         j = island_rows[world, isl_off + b]
-                        M_small[world, b, a] = wp.where(b == a, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+                        M_small[world, b, a] = wp.where(b == a, 1.0, 0.0) + wp.where(
+                            _in_ring(row_type, ring, patches, world, parent, j), slope, 0.0
+                        )
                 else:
                     sign_radius = wp.sign(tau) * torsion_radius[world, i]
                     for b in range(isl_m):
@@ -3932,7 +3962,9 @@ def mf_islands_qr_solve_tiled(
                     slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
                     for b in range(lane, isl_m, LANES):
                         j = island_rows[world, isl_off + b]
-                        M_small[world, b, a] = wp.where(b == a, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+                        M_small[world, b, a] = wp.where(b == a, 1.0, 0.0) + wp.where(
+                            _in_ring(row_type, ring, patches, world, parent, j), slope, 0.0
+                        )
                 else:
                     sign_radius = wp.sign(tau) * torsion_radius[world, i]
                     for b in range(lane, isl_m, LANES):
