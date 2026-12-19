@@ -3830,15 +3830,14 @@ class TestSolverSteelVmm(unittest.TestCase):
         # Responding global articulated foot (world=-1) + global ground plane.
         _add_foot(b_glob, 0.0, 0.0, cfg, sphere=False)
         b_glob.add_ground_plane(cfg=cfg)
-        # 2048 worlds: World 0 has 1 local box (14 base) + 1 local sphere (3 base) + global box (14 base) = 31 base <= 32,
-        # + 3 spin = 34 > 32 hard cap; plus 1 airborne foot (z=1.0, 0 contacts) so max_world_dofs = 16 -> 4 MiB dense VMM.
-        # Worlds 1..2047 have 0 local feet (only global 14 base + 1 spin = 15 <= 32).
+        # 2048 worlds: Global 1 box + World 0's 4 local spheres = 32 base (<= 32) + 5 spin = 37 > 32 hard cap
+        # (max_world_dofs = 20 -> 2048 * 32 * 20 * 4 = 5 MiB >= dense VMM threshold).
+        # Worlds 1..2047 have 0 local feet (only global 1 box = 9 <= 32).
         for w_idx in range(2048):
             b_glob.begin_world()
             if w_idx == 0:
-                _add_foot(b_glob, 0.35, 0.0, cfg, sphere=False)
-                _add_foot(b_glob, 0.70, 0.0, cfg, sphere=True)
-                _add_foot(b_glob, 1.05, 0.0, cfg, sphere=False, z0=1.0)
+                for k in range(4):
+                    _add_foot(b_glob, 0.25 * (k + 1), 0.0, cfg, sphere=True)
             b_glob.end_world()
         m_glob = b_glob.finalize(device=self.device)
         m_glob.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
