@@ -2885,7 +2885,8 @@ def test_friction_patch_ellipsoid_gradient_matches_finite_difference(test, devic
         gradient = control.joint_f.grad.numpy().astype(np.float64)
         forward = differentiable_options.forward
         for trial, direction in enumerate(directions):
-            for eps in (1.0e-1, 3.0e-2, 1.0e-2):
+            # Smaller steps sink into the float32 forward's noise.
+            for eps in (1.0e-1, 5.0e-2, 3.0e-2):
                 key = (forward, trial, eps)
                 if key not in differences:
                     plus = _patch_box_loss(model, options, (force + eps * direction).astype(np.float32), weights)[0]
@@ -3725,9 +3726,6 @@ for _device in get_test_devices():
         test_rank_one_friction_pose_gradient,
         test_friction_pair_shift_dominated_slide,
         test_patch_ellipsoid_adjoint_matches_finite_differences,
-        test_friction_patch_ellipsoid_matches_default,
-        test_friction_patch_ellipsoid_gradient_matches_finite_difference,
-        test_friction_patch_ellipsoid_forward_residual,
         test_free_body_rows_use_dense_capacity,
         test_taped_kernels_keep_adjoints,
         test_runtime_disabled_tree_joint_is_reported,
@@ -3760,6 +3758,9 @@ for _device in get_test_devices():
             test_friction_patches_match_default,
             test_friction_patches_gradient_matches_finite_difference,
             test_friction_patches_backward_ignores_later_steps,
+            test_friction_patch_ellipsoid_matches_default,
+            test_friction_patch_ellipsoid_gradient_matches_finite_difference,
+            test_friction_patch_ellipsoid_forward_residual,
             test_production_profile_matches_default,
             test_production_profile_gradient_matches_finite_difference,
             test_rigid_velocity_limits_match_default,
