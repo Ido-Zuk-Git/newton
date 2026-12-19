@@ -655,6 +655,139 @@ def _check_cable_slip_gradient(test, device, overrides, torsion_radius=0.0):
         test.assertLess(abs(gradient @ direction - fd), 0.02 * max(abs(fd), 1.0), (gradient @ direction, fd))
 
 
+def test_point_friction_rolling_capsule_gradient_matches_finite_difference(test, device):
+    """A capsule rolling on its two end contacts: point friction leaves their axial friction a free squeezing force."""
+    settle, dt, radius = 3, 1.0 / 240.0, 0.02
+    options = {
+        k: v
+        for k, v in _PRODUCTION_PROFILE.items()
+        if k not in ("free_rigid_rolling_friction", "free_rigid_torsional_friction")
+    }
+    options.update(friction_anchor_beta=0.0, iterations=128)
+
+    def rollout(offset=None, tape=None):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+        builder.add_ground_plane(cfg=cfg)
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, radius), wp.quat_identity()))
+        along_x = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * np.pi)
+        builder.add_shape_capsule(
+            body, xform=wp.transform(wp.vec3(), along_x), radius=radius, half_height=0.05, cfg=cfg
+        )
+        model = builder.finalize(device=device, requires_grad=True)
+        qd = model.joint_qd.numpy()
+        qd[1], qd[3] = 0.5, -0.5 / radius
+        model.joint_qd.assign(qd)
+        solver = SolverSteel(model, differentiable=True, **options)
+        pipeline = newton.CollisionPipeline(model, contact_matching="sticky", reduce_contacts=False)
+        states = [model.state(requires_grad=True) for _ in range(settle + 2)]
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        for k in range(settle + 1):
+            if k == settle and offset is not None:
+                states[k].joint_qd.assign(states[k].joint_qd.numpy() + offset.astype(np.float32))
+                newton.eval_fk(model, states[k].joint_q, states[k].joint_qd, states[k])
+            contacts = pipeline.contacts()
+            pipeline.collide(states[k], contacts)
+            with tape if (tape is not None and k == settle) else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], None, contacts, dt)
+        return states
+
+    rng = np.random.default_rng(7)
+    wq, wqd = rng.normal(size=7), rng.normal(size=6)
+    tape = wp.Tape()
+    states = rollout(tape=tape)
+    tape.backward(
+        grads={
+            states[-1].joint_q: wp.array(wq.astype(np.float32), dtype=float, device=device),
+            states[-1].joint_qd: wp.array(wqd.astype(np.float32), dtype=float, device=device),
+        }
+    )
+    gradient = states[settle].joint_qd.grad.numpy().astype(np.float64)
+
+    def loss(offset):
+        final = rollout(offset)[-1]
+        return float(wq @ final.joint_q.numpy() + wqd @ final.joint_qd.numpy())
+
+    eps = 3.0e-4
+    for i in range(6):
+        e = np.zeros(6)
+        e[i] = eps
+        fd = (loss(e) - loss(-e)) / (2.0 * eps)
+        test.assertLess(abs(gradient[i] - fd), 0.1 * max(abs(fd), 1.0), (i, gradient[i], fd))
+
+
+def test_patch_spin_gradient_matches_finite_difference(test, device):
+    """A box spinning on four corners: its free-body spin row slides at the bound of the patch's pooled load."""
+    settle, dt = 2, 1.0 / 240.0
+
+    def build():
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.05))
+        box = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+        builder.add_shape_box(box, hx=0.08, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.05))
+        model = builder.finalize(device=device, requires_grad=True)
+        qd = model.joint_qd.numpy()
+        qd[0], qd[5] = 0.05, 30.0
+        model.joint_qd.assign(qd)
+        return model
+
+    def rollout(model, solver, qd_offset=None, tape=None):
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, contact_matching="sticky")
+        states = [model.state(requires_grad=model.requires_grad) for _ in range(settle + 2)]
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        control = model.control()
+        for k in range(settle + 1):
+            if k == settle and qd_offset is not None:
+                states[k].joint_qd.assign(states[k].joint_qd.numpy() + qd_offset)
+                newton.eval_fk(model, states[k].joint_q, states[k].joint_qd, states[k])
+            contacts = pipeline.contacts()
+            pipeline.collide(states[k], contacts)
+            with tape if (tape is not None and k == settle) else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], control, contacts, dt)
+        return states
+
+    for options in (
+        steel.DifferentiableOptions(),
+        steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_energy=1.0e-9),
+    ):
+
+        def make(model, options=options):
+            return SolverSteel(
+                model,
+                differentiable=True,
+                differentiable_options=options,
+                iterations=128,
+                free_rigid_torsional_friction=0.01,
+            )
+
+        model = build()
+        rng = np.random.default_rng(7)
+        wq = rng.normal(size=model.joint_coord_count)
+        wqd = rng.normal(size=model.joint_dof_count)
+        tape = wp.Tape()
+        states = rollout(model, make(model), tape=tape)
+        tape.backward(
+            grads={
+                states[-1].joint_q: wp.array(wq.astype(np.float32), dtype=float, device=device),
+                states[-1].joint_qd: wp.array(wqd.astype(np.float32), dtype=float, device=device),
+            }
+        )
+        gradient = states[settle].joint_qd.grad.numpy().astype(np.float64)
+
+        def loss(offset, make=make, wq=wq, wqd=wqd):
+            # Untaped, the differentiable solver runs the default step.
+            reference = build()
+            final = rollout(reference, make(reference), qd_offset=offset.astype(np.float32))[-1]
+            return float(wq @ final.joint_q.numpy() + wqd @ final.joint_qd.numpy())
+
+        eps = 1.0e-4
+        for _ in range(2):
+            direction = rng.normal(size=gradient.shape[0])
+            direction /= np.linalg.norm(direction)
+            fd = (loss(eps * direction) - loss(-eps * direction)) / (2.0 * eps)
+            test.assertLess(abs(gradient @ direction - fd), 0.02 * max(abs(fd), 1.0), (options.pgs_adjoint, fd))
+
+
 class TestSteelDifferentiableImplicit(unittest.TestCase):
     pass
 
@@ -672,12 +805,16 @@ for _device in get_test_devices():
         test_patch_anchor_birth_gradient_matches_finite_difference,
         test_patch_grasp_gradient_matches_finite_difference,
         test_patch_cable_slip_gradient_matches_finite_difference,
+        test_point_friction_rolling_capsule_gradient_matches_finite_difference,
     ):
         add_function_test(TestSteelDifferentiableImplicit, _test.__name__, _test, devices=[_device])
-    # Contact torsion runs on CUDA only.
+    # Contact torsion and free-body angular friction run on CUDA only.
     if _device.is_cuda:
-        _test = test_torsion_cable_slip_gradient_matches_finite_difference
-        add_function_test(TestSteelDifferentiableImplicit, _test.__name__, _test, devices=[_device])
+        for _test in (
+            test_torsion_cable_slip_gradient_matches_finite_difference,
+            test_patch_spin_gradient_matches_finite_difference,
+        ):
+            add_function_test(TestSteelDifferentiableImplicit, _test.__name__, _test, devices=[_device])
 
 
 if __name__ == "__main__":
