@@ -84,7 +84,7 @@ def rows_lanes(KJ: int) -> int:
 
 
 GEOM_FLOATS = 8  # per closure row: e (3), phi, target, angular, unused (2)
-CLOSURE_FLOATS = 8  # per closure: rel_a (3), rel_b (3), prescribed, valid
+CLOSURE_FLOATS = 11  # per closure: rel_a (3), rel_b (3), prescribed, valid, articulation origin (3)
 # Static shared memory Warp reserves in every kernel; the solve's dynamic shared memory gets the rest of the device's
 # opt-in per-block limit.
 WARP_STATIC_SMEM = 2 * 1024
@@ -452,13 +452,17 @@ class DirectSparseBuffers:
         self.geom_row = wp.zeros((nk * CONNECT_MAX_ROWS, GEOM_FLOATS), dtype=wp.float32, device=device)
         self.geom_closure = wp.zeros((nk, CLOSURE_FLOATS), dtype=wp.float32, device=device)
         self.dof_pivot = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.vec4, device=device)
-        # The joints whose DOFs some closure's rows read (support DOFs), each with its closure's articulation.
+        dof_to_joint = np.repeat(np.arange(model.joint_count), np.diff(qd_start))
+        self.dof_to_joint = i32(dof_to_joint if len(dof_to_joint) else np.zeros(1))
+        # The FREE and DISTANCE joints whose DOFs some closure's rows read, each with its closure's articulation; the
+        # rows kernel takes the other joints' pivots from joint_pivot_rel_t.
         kl_real = closure_local.astype(np.int64)
         on_support = np.arange(KJ)[None, :] < sup_count[kl_real][:, None]
         sup_global = dof_start[c_art].astype(np.int64)[:, None] + sup_dof[kl_real]
         sup_art = np.broadcast_to(c_art.astype(np.int64)[:, None], sup_global.shape)
-        sup_joint = np.searchsorted(qd_start, sup_global[on_support], side="right") - 1
-        pivot_pairs = np.unique(np.stack([sup_joint, sup_art[on_support]], axis=1), axis=0)
+        pivot_pairs = np.unique(np.stack([dof_to_joint[sup_global[on_support]], sup_art[on_support]], axis=1), axis=0)
+        pivot_type = model.joint_type.numpy()[pivot_pairs[:, 0]] if len(pivot_pairs) else np.zeros(0)
+        pivot_pairs = pivot_pairs[(pivot_type == JointType.FREE) | (pivot_type == JointType.DISTANCE)]
         self.pivot_count = len(pivot_pairs)
         self.pivot_joint = i32(pivot_pairs[:, 0] if self.pivot_count else np.zeros(1))
         self.pivot_art = i32(pivot_pairs[:, 1] if self.pivot_count else np.zeros(1))
@@ -874,6 +878,9 @@ def ds_connect_geometry(
         geom_closure[k, 6] = float(int(prescribed))
         match = int(at_midpoint) == mid_local[closure_local[k]]
         geom_closure[k, 7] = 1.0 if match else 2.0
+        geom_closure[k, 8] = origin[0]
+        geom_closure[k, 9] = origin[1]
+        geom_closure[k, 10] = origin[2]
 
 
 @wp.kernel
@@ -891,28 +898,18 @@ def ds_dof_pivots(
     # outputs
     dof_pivot: wp.array[wp.vec4],
 ):
-    """Each support joint's rotation center relative to its articulation origin, and 1 where a rotation DOF turns about it.
+    """The child COM relative to the articulation origin of each FREE or DISTANCE joint that a closure's rows read.
 
-    The rows kernel takes a rotation DOF's point velocity about this pivot from the root-relative poses, as
-    ``populate_connect_J_for_size`` does. One thread per joint that a closure's rows read.
+    The rows kernel turns these joints' rotation DOFs about it, as ``populate_connect_J_for_size`` does. One thread per
+    joint.
     """
     i = wp.tid()
     j = pivot_joint[i]
     root = joint_child[articulation_start[pivot_art[i]]]
     origin = body_rel_t[root] + wp.quat_rotate(wp.transform_get_rotation(body_q[root]), body_com[root])
-    t = joint_type[j]
-    turns = float(0.0)
-    if (
-        t == JointType.REVOLUTE
-        or t == JointType.BALL
-        or t == JointType.D6
-        or t == JointType.FREE
-        or t == JointType.DISTANCE
-    ):
-        turns = 1.0
     pivot = _closure_dof_pivot(j, joint_type, joint_child, joint_pivot_rel_t, body_rel_t, body_q, body_com, origin)
     for d in range(joint_qd_start[j], joint_qd_start[j + 1]):
-        dof_pivot[d] = wp.vec4(pivot[0], pivot[1], pivot[2], turns)
+        dof_pivot[d] = wp.vec4(pivot[0], pivot[1], pivot[2], 1.0)
 
 
 _SYM3_EIG_C = r"""
@@ -1096,7 +1093,9 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
     const int ns = sup_count.data[kl];
     const float* gc = &geom_closure.data[k * {CLOSURE_FLOATS}];
     // Per support DOF: the point velocity per unit rate at the parent's (pa) and child's (pb) lever arm, and the
-    // angular velocity (ang). A rotation DOF turns both arms about its pivot from the root-relative poses (dof_pivot).
+    // angular velocity (ang). A rotation DOF turns both arms about its pivot from the root-relative poses: its joint's
+    // joint_pivot_rel_t less the articulation origin (gc[8..10]), or the child COM of a FREE or DISTANCE joint
+    // (dof_pivot).
     float pa[{SL}][3], pb[{SL}][3], ang[{SL}][3];
     int side[{SL}];
     float fr[{SL}];  // 1 for a DOF that responds, 0 for a kinematic one
@@ -1116,9 +1115,18 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             const float* Sd = (const float*)&joint_S_s.data[dof0 + d];
             lin[0] = Sd[0]; lin[1] = Sd[1]; lin[2] = Sd[2];
             ang[sl][0] = Sd[3]; ang[sl][1] = Sd[4]; ang[sl][2] = Sd[5];
-            const float* P = (const float*)&dof_pivot.data[dof0 + d];
-            piv[0] = P[0]; piv[1] = P[1]; piv[2] = P[2];
-            turns = P[3] != 0.0f && ang[sl][0] * ang[sl][0] + ang[sl][1] * ang[sl][1] + ang[sl][2] * ang[sl][2] > 0.0f;
+            const int jd = dof_to_joint.data[dof0 + d];
+            const int jt = joint_type.data[jd];
+            if (jt == {int(JointType.REVOLUTE)} || jt == {int(JointType.BALL)} || jt == {int(JointType.D6)}) {{
+                const float* Q = (const float*)&joint_pivot_rel_t.data[jd];
+                piv[0] = Q[0] - gc[8]; piv[1] = Q[1] - gc[9]; piv[2] = Q[2] - gc[10];
+                turns = true;
+            }} else if (jt == {int(JointType.FREE)} || jt == {int(JointType.DISTANCE)}) {{
+                const float* P = (const float*)&dof_pivot.data[dof0 + d];
+                piv[0] = P[0]; piv[1] = P[1]; piv[2] = P[2];
+                turns = true;
+            }}
+            turns = turns && ang[sl][0] * ang[sl][0] + ang[sl][1] * ang[sl][1] + ang[sl][2] * ang[sl][2] > 0.0f;
         }}
         if (turns) {{
             const float ra[3] = {{gc[0] - piv[0], gc[1] - piv[1], gc[2] - piv[2]}};
@@ -1219,6 +1227,9 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         sup_dof: wp.array[int],
         sup_side: wp.array[int],
         joint_S_s: wp.array[wp.spatial_vector],
+        dof_to_joint: wp.array[int],
+        joint_type: wp.array[int],
+        joint_pivot_rel_t: wp.array[wp.vec3],
         dof_pivot: wp.array[wp.vec4],
         kinematic_dof_mask: wp.array[int],
         geom_row: wp.array2d[float],
@@ -1248,6 +1259,9 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         sup_dof: wp.array[int],
         sup_side: wp.array[int],
         joint_S_s: wp.array[wp.spatial_vector],
+        dof_to_joint: wp.array[int],
+        joint_type: wp.array[int],
+        joint_pivot_rel_t: wp.array[wp.vec3],
         dof_pivot: wp.array[wp.vec4],
         kinematic_dof_mask: wp.array[int],
         geom_row: wp.array2d[float],
@@ -1278,6 +1292,9 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             sup_dof,
             sup_side,
             joint_S_s,
+            dof_to_joint,
+            joint_type,
+            joint_pivot_rel_t,
             dof_pivot,
             kinematic_dof_mask,
             geom_row,
@@ -1344,24 +1361,25 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
         outputs=[buf.geom_row, buf.geom_closure, solver._connect_at_midpoint, solver._connect_lever],
         device=model.device,
     )
-    wp.launch(
-        ds_dof_pivots,
-        dim=buf.pivot_count,
-        inputs=[
-            buf.pivot_joint,
-            buf.pivot_art,
-            model.articulation_start,
-            model.joint_type,
-            model.joint_child,
-            model.joint_qd_start,
-            solver._joint_pivot_rel_t,
-            solver._body_rel_t,
-            state_in.body_q,
-            model.body_com,
-        ],
-        outputs=[buf.dof_pivot],
-        device=model.device,
-    )
+    if buf.pivot_count:
+        wp.launch(
+            ds_dof_pivots,
+            dim=buf.pivot_count,
+            inputs=[
+                buf.pivot_joint,
+                buf.pivot_art,
+                model.articulation_start,
+                model.joint_type,
+                model.joint_child,
+                model.joint_qd_start,
+                solver._joint_pivot_rel_t,
+                solver._body_rel_t,
+                state_in.body_q,
+                model.body_com,
+            ],
+            outputs=[buf.dof_pivot],
+            device=model.device,
+        )
     rows_per_block = ROWS_WPB * (32 // rows_lanes(buf.KJ))
     wp.launch_tiled(
         get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D, eig),
@@ -1379,6 +1397,9 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             buf.sup_dof,
             buf.sup_side,
             state_aug._joint_S_s,
+            buf.dof_to_joint,
+            model.joint_type,
+            solver._joint_pivot_rel_t,
             buf.dof_pivot,
             solver._kinematic_dof_mask,
             buf.geom_row,
