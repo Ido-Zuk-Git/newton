@@ -15,10 +15,11 @@ sticking spin rows are held as equalities ``v_i = 0``, inactive limit rows as ``
 velocity-limit row (see ``differentiable_implicit``) is left to the implicit adjoint. A sliding spin row keeps
 ``tau = s r (mu sum p_n - sum |t|)`` over its group. Free-body rolling pairs and spin rows held at their bound keep
 ``|r| = mu_r p_n`` with ``r`` parallel to its velocity, and ``tau = s mu_s p_n``, with ``p_n`` pooled as for
-friction. Contact rows the forward regularizes add its compliance ``D_i`` to their mobility. A bounded Mehrotra
-predictor-corrector, warm-started from the hard impulses lifted into the cone interior, solves the equations; the
-implicit derivative at its lowest-residual iterate gives the VJP. This follows the serial Metal backward of
-skild-ai/steel-metal (``ContactBlocks.metal``, ``solve_contact_world``).
+friction. Contact rows the forward regularizes
+add its compliance ``D_i`` to their mobility. A bounded Mehrotra predictor-corrector, warm-started from the hard
+impulses lifted into the cone interior, solves the equations; the implicit derivative at its lowest-residual iterate
+gives the VJP. This follows the serial Metal backward of skild-ai/steel-metal (``ContactBlocks.metal``,
+``solve_contact_world``).
 """
 
 from __future__ import annotations
