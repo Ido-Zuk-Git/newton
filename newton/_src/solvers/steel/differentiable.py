@@ -569,17 +569,17 @@ class DifferentiableStep:
             if np.any(valid_m):
                 self._mimics_per_world = int(np.bincount(mimic_world[valid_m], minlength=solver._world_count).max())
         self.world_groups_by_size = {}
-        if solver._ordered_rows or options.pgs_adjoint == "implicit":
-            for size in solver._size_groups:
-                group_world = art_world[solver._group_to_art[size].numpy()].astype(np.int64)
-                listed = np.flatnonzero(group_world >= 0)
-                elements = listed[np.argsort(group_world[listed], kind="stable")]
-                counts = np.bincount(group_world[listed], minlength=solver._world_count)
-                start = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
-                self.world_groups_by_size[size] = (
-                    wp.array(start, dtype=wp.int32, device=device),
-                    wp.array(elements.astype(np.int32), dtype=wp.int32, device=device),
-                )
+        self._ordered_impulse_adjoint = solver._ordered_rows or options.pgs_adjoint == "implicit"
+        for size in solver._size_groups:
+            group_world = art_world[solver._group_to_art[size].numpy()].astype(np.int64)
+            listed = np.flatnonzero(group_world >= 0)
+            elements = listed[np.argsort(group_world[listed], kind="stable")]
+            counts = np.bincount(group_world[listed], minlength=solver._world_count)
+            start = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
+            self.world_groups_by_size[size] = (
+                wp.array(start, dtype=wp.int32, device=device),
+                wp.array(elements.astype(np.int32), dtype=wp.int32, device=device),
+            )
         # body_dof_chain[body, d]: DOF d of the body's articulation moves the body (its joint chain).
         body_art = solver._body_to_articulation.numpy()
         self._free_bodies_per_world = 0
@@ -624,7 +624,6 @@ class DifferentiableStep:
         self.implicit_slide_tolerance = 1.0e-3
         self._implicit_scratch = None
         self._mf_implicit_scratch = None
-        self._y_tmp_scratch = {}
         self._shared_Y = {}
         self.retain_y_per_step = options.retain_y_per_step
         self._shared_row_grad_pools = {}
@@ -705,18 +704,6 @@ class DifferentiableStep:
         if solver._has_free_rigid_bodies and solver._has_rigid_body_velocity_limits:
             total += 12 * self._free_bodies_per_world
         return min(total, solver._articulation_constraint_max)
-
-    def _ensure_y_tmp_scratch(self, rows: int) -> dict[int, wp.array]:
-        scratch = self._y_tmp_scratch.get(rows)
-        if scratch is None:
-            solver = self.solver
-            device = solver.model.device
-            scratch = {
-                size: wp.zeros((solver._n_arts_by_size[size], rows, size), dtype=wp.float32, device=device)
-                for size in solver._size_groups
-            }
-            self._y_tmp_scratch[rows] = scratch
-        return scratch
 
     def _ensure_shared_row_grad_pool(self, rows: int, num_2d: int) -> _SharedRowGradPool:
         key = (rows, num_2d)
@@ -1057,9 +1044,8 @@ class DifferentiableStep:
                 )
             if self._parallel_cholesky_adjoint:
                 self._record_cholesky_adjoint(b.H[size], b.L[size], b.factor_tmp[size], size, n_arts)
-            # A few dozen serial substitutions leave most of the GPU idle.
-            # Stage one contiguous small factor per block for low batch counts.
-            small = device.is_cuda and 16 <= size <= 48 and n_arts <= 128
+            # One block per articulation stages its factor in shared memory for the serial substitutions.
+            small = device.is_cuda and 16 <= size <= 48
             layout = [solver._group_to_art[size], solver._articulation_dof_start, size]
             if small:
                 args = [b.L[size], b.tau, None, *layout]
@@ -1360,15 +1346,6 @@ class DifferentiableStep:
                     device=device,
                     record_tape=False,
                 )
-        elif not ordered:
-            wp.launch(
-                implicit_mf.mf_zero_active_world_rows,
-                dim=(solver._world_count, rows),
-                inputs=[c.prev_row_count],
-                outputs=[c.rhs],
-                device=device,
-                record_tape=False,
-            )
         # The default reserves drive rows, then joint-limit rows, then velocity-limit rows, ahead of the contacts.
         drives = solver._has_drive_rows
         if drives:
@@ -1549,26 +1526,20 @@ class DifferentiableStep:
                     record_tape=False,
                 )
         rows = c.rows
-        y_tmp = self._ensure_y_tmp_scratch(rows)
+
+        def hinv_jt():
+            for size in solver._size_groups:
+                wp.launch(
+                    rows_adjoint.hinv_jt_kernels(rows_adjoint.solve_capacity(size))[0],
+                    dim=(solver._n_arts_by_size[size], rows),
+                    inputs=[b.L[size], c.J[size], solver._group_to_art[size], solver._art_to_world, all_rows, size],
+                    outputs=[c.Y[size]],
+                    device=device,
+                    record_tape=False,
+                )
+
+        hinv_jt()
         for size in solver._size_groups:
-            n_arts = solver._n_arts_by_size[size]
-            wp.launch(
-                _hinv_jt_dense,
-                dim=(n_arts, rows),
-                inputs=[
-                    b.L[size],
-                    c.J[size],
-                    solver._group_to_art[size],
-                    solver._art_to_world,
-                    all_rows,
-                    size,
-                    rows,
-                    y_tmp[size],
-                ],
-                outputs=[c.Y[size]],
-                device=device,
-                record_tape=False,
-            )
             self._record_hinv_jt_adjoint(b.L[size], c.J[size], c.Y[size], all_rows, size)
         last = len(solver._size_groups) - 1
         for group, size in enumerate(solver._size_groups):
@@ -1676,7 +1647,7 @@ class DifferentiableStep:
                 solver._contact_w,
                 dt,
             ],
-            outputs=[c.rhs_bias if solver._ordered_rows else c.rhs, c.row_w],
+            outputs=[c.rhs_bias, c.row_w],
             device=device,
         )
         if drives:
@@ -1685,52 +1656,35 @@ class DifferentiableStep:
                 _clear_drive_row_bias,
                 dim=(solver._world_count, rows),
                 inputs=[c.row_count, c.row_type],
-                outputs=[c.rhs_bias if solver._ordered_rows else c.rhs],
+                outputs=[c.rhs_bias],
                 device=device,
             )
+        # A world's articulations add in a fixed order, one thread per row; each size group adds onto the previous
+        # group's sums in a new array, so no launch reads what it writes.
         for group, size in enumerate(solver._size_groups):
-            if solver._ordered_rows:
-                world_group_start, world_groups = self.world_groups_by_size[size]
-                rhs_in = c.rhs_chain[group - 1] if group > 0 else c.rhs_bias
-                rhs_out = c.rhs if group == last else c.rhs_chain[group]
-                wp.launch(
-                    _rhs_accum_world_par_row,
-                    dim=(solver._world_count, rows),
-                    inputs=[
-                        all_rows,
-                        world_group_start,
-                        world_groups,
-                        solver._group_to_art[size],
-                        solver._articulation_dof_start,
-                        v_hat,
-                        c.J[size],
-                        size,
-                        rows,
-                        rhs_in,
-                    ],
-                    outputs=[rhs_out],
-                    device=device,
-                    record_tape=False,
-                )
-                self._record_rhs_adjoint(c.J[size], v_hat, all_rows, size, rhs_in, rhs_out)
-                continue
+            world_group_start, world_groups = self.world_groups_by_size[size]
+            rhs_in = c.rhs_chain[group - 1] if group > 0 else c.rhs_bias
+            rhs_out = c.rhs if group == last else c.rhs_chain[group]
             wp.launch(
-                _rhs_accum_world_par_art,
-                dim=solver._n_arts_by_size[size],
+                _rhs_accum_world_par_row,
+                dim=(solver._world_count, rows),
                 inputs=[
                     all_rows,
-                    solver._art_to_world,
+                    world_group_start,
+                    world_groups,
+                    solver._group_to_art[size],
                     solver._articulation_dof_start,
                     v_hat,
-                    solver._group_to_art[size],
                     c.J[size],
                     size,
+                    rows,
+                    rhs_in,
                 ],
-                outputs=[c.rhs],
+                outputs=[rhs_out],
                 device=device,
                 record_tape=False,
             )
-            self._record_rhs_adjoint(c.J[size], v_hat, all_rows, size, None, c.rhs)
+            self._record_rhs_adjoint(c.J[size], v_hat, all_rows, size, rhs_in, rhs_out)
 
         rhs = c.rhs_restituted
         row_w = c.row_w_restituted
@@ -1866,7 +1820,7 @@ class DifferentiableStep:
             self._record_barrier_adjoint(b, c, all_rows, rhs, row_w, dt)
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
-            use_custom_adj = size in self.world_groups_by_size
+            use_custom_adj = self._ordered_impulse_adjoint
             wp.launch(
                 _apply_impulses_world_par_dof,
                 dim=n_arts * size,
@@ -1896,24 +1850,7 @@ class DifferentiableStep:
                 pool.zero_active(solver)
                 wp.copy(pool.prev_row_count, all_rows)
                 if c.y_is_shared:
-                    for size in solver._size_groups:
-                        wp.launch(
-                            _hinv_jt_dense,
-                            dim=(solver._n_arts_by_size[size], rows),
-                            inputs=[
-                                b.L[size],
-                                c.J[size],
-                                solver._group_to_art[size],
-                                solver._art_to_world,
-                                all_rows,
-                                size,
-                                rows,
-                                y_tmp[size],
-                            ],
-                            outputs=[c.Y[size]],
-                            device=device,
-                            record_tape=False,
-                        )
+                    hinv_jt()
 
             tape.record_func(_prepare_row_backward, [])
         return c.v_out
@@ -2098,7 +2035,7 @@ class DifferentiableStep:
 
         def backward():
             wp.launch(
-                rows_adjoint.hinv_jt_adjoint_rows,
+                rows_adjoint.hinv_jt_kernels(rows_adjoint.solve_capacity(size))[1],
                 dim=(Y.shape[0], Y.shape[1]),
                 inputs=[L, Y, Y.grad, group_to_art, art_to_world, row_count, size],
                 outputs=[U, Wt, Z, J.grad],
@@ -5456,15 +5393,15 @@ class _ContactBuffers:
         self.phi = zeros((worlds, rows))
         self.target_velocity = zeros((worlds, rows))
         self.rhs = zeros((worlds, rows))
-        # Ordered rows: the bias before J v_hat, and each size group's partial sums but the last.
+        # The bias before J v_hat, and each size group's partial sums but the last (dense C ones for ordered rows).
         ordered = solver._ordered_rows
-        partial_groups = len(solver._size_groups) - 1 if ordered else 0
-        diag_chain_groups = len(solver._size_groups) - 1 if (ordered or skip_dense_C) else 0
-        self.rhs_bias = zeros((worlds, rows) if ordered else (1, 1))
+        partial_groups = len(solver._size_groups) - 1
+        diag_chain_groups = partial_groups if (ordered or skip_dense_C) else 0
+        self.rhs_bias = zeros((worlds, rows))
         self.rhs_chain = [zeros((worlds, rows)) for _ in range(partial_groups)]
         self.C_chain = (
             []
-            if skip_dense_C
+            if skip_dense_C or not ordered
             else [zeros((worlds, rows, rows), requires_grad=c_requires_grad) for _ in range(partial_groups)]
         )
         self.diag_chain = [zeros((worlds, rows)) for _ in range(diag_chain_groups)]
@@ -7570,107 +7507,6 @@ def _dense_contact_jacobian_adj(
         wp.atomic_add(body_q_bar, body_b, _transform_point_adj(body_q[body_b], point1[c], d_pt_b))
 
 
-@wp.func
-def _cholesky_solve_row(
-    L: wp.array3d[float],
-    g: int,
-    row: int,
-    n: int,
-    rhs: wp.array3d[float],
-    tmp: wp.array3d[float],
-    x: wp.array3d[float],
-):
-    """hinv_jt_par_row's L L^T x = rhs for one constraint row of one articulation.
-
-    The substitutions run in ``tmp`` and ``x`` is only written, so Warp's ordered reductions can defer its adjoint.
-    """
-    for i in range(n):
-        value = rhs[g, row, i]
-        for k in range(i):
-            value -= L[g, i, k] * tmp[g, row, k]
-        L_ii = L[g, i, i]
-        if L_ii != 0.0:
-            tmp[g, row, i] = value / L_ii
-        else:
-            tmp[g, row, i] = 0.0
-    for i_rev in range(n):
-        i = n - 1 - i_rev
-        value = tmp[g, row, i]
-        for k in range(i + 1, n):
-            value -= L[g, k, i] * tmp[g, row, k]
-        L_ii = L[g, i, i]
-        if L_ii != 0.0:
-            tmp[g, row, i] = value / L_ii
-        else:
-            tmp[g, row, i] = 0.0
-    for i in range(n):
-        x[g, row, i] = tmp[g, row, i]
-
-
-@wp.func_grad(_cholesky_solve_row)
-def _adj_cholesky_solve_row(
-    L: wp.array3d[float],
-    g: int,
-    row: int,
-    n: int,
-    rhs: wp.array3d[float],
-    tmp: wp.array3d[float],
-    x: wp.array3d[float],
-):
-    # Same adjoint as _adj_cholesky_solve, on one row of grouped storage.
-    if not wp.adjoint[x]:
-        return
-    for i in range(n):
-        value = wp.adjoint[x][g, row, i]
-        for k in range(i):
-            value -= L[g, i, k] * tmp[g, row, k]
-        tmp[g, row, i] = value / L[g, i, i]
-    for i_rev in range(n):
-        i = n - 1 - i_rev
-        value = tmp[g, row, i]
-        for k in range(i + 1, n):
-            value -= L[g, k, i] * tmp[g, row, k]
-        tmp[g, row, i] = value / L[g, i, i]
-    if wp.adjoint[rhs]:
-        for i in range(n):
-            wp.adjoint[rhs][g, row, i] += tmp[g, row, i]
-    if wp.adjoint[L]:
-        for j in range(n):
-            y_j = float(0.0)
-            u_j = float(0.0)
-            for k in range(j, n):
-                y_j += L[g, k, j] * x[g, row, k]
-                u_j += L[g, k, j] * tmp[g, row, k]
-            for i in range(j, n):
-                wp.adjoint[L][g, i, j] -= tmp[g, row, i] * y_j + x[g, row, i] * u_j
-    for i in range(n):
-        wp.adjoint[x][g, row, i] = 0.0
-
-
-@wp.kernel
-def _rhs_accum_world_par_art(
-    world_constraint_count: wp.array[int],
-    art_to_world: wp.array[int],
-    art_dof_start: wp.array[int],
-    v_hat: wp.array[float],
-    group_to_art: wp.array[int],
-    J_group: wp.array3d[float],
-    n_dofs: int,
-    # outputs
-    world_rhs: wp.array2d[float],
-):
-    """Add ``J v_hat`` of one size group's articulations to their world's right-hand side."""
-    idx = wp.tid()
-    art = group_to_art[idx]
-    world = art_to_world[art]
-    dof_start = art_dof_start[art]
-    for c in range(world_constraint_count[world]):
-        jv = float(0.0)
-        for d in range(n_dofs):
-            jv += J_group[idx, c, d] * v_hat[dof_start + d]
-        wp.atomic_add(world_rhs, world, c, jv)
-
-
 @wp.kernel
 def _rhs_accum_world_par_row(
     world_constraint_count: wp.array[int],
@@ -7726,24 +7562,6 @@ def _apply_impulses_world_par_dof(
         delta_v += Y_group[idx, c, local_dof] * world_impulses[world, c]
     global_dof = art_dof_start[art] + local_dof
     v_out[global_dof] = v_hat[global_dof] + delta_v
-
-
-@wp.kernel
-def _hinv_jt_dense(
-    L: wp.array3d[float],
-    J: wp.array3d[float],
-    group_to_art: wp.array[int],
-    art_to_world: wp.array[int],
-    row_count: wp.array[int],
-    n: int,
-    max_rows: int,
-    tmp: wp.array3d[float],
-    Y: wp.array3d[float],
-):
-    """Y = H^-1 J^T per (articulation, row), as hinv_jt_par_row computes it."""
-    g, row = wp.tid()
-    if row < row_count[art_to_world[group_to_art[g]]]:
-        _cholesky_solve_row(L, g, row, n, J, tmp, Y)
 
 
 @wp.kernel

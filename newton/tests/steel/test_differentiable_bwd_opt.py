@@ -482,7 +482,7 @@ def test_hinv_jt_adjoint_sparse_y_bar_parity(test, device):
     L_bar_wp = wp.zeros((n_arts, n, n), dtype=wp.float32, device=device)
 
     wp.launch(
-        rows_adj.hinv_jt_adjoint_rows,
+        rows_adj.hinv_jt_kernels(rows_adj.solve_capacity(n))[1],
         dim=(n_arts, rows),
         inputs=[L_wp, Y_wp, Y_bar_wp, group_to_art, art_to_world, row_count, n],
         outputs=[U_wp, Wt_wp, Z_wp, J_bar_wp],
