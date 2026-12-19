@@ -4061,7 +4061,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertGreater(
                 len(rejected_reps), 0, "Expected at least one rejected World-0 representative with spin_row=-1"
             )
-            tg_ovf = vmm._row_torsion_group.numpy()[0, :cnt_ovf0]
+            tg_ovf = vmm._contact_torsion_group.numpy()[0, :cnt_ovf0]
             self.assertTrue(np.all(tg_ovf < cnt_ovf0), "No live row may link to a rejected spin row")
 
             # Survives reset() and reset_virtual_memory_peaks().
