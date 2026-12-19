@@ -11,6 +11,7 @@ import warp as wp
 
 import newton
 from newton._src.core import vmm
+from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.differentiable import (
     _dense_pgs_sweep,
     _friction_pair,
@@ -339,6 +340,24 @@ def test_rejects_wrong_gradient_configs_on_long_chains(test, device):
                 friction_anchor_beta=0.0,
                 free_rigid_torsional_friction=0.001,
             )
+
+
+def test_rejects_response_provider(test, device):
+    """A response provider changes the default step around the velocity solve, which the adjoints do not see."""
+
+    class Provider:
+        def prepare(self, solver, state, augmented, control, contacts, dt):
+            pass
+
+        def finish(self, solver, state, augmented, control, contacts, dt):
+            pass
+
+    model = _build_chain(device)
+    for options in (steel.DifferentiableOptions(), _MIRRORED):
+        with kernel_overrides({"response_provider": Provider()}):
+            with test.assertRaisesRegex(ValueError, "no response_provider kernel override"):
+                newton.solvers.SolverSteel(model, differentiable=True, differentiable_options=options)
+    newton.solvers.SolverSteel(model, differentiable=True)
 
 
 def test_forward_matches_default(test, device):
@@ -3440,6 +3459,7 @@ for _device in get_test_devices():
     for _test in (
         test_rejects_unsupported_configs,
         test_rejects_wrong_gradient_configs_on_long_chains,
+        test_rejects_response_provider,
         test_forward_matches_default,
         test_gradient_matches_finite_difference,
         test_gradient_matches_analytic_pendulum,

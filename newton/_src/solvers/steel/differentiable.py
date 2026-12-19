@@ -228,6 +228,8 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         (solver._adhesion_enabled, "no steel:adhesion"),
         (solver._distance_limit_count, "no DISTANCE joint limits"),
         (solver._articulated_rolling_friction, "articulated_rolling_friction=False"),
+        # The production forward would run the provider's prepare and finish, which the adjoints do not see.
+        (solver._response_provider is not None, "no response_provider kernel override"),
         # Hydroelastic spin rows turn about the footprint's mean normal with its measured radius.
         (solver._contact_torsion_enabled and hydroelastic, "no hydroelastic shapes with contact torsion"),
         (

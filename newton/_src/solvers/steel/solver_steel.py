@@ -3926,7 +3926,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 hydroelastic shapes with contact torsion. With an articulation of four or more links, the
                 implicit and barrier adjoints also raise with free-body rolling friction, and the barrier adjoint
                 with friction anchors, contact torsion or free-body angular friction, which gave wrong gradients
-                there; an eager ``SHAPE_PROPERTIES`` notification repeats these checks. Stepping raises
+                there; an eager ``SHAPE_PROPERTIES`` notification repeats these checks. A ``response_provider``
+                kernel override also raises, since the adjoints do not see its changes to the velocity solve. Stepping raises
                 ``NotImplementedError`` with virtual-memory or mesh recovery contacts. The production forward also
                 requires ``reuse_kinematics=False``. The mirrored forward
                 (``DifferentiableOptions(forward="mirrored")``) requires ``solve_mode="serial"``, immediate
