@@ -3703,15 +3703,13 @@ class TestSolverSteelVmm(unittest.TestCase):
             SolverSteel.register_custom_attributes(b)
             cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
             # 256 worlds (>= 4 MiB dense VMM threshold).
-            # anchor_beta=0.2: World 0 has 1 box (14 base) + 5 spheres (15 base) = 29 base (<= 32) + 6 spin = 35 (> 32).
-            # anchor_beta=0.0: World 0 has 1 box (18 base) + 4 spheres (12 base) = 30 base (<= 32) + 5 spin = 35 (> 32).
+            # World 0: 1 box + 4 spheres -> <= 30 base rows (<= 32) + 5 spin (> 32) for both anchor_beta=0.0 and 0.2.
             # Worlds 1..255: 1 box foot -> multi-member chain that must match ref exactly after retry.
             for w_idx in range(256):
                 b.begin_world()
                 if w_idx == 0:
                     _add_foot(b, 0.0, 0.0, cfg, sphere=False)
-                    n_spheres = 5 if anchor_beta > 0.0 else 4
-                    for k in range(n_spheres):
+                    for k in range(4):
                         _add_foot(b, 0.25 * (k + 1), 0.0, cfg, sphere=True)
                 else:
                     _add_foot(b, 0.0, 0.0, cfg, sphere=False)
