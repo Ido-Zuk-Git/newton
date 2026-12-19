@@ -201,12 +201,12 @@ def _check_replay(test, sim, warmup, steps, pipeline=True):
     history = sim.solver.step_history(sim.pipeline if pipeline else None)
     sim.solver.save_step_history(history)
     saved = sim.save_state()
-    test.assertEqual(sim.solver.step_history_mismatches(history), [])
+    test.assertEqual(sim.solver.step_history_mismatches(history), {})
     reference = sim.run(steps)
     test.assertTrue(sim.solver.step_history_mismatches(history))
     sim.load_state(saved)
     sim.solver.restore_step_history(history)
-    test.assertEqual(sim.solver.step_history_mismatches(history), [])
+    test.assertEqual(sim.solver.step_history_mismatches(history), {})
     test.assertEqual(sim.run(steps), reference)
     # The state alone does not replay: the history is what the steps carry.
     sim.load_state(saved)
@@ -467,6 +467,80 @@ def test_closed_solver_rejects_history(test, device):
         sim.solver.step_history(sim.pipeline)
 
 
+def test_restore_undoes_resets(test, device):
+    """Replay after resets of the solver and the contact matcher between the save and the restore."""
+    configs = {
+        "warm_kinematics_interval": (
+            _contact_scene(device),
+            {**WARM, "reuse_kinematics": True, "velocity_terms_theta": 0.5, "update_mass_matrix_interval": 2},
+            20,
+        ),
+        "sleeping": (
+            _heap(device, nx=3, ny=3, nz=2),
+            {"contact_warmstart": True, "enable_sleeping": True, "sleep_quiet_time": 0.05, "iterations": 16},
+            150,
+        ),
+    }
+    for name, (model, options, warmup) in configs.items():
+        with test.subTest(name):
+            world = np.zeros(model.world_count + 1, dtype=bool)
+            world[model.world_count - 1] = True
+            sim = _Sim(model, options, {"contact_matching": "sticky"}, observables=True)
+            sim.run(warmup)
+            history = sim.solver.step_history(sim.pipeline)
+            sim.solver.save_step_history(history)
+            saved = sim.save_state()
+            reference = sim.run(6)
+            # An episode reset of one world, a few steps, then a reset of every world.
+            for mask in (wp.array(world, dtype=wp.bool, device=device), None):
+                sim.load_state(saved)
+                sim.solver.reset(sim.states[sim.tick % 2], world_mask=mask)
+                sim.pipeline.reset_contact_matching(mask)
+                sim.run(3)
+            test.assertTrue(sim.solver.step_history_mismatches(history))
+            sim.load_state(saved)
+            sim.solver.restore_step_history(history, contacts=sim.contacts)
+            test.assertEqual(sim.run(6), reference)
+
+
+def test_history_reports_saved_buffers(test, device):
+    """Expose the saved contents and tags, and report how live buffers differ from them."""
+    sim = _Sim(_contact_scene(device), WARM, LATEST)
+    sim.run(10)
+    history = sim.solver.step_history(sim.pipeline)
+    with test.assertRaises(RuntimeError):
+        history.buffers  # noqa: B018
+    sim.solver.save_step_history(history)
+    buffers = history.buffers
+    test.assertEqual(tuple(buffers), history.buffer_names)
+    test.assertLessEqual(history.tag_names, set(history.buffer_names))
+    test.assertIn("warm_start.history_generation", history.tag_names)
+    test.assertIn("contact_matcher.prev_frame", history.tag_names)
+    test.assertNotIn("warm_start.prev_impulses", history.tag_names)
+    saved = {name: array.numpy().copy() for name, array in buffers.items()}
+    sim.run(3)
+    mismatches = sim.solver.step_history_mismatches(history)
+    test.assertIn("warm_start.history_generation", mismatches)
+    impulses = mismatches["warm_start.prev_impulses"]
+    test.assertGreater(impulses.count, 0)
+    test.assertTrue(0.0 < impulses.max_abs < np.inf)
+    sim.solver.restore_step_history(history)
+    test.assertEqual(sim.solver.step_history_mismatches(history), {})
+    for name, array in history.buffers.items():
+        np.testing.assert_array_equal(array.numpy(), saved[name])
+
+
+def test_restore_checks_contacts(test, device):
+    """Refuse a contact buffer other than the one the saved contact history belongs to."""
+    sim = _Sim(_contact_scene(device), WARM, LATEST)
+    sim.run(5)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history)
+    with test.assertRaisesRegex(ValueError, "Contacts"):
+        sim.solver.restore_step_history(history, contacts=sim.pipeline.contacts())
+    sim.solver.restore_step_history(history, contacts=sim.contacts)
+
+
 def test_history_belongs_to_its_solver(test, device):
     """Refuse a restore before any save and a history of another solver."""
     model = _contact_scene(device)
@@ -524,6 +598,9 @@ for _fn in (
     test_masked_restore_maps_global_closures,
     test_capture_rejects_host_buffer_parity,
     test_closed_solver_rejects_history,
+    test_restore_undoes_resets,
+    test_history_reports_saved_buffers,
+    test_restore_checks_contacts,
     test_history_belongs_to_its_solver,
 ):
     add_function_test(TestSteelStepHistory, _fn.__name__, _fn, devices=get_cuda_test_devices())

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import weakref
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import warp as wp
@@ -34,6 +34,20 @@ _ROWS_TAG = "tag"
 _ROWS_CONTACT = "contact"
 _WORLD_ROWS = (_ROWS_WORLD, _ROWS_ARTICULATION, _ROWS_BODY, _ROWS_DOF, _ROWS_COORD, _ROWS_CONNECT)
 
+# Buffers that name a contact frame, contact buffer, step or State and are compared only with each other.
+_TAG_BUFFERS = frozenset(
+    {
+        "warm_start.history_generation",
+        "warm_start.history_stream",
+        "sleeping.step_stamp",
+        "sleeping.contact_force_history_step",
+        "sleeping.contact_force_history_generation",
+        "sleeping.contact_force_history_stream",
+        "kinematics.published_token",
+        "contact_matcher.prev_frame",
+    }
+)
+
 _KEY_SENTINEL = wp.constant(wp.int64(0x7FFFFFFFFFFFFFFF))
 
 
@@ -58,10 +72,19 @@ class StepHistory:
 
     Allocate it with :meth:`~newton.solvers.SolverSteel.step_history` and fill it with
     :meth:`~newton.solvers.SolverSteel.save_step_history`; :meth:`~newton.solvers.SolverSteel.restore_step_history`
-    writes it back.
+    writes it back. The buffers are those of the features the solver was constructed with, so the set is fixed
+    for the solver's lifetime; :attr:`buffer_names` lists it.
 
     .. experimental::
     """
+
+    class Mismatch(NamedTuple):
+        """How a live buffer differs from its saved contents."""
+
+        count: int
+        """Number of scalar components whose bits differ; a changed row count counts every component."""
+        max_abs: float
+        """Largest absolute difference of those components (``inf`` when one side is NaN or rows differ)."""
 
     def __init__(self, solver: SolverSteel, collision_pipeline: CollisionPipeline | None = None):
         self._solver = weakref.ref(solver)
@@ -86,6 +109,26 @@ class StepHistory:
     def buffer_names(self) -> tuple[str, ...]:
         """Names of the saved buffers, in save order."""
         return tuple(field.name for field in self._fields)
+
+    @property
+    def tag_names(self) -> frozenset[str]:
+        """Buffers that name a contact frame, contact buffer, step or ``State`` rather than holding physical state.
+
+        They are restored as saved and only compared with each other, so two runs that reach the same physical
+        state can hold different tags.
+        """
+        return frozenset(name for name in self.buffer_names if name in _TAG_BUFFERS)
+
+    @property
+    def buffers(self) -> dict[str, wp.array]:
+        """The saved contents of each buffer, by name.
+
+        The arrays are views of this history's device storage, cut to the rows of the last save; the next save
+        overwrites them. Read them; writing them changes what a restore writes back.
+        """
+        if not self._saved:
+            raise RuntimeError("StepHistory.buffers needs a history filled by save_step_history.")
+        return {field.name: field.storage[: field.saved_rows] for field in self._fields}
 
     @property
     def nbytes(self) -> int:
@@ -157,29 +200,60 @@ class StepHistory:
             patches._clean_from.fill_(patches._active_capacity)
         self._solver()._buffer_index = self._buffer_index
 
+    def _check_contacts(self, stream: int) -> None:
+        if not self._saved:
+            raise RuntimeError("restore_step_history needs a history filled by save_step_history.")
+        for name in ("warm_start.history_stream", "sleeping.contact_force_history_stream"):
+            fields = [field for field in self._fields if field.name == name]
+            saved = int(fields[0].storage.numpy()[0]) if fields else 0
+            # Stream ids start at 1; 0 means no contacts were solved before the save.
+            if saved and saved != stream:
+                raise ValueError("restore_step_history got another Contacts than the saved contact history.")
+
     def _check_capture(self, solver: SolverSteel, method: str) -> None:
         # The host picks which mass-matrix set a step uses, and a graph cannot replay that choice.
         if self._host_parity and solver.model.device.is_capturing:
             raise RuntimeError(f"{method} cannot be captured with double_buffer and update_mass_matrix_interval > 1.")
 
-    def _mismatches(self, solver: SolverSteel) -> list[str]:
+    def _mismatches(self, solver: SolverSteel) -> dict[str, StepHistory.Mismatch]:
         self._owner(solver)
         if not self._saved:
             raise RuntimeError("step_history_mismatches needs a history filled by save_step_history.")
-        mismatched = []
+        mismatches = {}
         for field in self._fields:
             live = field.live()
-            count = min(field.saved_rows, live.shape[0])
-            saved = field.storage.numpy()[:count]
-            current = live.numpy()[:count]
-            if field.saved_rows != live.shape[0] and field.rows != _ROWS_CONTACT:
-                mismatched.append(field.name)
-            elif saved.tobytes() != current.tobytes():
-                mismatched.append(field.name)
-        return mismatched
+            rows = live.shape[0]
+            if field.rows == _ROWS_CONTACT:
+                # Contact rows grown or released by virtual memory past the saved count are not compared.
+                rows = min(field.saved_rows, rows)
+            elif field.saved_rows != rows:
+                current = live.numpy()
+                components = current.size // max(rows, 1)
+                mismatches[field.name] = StepHistory.Mismatch(max(field.saved_rows, rows) * components, np.inf)
+                continue
+            mismatch = _compare(field.storage.numpy()[:rows], live.numpy()[:rows])
+            if mismatch.count:
+                mismatches[field.name] = mismatch
+        return mismatches
 
     def _field(self, name: str) -> _Field:
         return next(field for field in self._fields if field.name == name)
+
+
+def _compare(saved: np.ndarray, current: np.ndarray) -> StepHistory.Mismatch:
+    """Compare two host copies bit for bit per scalar component (per element for structured types)."""
+    saved, current = np.ascontiguousarray(saved), np.ascontiguousarray(current)
+    if saved.dtype.kind not in "biuf":
+        raw = np.dtype((np.void, saved.dtype.itemsize))
+        count = int(np.count_nonzero(saved.view(raw) != current.view(raw)))
+        return StepHistory.Mismatch(count, np.inf if count else 0.0)
+    unsigned = np.dtype(f"u{saved.dtype.itemsize}")
+    differ = saved.view(unsigned) != current.view(unsigned)
+    count = int(np.count_nonzero(differ))
+    if not count:
+        return StepHistory.Mismatch(0, 0.0)
+    delta = np.abs(saved[differ].astype(np.float64) - current[differ].astype(np.float64))
+    return StepHistory.Mismatch(count, float(np.nan_to_num(delta, nan=np.inf).max()))
 
 
 def _history_buffers(solver: SolverSteel):
