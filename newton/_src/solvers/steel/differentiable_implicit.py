@@ -147,7 +147,15 @@ def spin_slide_entry(
 
 @wp.func
 def pair_sticks(
-    t0: float, t1: float, w0: float, w1: float, c0: float, c1: float, radius: float, slide_tolerance: float
+    t0: float,
+    t1: float,
+    w0: float,
+    w1: float,
+    c0: float,
+    c1: float,
+    radius: float,
+    slide_tolerance: float,
+    patches: int,
 ) -> bool:
     """Whether a friction pair's Jacobi trial ``lambda_t - w_t / C_tt`` stays inside its disc.
 
@@ -162,7 +170,14 @@ def pair_sticks(
         x0 -= w0 / c0
     if c1 > 0.0:
         x1 -= w1 / c1
-    return wp.sqrt(x0 * x0 + x1 * x1) < radius * (1.0 - slide_tolerance)
+    if wp.sqrt(x0 * x0 + x1 * x1) < radius * (1.0 - slide_tolerance):
+        return True
+    if patches != 0:
+        return False
+    # A point-friction pair at its edge that barely slips along its force holds its slip: redundant contacts, such as
+    # a capsule's two ends, can carry a free squeezing force out to the edge, and sliding would tie it to the load.
+    rho = wp.sqrt(t0 * t0 + t1 * t1)
+    return -(t0 * w0 + t1 * w1) / rho < slide_tolerance * rho * 0.5 * (c0 + c1)
 
 
 @wp.func
@@ -241,6 +256,26 @@ def _in_ring(row_type: wp.array2d[int], ring: wp.array2d[int], patches: int, wor
     if patches == 0:
         return j == parent
     return row_type[world, j] == PGS_CONSTRAINT_TYPE_CONTACT and ring[world, j] == ring[world, parent]
+
+
+@wp.func
+def ring_load(
+    row_type: wp.array2d[int],
+    ring: wp.array2d[int],
+    patches: int,
+    world: int,
+    parent: int,
+    m: int,
+    lam: wp.array2d[float],
+) -> float:
+    """Normal load bounding the friction rows of normal row ``parent``: with patches, its region's pooled load."""
+    if patches == 0:
+        return lam[world, parent]
+    load = float(0.0)
+    for j in range(m):
+        if _in_ring(row_type, ring, patches, world, parent, j):
+            load += lam[world, j]
+    return load
 
 
 @wp.func
@@ -385,7 +420,7 @@ def pgs_implicit_adjoint(
                 if radius <= 0.0 or load <= 0.0:
                     M[world, i, i] = 1.0
                     M[world, sib, sib] = 1.0
-                elif pair_sticks(t0, t1, w0, w1, C[world, i, i], C[world, sib, sib], radius, slide_tolerance):
+                elif pair_sticks(t0, t1, w0, w1, C[world, i, i], C[world, sib, sib], radius, slide_tolerance, patches):
                     for j in range(m):
                         M[world, i, j] = C[world, i, j]
                         M[world, sib, j] = C[world, sib, j]
@@ -413,7 +448,7 @@ def pgs_implicit_adjoint(
                     row_class[world, sib] = ROW_SLIDE_TANGENT
         elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
             parent = row_parent[world, i]
-            bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
+            bound = wp.max(row_mu[world, i] * ring_load(row_type, ring, patches, world, parent, m, lam), 0.0)
             tau = lam[world, i]
             if bound <= 0.0 or C[world, i, i] <= 0.0:
                 M[world, i, i] = 1.0
@@ -424,7 +459,10 @@ def pgs_implicit_adjoint(
                 row_class[world, i] = ROW_SPIN_STICK
             else:
                 M[world, i, i] = 1.0
-                M[world, i, parent] = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
+                slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
+                for j in range(m):
+                    if _in_ring(row_type, ring, patches, world, parent, j):
+                        M[world, i, j] = slope
                 row_class[world, i] = ROW_SPIN_SLIDE
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             bound = spin_bound(
@@ -728,7 +766,9 @@ def pgs_implicit_adjoint_tiled(
                 w0 = rhs[world, i] + wp.tile_extract(wp.tile_sum(wp.tile(part0)), 0)
                 w1 = rhs[world, sib] + wp.tile_extract(wp.tile_sum(wp.tile(part1)), 0)
                 if radius > 0.0 and load > 0.0:
-                    if pair_sticks(t0, t1, w0, w1, C[world, i, i], C[world, sib, sib], radius, slide_tolerance):
+                    if pair_sticks(
+                        t0, t1, w0, w1, C[world, i, i], C[world, sib, sib], radius, slide_tolerance, patches
+                    ):
                         reg0 = regularization * C[world, i, i]
                         reg1 = regularization * C[world, sib, sib]
                         for j in range(lane, m, LANES):
@@ -760,7 +800,14 @@ def pgs_implicit_adjoint_tiled(
                             row_class[world, sib] = ROW_SLIDE_TANGENT
         elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
             parent = row_parent[world, i]
-            bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
+            load = lam[world, parent]
+            if patches != 0:
+                part_load = float(0.0)
+                for j in range(lane, m, LANES):
+                    if _in_ring(row_type, ring, patches, world, parent, j):
+                        part_load += lam[world, j]
+                load = wp.tile_extract(wp.tile_sum(wp.tile(part_load)), 0)
+            bound = wp.max(row_mu[world, i] * load, 0.0)
             tau = lam[world, i]
             part = float(0.0)
             for j in range(lane, m, LANES):
@@ -776,7 +823,9 @@ def pgs_implicit_adjoint_tiled(
                 else:
                     slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
                     for j in range(lane, m, LANES):
-                        M[world, i, j] = wp.where(j == i, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+                        M[world, i, j] = wp.where(j == i, 1.0, 0.0) + wp.where(
+                            _in_ring(row_type, ring, patches, world, parent, j), slope, 0.0
+                        )
                     if lane == 0:
                         row_class[world, i] = ROW_SPIN_SLIDE
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:

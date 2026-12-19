@@ -201,17 +201,18 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
     velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
     model = solver.model
     hydroelastic = model.shape_count > 0 and bool(np.any(model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)))
-    # On articulations of four or more links in contact, these gave gradients of the wrong sign against finite
-    # differences of the forward, with no diagnostics flag.
-    links = np.diff(model.articulation_start.numpy()) if model.articulation_count else np.zeros(0, dtype=np.int32)
-    long_chain = options.pgs_adjoint in ("implicit", "barrier") and links.size > 0 and int(links.max()) >= 4
     modes = model.shape_material_friction_mode
     rolling_override = solver._free_rigid_override_values[1]
     free_rolling = solver._free_rigid_angular_rows and (
         rolling_override > 0.0
         or (rolling_override < 0.0 and modes is not None and bool(np.any(modes.numpy() & FRICTION_ROLLING_BIT)))
     )
-    barrier_chain = long_chain and options.pgs_adjoint == "barrier"
+    # Held rolling rows of a free body that an articulation also presses, such as a slender part in a grasp, can
+    # leave the held contact system nearly singular; the default damping then biases the gradient by order one, sign
+    # included. The barrier's energy biases it as well, and gave wrong signs in a grasp with four or more links.
+    articulated = model.articulation_count > 0 and bool(np.any(np.asarray(plan.is_free_rigid) == 0))
+    links = np.diff(model.articulation_start.numpy()) if model.articulation_count else np.zeros(0, dtype=np.int32)
+    long_chain = links.size > 0 and int(links.max()) >= 4
     checks = (
         (solver._velocity_limits_fused, "fuse_joint_velocity_limits=False"),
         # The mirrored sweeps clamp velocity limits statelessly; the default step releases them.
@@ -233,18 +234,15 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         # Hydroelastic spin rows turn about the footprint's mean normal with its measured radius.
         (solver._contact_torsion_enabled and hydroelastic, "no hydroelastic shapes with contact torsion"),
         (
-            long_chain and free_rolling,
-            "no free-body rolling friction with an articulation of four or more links under the implicit and barrier "
-            "adjoints",
+            free_rolling
+            and articulated
+            and options.pgs_adjoint == "implicit"
+            and options.implicit_regularization > 1.0e-4,
+            "implicit_regularization<=1e-4 with free-body rolling friction and an articulated body",
         ),
         (
-            barrier_chain and solver._friction_anchors_enabled,
-            'friction_anchor_beta=0 with pgs_adjoint="barrier" and an articulation of four or more links',
-        ),
-        (
-            barrier_chain and (solver._contact_torsion_enabled or solver._free_rigid_angular_rows),
-            'no contact torsion or free-body angular friction with pgs_adjoint="barrier" and an articulation of four '
-            "or more links",
+            free_rolling and long_chain and options.pgs_adjoint == "barrier",
+            'no free-body rolling friction with pgs_adjoint="barrier" and an articulation of four or more links',
         ),
     )
     for unsupported, requirement in checks:
@@ -305,7 +303,9 @@ class DifferentiableOptions:
     barrier_energy: float = 1.0e-5
     """Barrier energy ``e`` [J] per shape pair of ``pgs_adjoint="barrier"``, split evenly across the pair's witnesses.
     Each witness's backward normal impulse ``n`` and slack ``s`` satisfy ``n s = e``; larger values smooth more and
-    reach farther into positive gaps."""
+    reach farther into positive gaps. The smoothing biases the gradient where ``e`` is not small against a witness's
+    ``n^2 C_nn``: on light contacts, such as the links of a cable lying on the ground, the default is off by tens of
+    percent, and ``1e-9`` matches differences of the forward."""
     barrier_iterations: int = 24
     """Maximum interior-point iterations of ``pgs_adjoint="barrier"`` per world and step."""
     barrier_damped_residual: float = 1.0e-4

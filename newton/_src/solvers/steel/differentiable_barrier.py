@@ -14,7 +14,8 @@ where ``e`` is the barrier energy of the witness. Active joint-limit and velocit
 sticking spin rows are held as equalities ``v_i = 0``, inactive limit rows as ``p_i = 0``; a world with a stuck
 velocity-limit row (see ``differentiable_implicit``) is left to the implicit adjoint. A sliding spin row keeps
 ``tau = s r (mu sum p_n - sum |t|)`` over its group. Free-body rolling pairs and spin rows held at their bound keep
-``|r| = mu_r p_n`` with ``r`` parallel to its velocity, and ``tau = s mu_s p_n``. Contact rows the forward regularizes
+``|r| = mu_r p_n`` with ``r`` parallel to its velocity, and ``tau = s mu_s p_n``, with ``p_n`` pooled as for
+friction. Contact rows the forward regularizes
 add its compliance ``D_i`` to their mobility. A bounded Mehrotra predictor-corrector, warm-started from the hard
 impulses lifted into the cone interior, solves the equations; the implicit derivative at its lowest-residual iterate
 gives the VJP. This follows the serial Metal backward of skild-ai/steel-metal (``ContactBlocks.metal``,
@@ -30,6 +31,7 @@ from .differentiable_implicit import (
     LIMIT_ROW_STUCK,
     limit_row_state,
     regularized_compliance,
+    ring_load,
     spin_bound,
 )
 from .kernels import (
@@ -318,10 +320,10 @@ def _spin_residual(
 
 
 @wp.func
-def _angular_residual(world: int, a: int, kinds: wp.array2d[int], vec: wp.array3d[wp.float64]) -> wp.float64:
+def _angular_residual(world: int, a: int, k: int, kinds: wp.array2d[int], vec: wp.array3d[wp.float64]) -> wp.float64:
     """Residual of a sliding rolling or bounded spin slot's equation."""
     kind = kinds[world, a]
-    pn = vec[world, V_P, int(vec[world, V_PARENT, a])]
+    pn = _load(kinds, vec, world, k, V_P, int(vec[world, V_PARENT, a]))
     if kind == SLOT_ROLL_RADIAL:
         r1 = vec[world, V_P, a]
         r2 = vec[world, V_P, a + 1]
@@ -368,7 +370,7 @@ def _error(
             z = wp.abs(_spin_residual(world, a, k, kinds, slot_row, torsion_group, vec))
             z = wp.max(z, wp.abs(vec[world, V_MISMATCH, a]))
         elif _is_angular(kind):
-            z = wp.max(wp.abs(_angular_residual(world, a, kinds, vec)), wp.abs(vec[world, V_MISMATCH, a]))
+            z = wp.max(wp.abs(_angular_residual(world, a, k, kinds, vec)), wp.abs(vec[world, V_MISMATCH, a]))
         elif _mobile(Wm, world, a):
             e = vec[world, V_ENERGY, a]
             pn = vec[world, V_P, a]
@@ -454,7 +456,7 @@ def _factor(
                     value = r1 / norm
                 elif j == a + 1:
                     value = r2 / norm
-                if j == parent:
+                if _in_ring(kinds, vec, world, parent, j):
                     value -= vec[world, V_MU, a]
                 Am[world, a, j] = value
         elif kind == SLOT_ROLL_ALIGN:
@@ -476,7 +478,7 @@ def _factor(
                 value = zero
                 if j == a:
                     value = wp.float64(1.0)
-                if j == parent:
+                if _in_ring(kinds, vec, world, parent, j):
                     value -= vec[world, V_SPIN, a] * vec[world, V_MU, a]
                 Am[world, a, j] = value
         elif kind == SLOT_NORMAL:
@@ -728,7 +730,7 @@ def _direction(
         elif kind == SLOT_SPIN:
             vec[world, V_RHS, a] = -_spin_residual(world, a, k, kinds, slot_row, torsion_group, vec)
         elif _is_angular(kind):
-            rhs_a = -_angular_residual(world, a, kinds, vec)
+            rhs_a = -_angular_residual(world, a, k, kinds, vec)
             if kind == SLOT_ROLL_ALIGN:
                 # The velocity mismatch enters through d/dv: -r2 on v1, r1 on v2.
                 rhs_a += (
@@ -1071,7 +1073,7 @@ def pgs_barrier_adjoint(
             # keep it, and a zero bound keeps them at zero.
             parent = row_parent[world, i]
             mu = wp.max(row_mu[world, i], 0.0)
-            bound = mu * wp.max(lam[world, parent], 0.0)
+            bound = mu * wp.max(ring_load(row_type, ring, patches, world, parent, m, lam), 0.0)
             if kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
                 tau = lam[world, i]
                 if bound > 0.0 and C[world, i, i] > 0.0:
