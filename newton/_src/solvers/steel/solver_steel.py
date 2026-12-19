@@ -3934,10 +3934,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``virtual_memory_buffers=False``, no joint friction, compliance, adhesion, velocity iterations,
                 fused drive velocity limits, bilateral pre-elimination, articulated rolling friction or
                 hydroelastic shapes with contact torsion. Free-body rolling friction in a model with an
-                articulated body raises under the barrier adjoint, and under the implicit adjoint unless
+                articulated body raises under the implicit adjoint unless
                 ``DifferentiableOptions.implicit_regularization`` is at most ``1e-4``: held rolling rows of a free
                 body that the articulation presses, such as a slender part in a grasp, can leave the held contact
-                system nearly singular, and the default damping then gives gradients of the wrong sign. An eager
+                system nearly singular, and the default damping then gives gradients of the wrong sign. Under the
+                barrier adjoint it raises with an articulation of four or more links, where the barrier energy gave
+                wrong signs; on shorter ones that energy can still bias such gradients by tens of percent. An eager
                 ``SHAPE_PROPERTIES`` notification repeats these checks, and a captured one raises. A ``response_provider`` kernel override also raises, since the adjoints do not see its
                 changes to the velocity solve. Stepping raises ``NotImplementedError`` with virtual-memory or mesh
                 recovery contacts. The production forward also

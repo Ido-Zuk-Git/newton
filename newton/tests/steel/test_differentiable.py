@@ -299,7 +299,7 @@ def _build_chain_and_ball(device, links):
 
 
 def test_rejects_free_body_rolling_with_articulations(test, device):
-    """Free-body rolling friction beside an articulation needs a small implicit damping and raises under the barrier."""
+    """Free-body rolling friction beside an articulation needs small implicit damping, or a short chain under barrier."""
     # SolverSteel's own defaults; this module's wrapper picks the unrolled adjoint, which accepts them all.
     Steel = newton.solvers.SolverSteel
     barrier = steel.DifferentiableOptions(pgs_adjoint="barrier")
@@ -322,7 +322,13 @@ def test_rejects_free_body_rolling_with_articulations(test, device):
     SolverSteel(chain, differentiable=True, free_rigid_rolling_friction=0.001)
     with test.assertRaisesRegex(ValueError, "implicit_regularization<=1e-4 with free-body rolling friction"):
         Steel(chain, differentiable=True, free_rigid_rolling_friction=0.001)
-    with test.assertRaisesRegex(ValueError, "no free-body rolling friction with an articulated body"):
+    Steel(
+        _build_chain_and_ball(device, 3),
+        differentiable=True,
+        differentiable_options=barrier,
+        free_rigid_rolling_friction=0.001,
+    )
+    with test.assertRaisesRegex(ValueError, 'free-body rolling friction with pgs_adjoint="barrier"'):
         Steel(chain, differentiable=True, differentiable_options=barrier, free_rigid_rolling_friction=0.001)
     # A shape notification that turns on the ball's rolling friction raises before applying it.
     solver = Steel(chain, differentiable=True, free_rigid_torsional_friction=0.001)

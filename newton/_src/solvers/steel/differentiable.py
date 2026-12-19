@@ -208,10 +208,11 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         or (rolling_override < 0.0 and modes is not None and bool(np.any(modes.numpy() & FRICTION_ROLLING_BIT)))
     )
     # Held rolling rows of a free body that an articulation also presses, such as a slender part in a grasp, can
-    # leave the held contact system nearly singular; the default damping and the barrier's energy then bias the
-    # gradient by order one, sign included.
+    # leave the held contact system nearly singular; the default damping then biases the gradient by order one, sign
+    # included. The barrier's energy biases it as well, and gave wrong signs in a grasp with four or more links.
     articulated = model.articulation_count > 0 and bool(np.any(np.asarray(plan.is_free_rigid) == 0))
-    gripped_rolling = free_rolling and articulated
+    links = np.diff(model.articulation_start.numpy()) if model.articulation_count else np.zeros(0, dtype=np.int32)
+    long_chain = links.size > 0 and int(links.max()) >= 4
     checks = (
         (solver._velocity_limits_fused, "fuse_joint_velocity_limits=False"),
         # The mirrored sweeps clamp velocity limits statelessly; the default step releases them.
@@ -233,12 +234,15 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         # Hydroelastic spin rows turn about the footprint's mean normal with its measured radius.
         (solver._contact_torsion_enabled and hydroelastic, "no hydroelastic shapes with contact torsion"),
         (
-            gripped_rolling and options.pgs_adjoint == "implicit" and options.implicit_regularization > 1.0e-4,
+            free_rolling
+            and articulated
+            and options.pgs_adjoint == "implicit"
+            and options.implicit_regularization > 1.0e-4,
             "implicit_regularization<=1e-4 with free-body rolling friction and an articulated body",
         ),
         (
-            gripped_rolling and options.pgs_adjoint == "barrier",
-            'no free-body rolling friction with an articulated body under pgs_adjoint="barrier"',
+            free_rolling and long_chain and options.pgs_adjoint == "barrier",
+            'no free-body rolling friction with pgs_adjoint="barrier" and an articulation of four or more links',
         ),
     )
     for unsupported, requirement in checks:
