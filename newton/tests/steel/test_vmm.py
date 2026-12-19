@@ -4358,10 +4358,13 @@ class TestSolverSteelVmm(unittest.TestCase):
                 if solve_mode == "colored" and dev_torsion:
                     recorded_counts[same_art_prop] = (d_cnt, p_cnt)
                     if not same_art_prop:
-                        # Self-contact routes to dense alongside static joint rows; both dense & prop spin rows active.
-                        self.assertGreater(d_cnt, static_rows, "Expected same-articulation self-contact in dense rows")
+                        # Self-contact routes to dense alongside joint rows; both dense & prop spin rows active.
                         d_rt = vmm._row_type.numpy()[0, :d_cnt]
                         p_rt = vmm._propagation_row_type.numpy()[0, :p_cnt]
+                        self.assertTrue(
+                            np.any(d_rt == int(PGS_CONSTRAINT_TYPE_CONTACT)),
+                            "Expected same-articulation self-contact in dense rows",
+                        )
                         self.assertTrue(np.any(d_rt == int(PGS_CONSTRAINT_TYPE_TORSION)))
                         self.assertTrue(np.any(p_rt == int(PGS_CONSTRAINT_TYPE_TORSION)))
 
