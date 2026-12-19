@@ -4746,7 +4746,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             tmpl_fl.add_articulation(joints)
         b_fl = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(b_fl)
-        b_fl.replicate(tmpl_fl, copy_count=w_fused, spacing=(2.5, 2.5, 0.0))
+        b_fl.replicate(tmpl_fl, copy_count=64, spacing=(2.5, 2.5, 0.0))
         m_fl = b_fl.finalize(device=self.device)
         with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
             vmm_fl = _make_vmm_solver(
