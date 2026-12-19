@@ -38,8 +38,10 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     velocity), ``rod_tree_kernel`` and ``rod_tree_factor``/``rod_tree_response``/``rod_tree_propagate``
     (``False`` keeps rod trees on the generic multi-DOF tree kernels), ``rod_serial_immediate`` (``False``
     colors the immediate response of rod worlds in ``solve_mode="colored"``), ``propagation_serial_units``
-    (``False`` keeps the serial propagation sweep on its row-at-a-time kernel) and the ``colored_*`` sweep
-    variants.
+    (``False`` keeps the serial propagation sweep on its row-at-a-time kernel), ``response_provider``
+    (internal construction-time velocity-solve extension point tracking the solver version; see
+    ``provider_response.py`` for the full ``prepare`` / ``finish`` / ``mark_awake`` contract) and the
+    ``colored_*`` sweep variants.
 
     ``closure_direct_factor="sparse"`` replaces the serial sweep over loop-closure rows by the
     experimental sparse direct solve (see ``closure_direct_sparse.py``), tuned by
@@ -143,6 +145,11 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the
     device's shared memory for its tiled triangular solve (157 DOFs at 99 KiB per block), the Cholesky
     mass solve takes one thread block per articulation instead.
+    Internal VMM tuning keys (used when ``virtual_memory_buffers=True``): ``virtual_memory_initial_rows``
+    (optional initial mapped rows per world), ``virtual_memory_row_block`` (row growth alignment, default ``32``),
+    ``virtual_memory_min_worlds`` (row-pool world-count gate, default ``2048``) and
+    ``virtual_memory_patch_min_worlds`` (friction-patch world-count gate, default ``0`` unless
+    ``virtual_memory_min_worlds`` is specified).
     """
     token = _KERNEL_OVERRIDES.set(dict(overrides))
     try:

@@ -11634,6 +11634,7 @@ def hinv_jt_par_row(
     n_arts: int,
     write_world: int,
     row0: int,
+    write_group: int,
     # Output: Y = H^-1 * J^T [n_arts_of_size, max_constraints, n_dofs]
     Y_group: wp.array3d[float],
     J_world: wp.array3d[float],
@@ -11671,6 +11672,31 @@ def hinv_jt_par_row(
 
     # Early exit if this constraint is beyond the actual count (or below the first stored row)
     if c >= n_constraints or c < row0:
+        return
+
+    if write_group == 0 and write_world != 0:
+        dof_offset = articulation_world_dof_offset[art]
+        for i in range(n_dofs):
+            j_i = J_group[idx, c, i]
+            J_world[world, c, dof_offset + i] = j_i
+            val = j_i
+            for k in range(i):
+                val -= L_group[idx, i, k] * Y_world[world, c, dof_offset + k]
+            L_ii = L_group[idx, i, i]
+            if L_ii != 0.0:
+                Y_world[world, c, dof_offset + i] = val / L_ii
+            else:
+                Y_world[world, c, dof_offset + i] = 0.0
+        for i_rev in range(n_dofs):
+            i = n_dofs - 1 - i_rev
+            val = Y_world[world, c, dof_offset + i]
+            for k in range(i + 1, n_dofs):
+                val -= L_group[idx, k, i] * Y_world[world, c, dof_offset + k]
+            L_ii = L_group[idx, i, i]
+            if L_ii != 0.0:
+                Y_world[world, c, dof_offset + i] = val / L_ii
+            else:
+                Y_world[world, c, dof_offset + i] = 0.0
         return
 
     # ----------------------------------------------------------------
@@ -11935,6 +11961,7 @@ def hinv_jt_diagonal(
     n_arts: int,
     write_world: int,
     row0: int,
+    write_group: int,
     # outputs
     Y_group: wp.array3d[float],
     J_world: wp.array3d[float],
@@ -11964,7 +11991,8 @@ def hinv_jt_diagonal(
         if factor != 0.0:
             response = jacobian / factor
             response = response / factor
-        Y_group[idx, c, i] = response
+        if write_group != 0:
+            Y_group[idx, c, i] = response
         if write_world != 0:
             J_world[world, c, dof_offset + i] = jacobian
             Y_world[world, c, dof_offset + i] = response
@@ -16975,3 +17003,58 @@ def clear_local_solve_diag(
     world = tid // max_constraints
     if local_solve_owner[world] != PGS_LOCAL_SOLVE_OWNER_GENERAL and row < world_constraint_count[world]:
         world_diag[world, row] = 0.0
+
+
+@wp.kernel
+def vmm_reduce_mf_demand(
+    mf_slot_counter: wp.array[int],
+    vlim_extra_per_world: wp.array[int],
+    hard_cap: int,
+    # output
+    demand: wp.array[int],
+):
+    """Reduce per-world MF row demand (including conservative velocity-limit headroom) into ``demand[0]``."""
+    w = wp.tid()
+    needed = wp.min(hard_cap, mf_slot_counter[w] + vlim_extra_per_world[w])
+    if needed > 0:
+        wp.atomic_max(demand, 0, needed)
+
+
+@wp.kernel
+def vmm_reduce_pair_demand(
+    mf_slot_counter: wp.array[int],
+    vlim_extra_per_world: wp.array[int],
+    mf_hard_cap: int,
+    dense_slot_counter: wp.array[int],
+    dense_hard_cap: int,
+    # output (length 2: [mf_demand, dense_demand])
+    demand: wp.array[int],
+):
+    """Reduce per-world MF and dense row demand in one launch into ``demand[0]`` and ``demand[1]``."""
+    w = wp.tid()
+    mf_need = wp.min(mf_hard_cap, mf_slot_counter[w] + vlim_extra_per_world[w])
+    if mf_need > 0:
+        wp.atomic_max(demand, 0, mf_need)
+    d_need = wp.min(dense_hard_cap, dense_slot_counter[w])
+    if d_need > 0:
+        wp.atomic_max(demand, 1, d_need)
+
+
+@wp.kernel
+def vmm_record_mf_overflow(
+    mf_slot_counter: wp.array[int],
+    row_dropped_mf: wp.array[int],
+    active_cap: int,
+    hard_cap: int,
+    # outputs
+    sticky_demand: wp.array[int],
+    sticky_overflow: wp.array[int],
+):
+    """Record sticky MF row demand and actual truncation (including velocity-only loss) against ``active_cap``."""
+    w = wp.tid()
+    requested = mf_slot_counter[w]
+    clamped = wp.min(hard_cap, requested)
+    if clamped > 0:
+        wp.atomic_max(sticky_demand, 0, clamped)
+    if active_cap < hard_cap and (requested > active_cap or row_dropped_mf[w] > 0):
+        wp.atomic_max(sticky_overflow, 0, 1)
