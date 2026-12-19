@@ -3217,8 +3217,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 or without response DOFs, at most the pipeline's contact capacity, plus twelve rows per
                 free body with velocity limits. The result is at least 512 and at most 1024: every world
                 pays for the capacity in memory (about 170 bytes per row) and, at large world counts, in
-                sweep time, whether it uses the rows or not. Under the ``"propagation"`` response, or
-                without free bodies, it is 512. The attribute reads the resolved capacity. An explicit
+                sweep time, whether it uses the rows or not. The estimate counts every shape pair of the
+                world, also pairs that cannot touch, so about 12 free shapes on a ground plane (8 with
+                rolling and spin friction) already get 1024 rows, about 86 KiB more per world than 512.
+                Under the ``"propagation"`` response, or without shapes, it counts only the velocity-limit
+                rows, and without free bodies it is 512. The attribute reads the resolved capacity. An explicit
                 value is used as given. On CUDA, once these rows no longer fit the sweep's
                 shared memory beside ``articulation_constraint_max`` and the world's response DOFs
                 (about 12,000 in total), the sweep keeps their impulses in global memory: the
@@ -7161,12 +7164,15 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _auto_free_body_constraint_max(self, model) -> int:
         """Size ``free_body_constraint_max`` for the busiest world's estimated free-body contacts and velocity limits."""
-        if (
-            not self._has_free_rigid_bodies
-            or self._articulated_contact_response != "immediate"
-            or not model.shape_count
-        ):
+        if not self._has_free_rigid_bodies:
             return _AUTO_FREE_BODY_CONSTRAINT_MIN
+        rows = 0
+        if self._has_rigid_body_velocity_limits:
+            # Two rows per axis of each limited free body.
+            rows = 12 * int(self._max_free_rigid_bodies_per_world)
+        if self._articulated_contact_response != "immediate" or not model.shape_count:
+            # Free-body contacts use the propagation rows, or there are none.
+            return min(max(rows, _AUTO_FREE_BODY_CONSTRAINT_MIN), _AUTO_FREE_BODY_CONSTRAINT_MAX)
         # Shared with the collision pipeline's capacity estimate and articulation_constraint_max.
         from ...sim.collide import _estimate_rigid_contact_max, _estimate_rigid_contacts_per_pair_world  # noqa: PLC0415
         from .contact_angular_friction import _free_rigid_route_body_mask  # noqa: PLC0415
@@ -7182,10 +7188,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             contact_max = _estimate_rigid_contact_max(model)
         # A normal row and a sliding-friction pair, and the rolling pair and spin row when angular rows are on.
         rows_per_contact = _FREE_BODY_ROWS_PER_CONTACT + 3 * int(self._free_rigid_angular_rows)
-        rows = rows_per_contact * min(contacts, int(contact_max))
-        if self._has_rigid_body_velocity_limits:
-            # Two rows per axis of each limited free body.
-            rows += 12 * int(self._max_free_rigid_bodies_per_world)
+        rows += rows_per_contact * min(contacts, int(contact_max))
         return min(max(rows, _AUTO_FREE_BODY_CONSTRAINT_MIN), _AUTO_FREE_BODY_CONSTRAINT_MAX)
 
     def _build_mimic_plan(self, model) -> None:

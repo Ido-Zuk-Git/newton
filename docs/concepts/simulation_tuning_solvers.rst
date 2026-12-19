@@ -397,8 +397,10 @@ repository examples spend tuning effort, not a shared solver API.
        is sized the same way with the ``"immediate"`` response: three rows (six with
        free-body rolling and spin friction) per estimated contact between bodies that
        are free, static or without response DOFs in the busiest world, at most the pipeline's contact
-       capacity, plus the velocity-limit rows, between 512 and 1024 rows. With
-       ``"propagation"`` or without free bodies it stays 512. Rows beyond
+       capacity, plus the velocity-limit rows, between 512 and 1024 rows. The estimate
+       counts every shape pair, so about 12 free shapes on a ground plane already get
+       1024 rows. With ``"propagation"`` or without shapes it counts only the
+       velocity-limit rows, and without free bodies it stays 512. Rows beyond
        ``articulation_constraint_max`` (articulated bodies),
        ``free_body_constraint_max`` (free bodies) or
        ``propagation_constraint_max`` (propagation rows, see below) per world
