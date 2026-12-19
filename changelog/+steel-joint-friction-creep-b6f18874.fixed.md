@@ -1,0 +1,1 @@
+Fix `SolverSteel` joint friction (`enable_joint_friction=True`) letting a joint creep at a fraction of a millimeter per second, even uphill, when contacts hold its parent body: the joint-friction rows now run after the contact rows of every sweep, so no contact row of the sweep changes the joint velocity after its friction row.

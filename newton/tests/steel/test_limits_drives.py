@@ -2849,6 +2849,41 @@ class TestSteelJointFriction(unittest.TestCase):
                     self.assertAlmostEqual(z, 0.0, delta=1.0e-5)
                 self.assertLess(abs(float(states[0].joint_qd.numpy()[0])), 1.0e-3)
 
+    def test_pinched_parent_holds_its_slider(self):
+        """Hold a slider whose parent two regularized contacts pinch, and slide it above breakaway at its speed."""
+        # Worlds: friction far above the load (two of them), and an effort past the friction against damping.
+        frictions, efforts, damping = (0.5, 5.0, 0.5), (0.0, 0.0, 0.6), 0.5
+        model = _pinched_slider_model(frictions, damping=damping)
+        slides = np.arange(len(frictions)) * (model.joint_dof_count // len(frictions)) + 6
+        coords = np.arange(len(frictions)) * (model.joint_coord_count // len(frictions)) + 7
+        routes = (
+            {},
+            {"row_schedule": "phased"},
+            {"articulated_contact_response": "propagation"},
+        )
+        for route in routes:
+            with self.subTest(**route):
+                pipeline = newton.CollisionPipeline(model, broad_phase="nxn", include_static_kinematic_pairs=False)
+                contacts = pipeline.contacts()
+                solver = _friction_solver(model, contact_regularization=0.01, **route)
+                states, control = [model.state(), model.state()], model.control()
+                joint_f = control.joint_f.numpy()
+                joint_f[slides] = efforts
+                control.joint_f.assign(joint_f)
+                newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+                q = [states[0].joint_q.numpy()[coords]]
+                for step in range(200):
+                    pipeline.collide(states[0], contacts)
+                    solver.step(states[0], states[1], control, contacts, 0.001)
+                    states.reverse()
+                    if step in (99, 199):
+                        q.append(states[0].joint_q.numpy()[coords])
+                np.testing.assert_allclose(q[2][:2] - q[0][:2], 0.0, atol=1.0e-7)
+                np.testing.assert_allclose(states[0].joint_qd.numpy()[slides[:2]], 0.0, atol=1.0e-5)
+                # The jittering sleeve moves the slider's speed by about 1 %; its mean over the last 100 ms is steadier.
+                speed = float(q[2][2] - q[1][2]) / 0.1
+                self.assertAlmostEqual(speed, (efforts[2] - frictions[2]) / damping, delta=4.0e-3)
+
     def test_heterogeneous_worlds_match_isolated_worlds(self):
         """Solve per-world friction rows in worlds with different DOF counts and coefficients."""
         single = _single_dof_model("revolute")
@@ -3654,6 +3689,39 @@ def _vertical_slider_model(*, mass, half, friction):
         armature=0.0,
     )
     builder.add_articulation([joint])
+    return builder.finalize()
+
+
+def _pinched_slider_model(frictions, *, damping):
+    """A free sleeve held up by two fixed jaws that overlap it, with a contact-free tray on a slider along +x."""
+    builder = newton.ModelBuilder()
+    massless = newton.ModelBuilder.ShapeConfig(density=0.0)
+    for friction in frictions:
+        world = newton.ModelBuilder()
+        sleeve = world.add_link(mass=0.004, inertia=wp.mat33(np.diag([8.0e-7, 1.0e-6, 1.4e-6])))
+        tray = world.add_link(
+            com=wp.vec3(0.0007, 0.0, 0.0047), mass=0.008, inertia=wp.mat33(np.diag([9.0e-7, 1.9e-6, 2.6e-6]))
+        )
+        root = world.add_joint_free(sleeve)
+        start = world.joint_q_start[root]
+        world.joint_q[start : start + 7] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        world.add_shape_box(sleeve, hx=0.026, hy=0.018, hz=0.008, cfg=massless)
+        slide = world.add_joint_prismatic(
+            sleeve,
+            tray,
+            axis=(1.0, 0.0, 0.0),
+            friction=friction,
+            armature=0.0,
+            target_kd=damping,
+            actuator_mode=newton.JointTargetMode.VELOCITY,
+        )
+        world.add_articulation([root, slide])
+        for side in (-1.0, 1.0):
+            # Each jaw overlaps the sleeve by 0.3 mm.
+            pose = wp.transform((0.0, side * 0.0217, 1.0), wp.quat_identity())
+            jaw = world.add_body(xform=pose, mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3), is_kinematic=True)
+            world.add_shape_box(jaw, hx=0.008, hy=0.004, hz=0.006, cfg=massless)
+        builder.add_world(world)
     return builder.finalize()
 
 
