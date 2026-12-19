@@ -24,6 +24,7 @@ from ...geometry.utils import scan_with_total
 from ...sim import Contacts, Control, Model, State
 from ...sim.articulation import eval_fk
 from ...sim.enums import FRICTION_ROLLING_BIT, BodyFlags, JointType
+from ..featherstone.kernels import spatial_cross
 from . import differentiable_implicit_mf as implicit_mf
 from . import differentiable_rows_adjoint as rows_adjoint
 from .contact_angular_friction import free_rigid_friction_modes
@@ -81,7 +82,6 @@ from .kernels import (
     apply_free_root_transport_to_predictor,
     assign_world_contact_slots,
     compute_contact_spatial_force_from_impulses,
-    compute_link_kinematics,
     compute_link_transform,
     compute_physx_pgs_drive_desc,
     compute_velocity_predictor,
@@ -98,6 +98,7 @@ from .kernels import (
     free_rigid_angular_friction_coefficients,
     integrate_generalized_joints,
     joint_limit_effective_gap,
+    link_joint_motion,
     mixed_contact_restitution,
     populate_joint_velocity_limit_J_for_size,
     populate_mimic_J_for_size,
@@ -496,23 +497,12 @@ class DifferentiableStep:
 
         body_to_joint = {int(joint_child[j]): j for j in range(model.joint_count)}
 
-        # The production tree plan has verified that all parents precede
-        # their children. Require one world-parented root per articulation
-        # so its origin is available to every other level.
-        self._kinematic_levels = ()
-        if (
-            solver._tree_plan is not None
-            and not options.deterministic_adjoint
-            and np.count_nonzero(joint_parent < 0) == model.articulation_count
-        ):
-            depths = np.zeros(model.joint_count, dtype=np.int32)
-            for j, parent in enumerate(joint_parent):
-                if parent >= 0:
-                    depths[j] = depths[body_to_joint[int(parent)]] + 1
-            self._kinematic_levels = tuple(
-                wp.array(np.flatnonzero(depths == d), dtype=wp.int32, device=device)
-                for d in range(int(depths.max()) + 1)
-            )
+        # Each body's child joints in ascending order: the motion pass's parent-pose adjoints sum in this order.
+        child_joints = np.flatnonzero(joint_parent >= 0)
+        child_joints = child_joints[np.argsort(joint_parent[child_joints], kind="stable")]
+        child_counts = np.bincount(joint_parent[child_joints], minlength=model.body_count)
+        self.body_child_start = wp.array(np.concatenate(([0], np.cumsum(child_counts))), dtype=wp.int32, device=device)
+        self.body_child_joints = wp.array(child_joints, dtype=wp.int32, device=device)
 
         def is_ancestor_or_self(ancestor: int, joint: int) -> bool:
             while joint >= 0:
@@ -870,42 +860,67 @@ class DifferentiableStep:
                 device=device,
             )
             stage_qd = b.qd_prescaled
-        fk_inputs = [
-            model.articulation_start,
-            model.joint_type,
-            model.joint_parent,
-            model.joint_child,
-            model.joint_q_start,
-            model.joint_qd_start,
-            state_in.joint_q,
-            stage_qd,
-            model.joint_X_p,
-            model.joint_X_c,
-            solver._body_X_com,
-            model.joint_axis,
-            model.joint_dof_dim,
-            model.body_com,
-        ]
-        fk_outputs = [b.body_q, b.body_q_com, b.articulation_origin, b.joint_S_s, b.body_v_s, b.body_a_s]
-        if self._kinematic_levels:
-            # Separate launches provide the dependency barriers in both
-            # directions. Siblings accumulate adjoints into shared parents.
-            for joints in self._kinematic_levels:
-                wp.launch(
-                    _eval_fk_level,
-                    dim=joints.shape[0],
-                    inputs=[joints, model.joint_articulation, *fk_inputs],
-                    outputs=fk_outputs,
-                    device=device,
-                )
-        else:
-            wp.launch(
-                _eval_fk_kinematics_uncached,
-                dim=model.articulation_count,
-                inputs=fk_inputs,
-                outputs=fk_outputs,
-                device=device,
-            )
+        wp.launch(
+            _eval_fk_poses,
+            dim=model.articulation_count,
+            inputs=[
+                model.articulation_start,
+                model.joint_type,
+                model.joint_parent,
+                model.joint_child,
+                model.joint_q_start,
+                model.joint_qd_start,
+                state_in.joint_q,
+                model.joint_X_p,
+                model.joint_X_c,
+                solver._body_X_com,
+                model.joint_axis,
+                model.joint_dof_dim,
+                model.body_com,
+            ],
+            outputs=[b.body_q, b.body_q_com, b.articulation_origin],
+            device=device,
+        )
+        # The motion pass runs one joint per thread on its own copies of the shared reads.
+        wp.launch(
+            _gather_joint_frames,
+            dim=model.joint_count,
+            inputs=[model.joint_parent, model.joint_articulation, b.body_q, b.articulation_origin],
+            outputs=[b.joint_parent_q, b.joint_origin],
+            device=device,
+            record_tape=False,
+        )
+        self._record_gather_joint_frames_adjoint(b)
+        wp.launch(
+            _eval_joint_motion,
+            dim=model.joint_count,
+            inputs=[
+                model.joint_articulation,
+                model.articulation_start,
+                model.joint_type,
+                model.joint_parent,
+                model.joint_child,
+                model.joint_q_start,
+                model.joint_qd_start,
+                state_in.joint_q,
+                stage_qd,
+                model.joint_axis,
+                model.joint_dof_dim,
+                model.joint_X_p,
+                b.joint_parent_q,
+                b.joint_origin,
+                b.body_q_com,
+            ],
+            outputs=[b.joint_S_s, b.joint_v_j, b.joint_c_app],
+            device=device,
+        )
+        wp.launch(
+            _eval_link_velocities,
+            dim=model.articulation_count,
+            inputs=[model.articulation_start, model.joint_parent, model.joint_child, b.joint_v_j, b.joint_c_app],
+            outputs=[b.body_v_s, b.body_a_s],
+            device=device,
+        )
         wp.launch(
             self._ordered(_body_dynamics),
             dim=model.body_count,
@@ -1854,6 +1869,32 @@ class DifferentiableStep:
 
             tape.record_func(_prepare_row_backward, [])
         return c.v_out
+
+    def _record_gather_joint_frames_adjoint(self, b: _StepBuffers) -> None:
+        """Record the fixed-order adjoint of the joints' gathered parent poses and solve origins."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        model = self.solver.model
+
+        def backward():
+            wp.launch(
+                _gather_joint_frames_adjoint,
+                dim=max(model.body_count, model.articulation_count),
+                inputs=[
+                    self.body_child_start,
+                    self.body_child_joints,
+                    model.articulation_start,
+                    b.joint_parent_q.grad,
+                    b.joint_origin.grad,
+                    model.body_count,
+                    model.articulation_count,
+                ],
+                outputs=[b.body_q.grad, b.articulation_origin.grad],
+                device=model.device,
+            )
+
+        tape.record_func(backward, [b.body_q, b.articulation_origin, b.joint_parent_q, b.joint_origin])
 
     def _record_project_tau_adjoint(self, inputs: list, tau: wp.array) -> None:
         """Record the atomic-free adjoint of the per-DOF joint torque projection."""
@@ -5145,6 +5186,11 @@ class _StepBuffers:
         self.body_q_com = zeros(bodies, wp.transform)
         self.articulation_origin = zeros(model.articulation_count, wp.vec3)
         self.joint_S_s = zeros(dofs, wp.spatial_vector)
+        joints = max(model.joint_count, 1)
+        self.joint_parent_q = zeros(joints, wp.transform)
+        self.joint_origin = zeros(joints, wp.vec3)
+        self.joint_v_j = zeros(joints, wp.spatial_vector)
+        self.joint_c_app = zeros(joints, wp.spatial_vector)
         self.body_I_s = zeros(bodies, wp.spatial_matrix)
         self.body_I_c = zeros(bodies, wp.spatial_matrix)
         self.body_v_s = zeros(bodies, wp.spatial_vector)
@@ -5695,7 +5741,7 @@ def _world_row_bias(
 
 
 @wp.kernel
-def _eval_fk_kinematics_uncached(
+def _eval_fk_poses(
     articulation_start: wp.array[int],
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
@@ -5703,7 +5749,6 @@ def _eval_fk_kinematics_uncached(
     joint_q_start: wp.array[int],
     joint_qd_start: wp.array[int],
     joint_q: wp.array[float],
-    joint_qd: wp.array[float],
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     body_X_com: wp.array[wp.transform],
@@ -5714,16 +5759,11 @@ def _eval_fk_kinematics_uncached(
     body_q: wp.array[wp.transform],
     body_q_com: wp.array[wp.transform],
     articulation_origin: wp.array[wp.vec3],
-    joint_S_s: wp.array[wp.spatial_vector],
-    body_v_s: wp.array[wp.spatial_vector],
-    body_a_s: wp.array[wp.spatial_vector],
 ):
-    """The joint-chain pass of eval_rigid_fk_id without the loop-carried parent cache, whose reverse replay is
-    invalid: poses, motion subspaces, velocities and velocity-product accelerations."""
+    """The joint-chain pose pass of eval_rigid_fk_id, one articulation per thread, and its solve origin."""
     index = wp.tid()
     start = articulation_start[index]
     end = articulation_start[index + 1]
-
     for i in range(start, end):
         compute_link_transform(
             i,
@@ -5741,7 +5781,6 @@ def _eval_fk_kinematics_uncached(
             body_q,
             body_q_com,
         )
-
     origin = wp.vec3()
     if start < end:
         root_body = joint_child[start]
@@ -5749,40 +5788,58 @@ def _eval_fk_kinematics_uncached(
             origin = wp.transform_point(body_q[root_body], body_com[root_body])
     articulation_origin[index] = origin
 
-    for i in range(start, end):
-        parent = joint_parent[i]
-        parent_v_s = wp.spatial_vector()
-        parent_a_s = wp.spatial_vector()
-        if parent >= 0:
-            parent_v_s = body_v_s[parent]
-            parent_a_s = body_a_s[parent]
-        compute_link_kinematics(
-            i,
-            parent,
-            joint_child[i],
-            parent_v_s,
-            parent_a_s,
-            origin,
-            start,
-            joint_type,
-            joint_q_start,
-            joint_qd_start,
-            joint_q,
-            joint_qd,
-            joint_axis,
-            joint_dof_dim,
-            body_q,
-            body_q_com,
-            joint_X_p,
-            joint_S_s,
-            body_v_s,
-            body_a_s,
-        )
+
+@wp.kernel
+def _gather_joint_frames(
+    joint_parent: wp.array[int],
+    joint_articulation: wp.array[int],
+    body_q: wp.array[wp.transform],
+    articulation_origin: wp.array[wp.vec3],
+    # outputs
+    parent_q: wp.array[wp.transform],
+    joint_origin: wp.array[wp.vec3],
+):
+    """Copy each joint's parent pose and solve origin into its own slot, so the motion pass shares no reads."""
+    i = wp.tid()
+    parent = joint_parent[i]
+    if parent >= 0:
+        parent_q[i] = body_q[parent]
+    else:
+        parent_q[i] = wp.transform_identity()
+    art = joint_articulation[i]
+    if art >= 0:
+        joint_origin[i] = articulation_origin[art]
 
 
 @wp.kernel
-def _eval_fk_level(
-    joints: wp.array[int],
+def _gather_joint_frames_adjoint(
+    body_child_start: wp.array[int],
+    body_child_joints: wp.array[int],
+    articulation_start: wp.array[int],
+    parent_q_bar: wp.array[wp.transform],
+    joint_origin_bar: wp.array[wp.vec3],
+    body_count: int,
+    articulation_count: int,
+    # outputs, accumulated
+    body_q_bar: wp.array[wp.transform],
+    articulation_origin_bar: wp.array[wp.vec3],
+):
+    """Each body sums its child joints' parent-pose adjoints, and each articulation its joints' origin adjoints."""
+    tid = wp.tid()
+    if tid < body_count:
+        total = wp.transform(wp.vec3(0.0), wp.quat(0.0, 0.0, 0.0, 0.0))
+        for k in range(body_child_start[tid], body_child_start[tid + 1]):
+            total = total + parent_q_bar[body_child_joints[k]]
+        body_q_bar[tid] = body_q_bar[tid] + total
+    if tid < articulation_count:
+        origin = wp.vec3(0.0)
+        for i in range(articulation_start[tid], articulation_start[tid + 1]):
+            origin = origin + joint_origin_bar[i]
+        articulation_origin_bar[tid] = articulation_origin_bar[tid] + origin
+
+
+@wp.kernel
+def _eval_joint_motion(
     joint_articulation: wp.array[int],
     articulation_start: wp.array[int],
     joint_type: wp.array[int],
@@ -5792,63 +5849,32 @@ def _eval_fk_level(
     joint_qd_start: wp.array[int],
     joint_q: wp.array[float],
     joint_qd: wp.array[float],
-    joint_X_p: wp.array[wp.transform],
-    joint_X_c: wp.array[wp.transform],
-    body_X_com: wp.array[wp.transform],
     joint_axis: wp.array[wp.vec3],
     joint_dof_dim: wp.array2d[int],
-    body_com: wp.array[wp.vec3],
-    # outputs
-    body_q: wp.array[wp.transform],
+    joint_X_p: wp.array[wp.transform],
+    parent_q: wp.array[wp.transform],
+    joint_origin: wp.array[wp.vec3],
     body_q_com: wp.array[wp.transform],
-    articulation_origin: wp.array[wp.vec3],
+    # outputs
     joint_S_s: wp.array[wp.spatial_vector],
-    body_v_s: wp.array[wp.spatial_vector],
-    body_a_s: wp.array[wp.spatial_vector],
+    joint_v_j: wp.array[wp.spatial_vector],
+    joint_c_app: wp.array[wp.spatial_vector],
 ):
-    """Process one level of independent joints on the production shadow tape."""
-    i = joints[wp.tid()]
+    """One joint's motion subspace, twist and apparent acceleration from its gathered parent pose."""
+    i = wp.tid()
     art = joint_articulation[i]
-    start = articulation_start[art]
-    compute_link_transform(
-        i,
-        joint_type,
-        joint_parent,
-        joint_child,
-        joint_q_start,
-        joint_qd_start,
-        joint_q,
-        joint_X_p,
-        joint_X_c,
-        body_X_com,
-        joint_axis,
-        joint_dof_dim,
-        body_q,
-        body_q_com,
-    )
-
-    origin = wp.vec3()
-    if i == start:
-        child = joint_child[i]
-        origin = wp.transform_point(body_q[child], body_com[child])
-        articulation_origin[art] = origin
-    else:
-        origin = articulation_origin[art]
-
-    parent = joint_parent[i]
-    parent_v_s = wp.spatial_vector()
-    parent_a_s = wp.spatial_vector()
-    if parent >= 0:
-        parent_v_s = body_v_s[parent]
-        parent_a_s = body_a_s[parent]
-    compute_link_kinematics(
+    if art < 0:
+        return
+    # The gathered parent pose sits at the joint's own index.
+    parent = int(-1)
+    if joint_parent[i] >= 0:
+        parent = i
+    v_j_s, c_app_s = link_joint_motion(
         i,
         parent,
         joint_child[i],
-        parent_v_s,
-        parent_a_s,
-        origin,
-        start,
+        joint_origin[i],
+        articulation_start[art],
         joint_type,
         joint_q_start,
         joint_qd_start,
@@ -5856,13 +5882,41 @@ def _eval_fk_level(
         joint_qd,
         joint_axis,
         joint_dof_dim,
-        body_q,
+        parent_q,
         body_q_com,
         joint_X_p,
         joint_S_s,
-        body_v_s,
-        body_a_s,
     )
+    joint_v_j[i] = v_j_s
+    joint_c_app[i] = c_app_s
+
+
+@wp.kernel
+def _eval_link_velocities(
+    articulation_start: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_v_j: wp.array[wp.spatial_vector],
+    joint_c_app: wp.array[wp.spatial_vector],
+    # outputs
+    body_v_s: wp.array[wp.spatial_vector],
+    body_a_s: wp.array[wp.spatial_vector],
+):
+    """Body velocities and velocity-product accelerations down each articulation's joint chain."""
+    index = wp.tid()
+    for i in range(articulation_start[index], articulation_start[index + 1]):
+        parent = joint_parent[i]
+        parent_v_s = wp.spatial_vector()
+        parent_a_s = wp.spatial_vector()
+        if parent >= 0:
+            parent_v_s = body_v_s[parent]
+            parent_a_s = body_a_s[parent]
+        v_j_s = joint_v_j[i]
+        v_s = parent_v_s + v_j_s
+        a_s = parent_a_s + spatial_cross(v_s, v_j_s) + joint_c_app[i]
+        child = joint_child[i]
+        body_v_s[child] = v_s
+        body_a_s[child] = a_s
 
 
 @wp.kernel
