@@ -1,0 +1,453 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+import hashlib
+import itertools
+import unittest
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton._src.solvers.steel import vmm as _vmm
+from newton._src.solvers.steel._testing import kernel_overrides
+from newton.solvers import SolverBase, SolverSteel
+from newton.tests.steel._fixtures import _build_four_bar, _heap
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+
+RUN_TO_RUN = wp.DeterministicMode.RUN_TO_RUN
+DT = 0.005
+WORLDS = 3
+
+# Every row family a contact scene builds: drive, limit and velocity-limit rows beside the contact rows.
+ROWS = {
+    "drive_mode": "rows",
+    "enable_joint_limits": True,
+    "enable_joint_velocity_limits": True,
+    "iterations": 8,
+    "articulation_constraint_max": 256,
+    "free_body_constraint_max": 256,
+    "warn_constraint_overflow": False,
+}
+WARM = {**ROWS, "contact_warmstart": True}
+
+CONTACT_CONFIGS = {
+    "warm_start_anchors": ({**WARM, "velocity_iterations": 2}, {"contact_matching": "latest"}, {}),
+    "sticky_torsion": (
+        {**WARM, "contact_torsion_device": True, "articulation_constraint_max": 512},
+        {"contact_matching": "sticky"},
+        {"torsion": True, "observables": True},
+    ),
+    "keys_body_frame": (WARM, {"contact_matching": "latest", "contact_matching_sort": "keys"}, {}),
+    "sticky_report": (
+        WARM,
+        {"contact_matching": "sticky", "contact_matching_body_frame": True, "contact_report": True},
+        {},
+    ),
+    "colored_propagation": (
+        {
+            **WARM,
+            "solve_mode": "colored",
+            "articulated_contact_response": "propagation",
+            "propagation_color_order": "rotating",
+        },
+        {"contact_matching": "latest"},
+        {},
+    ),
+    "mass_interval": (
+        {**WARM, "update_mass_matrix_interval": 3, "mass_solve": "articulated_body"},
+        {"contact_matching": "latest"},
+        {},
+    ),
+    "double_buffer": (
+        {**WARM, "double_buffer": True, "update_mass_matrix_interval": 2},
+        {"contact_matching": "latest"},
+        {"warmup": 31},
+    ),
+    "compact_patches": ({**WARM, "friction_history_compact": True}, {"contact_matching": "latest"}, {}),
+    "anchors_without_matching": (ROWS, {}, {}),
+}
+
+
+def _contact_scene(device, worlds=WORLDS, *, torsion=False, rigid_contact_max=None):
+    """Per world: a driven three-link arm on the ground and free boxes dropped on it and on each other."""
+    env = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(env)
+    links = []
+    for index in range(3):
+        link = env.add_link(xform=wp.transform(wp.vec3(0.15 * index, 0.0, 0.06), wp.quat_identity()))
+        env.add_shape_box(link, hx=0.07, hy=0.04, hz=0.04, cfg=newton.ModelBuilder.ShapeConfig(density=400.0))
+        links.append(link)
+    joints = [env.add_joint_free(links[0])]
+    for parent, child in itertools.pairwise(links):
+        joints.append(
+            env.add_joint_revolute(
+                parent,
+                child,
+                axis=newton.Axis.Z,
+                parent_xform=wp.transform(wp.vec3(0.075, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(-0.075, 0.0, 0.0), wp.quat_identity()),
+                limit_lower=-0.6,
+                limit_upper=0.6,
+                target_ke=20.0,
+                target_kd=0.5,
+            )
+        )
+    env.add_articulation(joints)
+    rng = np.random.default_rng(5)
+    for box in range(5):
+        body = env.add_body(
+            xform=wp.transform(
+                wp.vec3(0.1 * (box % 3) + 0.01 * rng.standard_normal(), 0.08 * (box // 3), 0.2 + 0.11 * box),
+                wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(rng.uniform(0.0, 3.0))),
+            )
+        )
+        env.add_shape_box(body, hx=0.04, hy=0.05, hz=0.04, cfg=newton.ModelBuilder.ShapeConfig(density=300.0, mu=0.7))
+    builder = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(builder)
+    builder.replicate(env, worlds)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    if rigid_contact_max is not None:
+        model.rigid_contact_max = rigid_contact_max
+    model.joint_velocity_limit.fill_(8.0)
+    joint_type = model.joint_type.numpy()
+    revolute_coord = np.repeat(joint_type, np.diff(model.joint_q_start.numpy())) == newton.JointType.REVOLUTE
+    revolute_dof = np.repeat(joint_type, np.diff(model.joint_qd_start.numpy())) == newton.JointType.REVOLUTE
+    model.joint_target_q.assign(np.where(revolute_coord, 0.5, model.joint_target_q.numpy()).astype(np.float32))
+    mode = np.where(revolute_dof, int(newton.JointTargetMode.POSITION), model.joint_target_mode.numpy())
+    model.joint_target_mode.assign(mode.astype(np.int32))
+    if torsion:
+        model.steel.min_torsional_patch_radius.fill_(0.02)
+        model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
+    return model
+
+
+class _Sim:
+    """A deterministic collide-and-step loop over two ping-pong states."""
+
+    def __init__(self, model, solver_options, pipeline_options, *, observables=False, overrides=None, dt=DT):
+        self.model = model
+        self.dt = dt
+        self.pipeline = (
+            newton.CollisionPipeline(
+                model, deterministic=RUN_TO_RUN, include_static_kinematic_pairs=True, **pipeline_options
+            )
+            if pipeline_options is not None
+            else None
+        )
+        with kernel_overrides(overrides or {}):
+            self.solver = SolverSteel(model, deterministic=RUN_TO_RUN, **solver_options)
+        self.contacts = self.pipeline.contacts() if self.pipeline is not None else None
+        self.states = [model.state(), model.state()]
+        self.control = model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, self.states[0])
+        self.observables = None
+        if observables:
+            kinds = {SolverBase.ObservableKind.CONTACT_F, SolverBase.ObservableKind.BODY_PARENT_F}
+            self.observables = self.solver.observables(kinds, contacts=self.contacts)
+        self.tick = 0
+
+    def step(self):
+        state_in, state_out = self.states[self.tick % 2], self.states[(self.tick + 1) % 2]
+        state_in.clear_forces()
+        if self.pipeline is not None:
+            self.pipeline.collide(state_in, self.contacts)
+        self.solver.step(state_in, state_out, self.control, self.contacts, self.dt, observables=self.observables)
+        self.tick += 1
+
+    def digest(self):
+        state = self.states[self.tick % 2]
+        h = hashlib.sha256()
+        for array in (state.body_q, state.body_qd, state.joint_q, state.joint_qd):
+            h.update(array.numpy().tobytes())
+        if self.observables is not None:
+            # Slots past the contact count keep whatever an earlier step wrote.
+            count = int(self.contacts.rigid_contact_count.numpy()[0])
+            h.update(self.observables.contact_f.numpy()[:count].tobytes())
+        return h.hexdigest()
+
+    def run(self, steps):
+        digests = []
+        for _ in range(steps):
+            self.step()
+            digests.append(self.digest())
+        return digests
+
+    def save_state(self):
+        return self.tick, [
+            {name: array.numpy().copy() for name, array in _state_arrays(s).items()} for s in self.states
+        ]
+
+    def load_state(self, saved):
+        self.tick, values = saved
+        for state, arrays in zip(self.states, values, strict=True):
+            for name, array in _state_arrays(state).items():
+                array.assign(arrays[name])
+
+
+def _state_arrays(state):
+    return {
+        name: getattr(state, name)
+        for name in ("body_q", "body_qd", "joint_q", "joint_qd")
+        if getattr(state, name) is not None
+    }
+
+
+def _check_replay(test, sim, warmup, steps, pipeline=True):
+    """Save after ``warmup`` steps, run ``steps``, restore, rerun them; a run without the restore must diverge."""
+    sim.run(warmup)
+    history = sim.solver.step_history(sim.pipeline if pipeline else None)
+    sim.solver.save_step_history(history)
+    saved = sim.save_state()
+    test.assertEqual(sim.solver.step_history_mismatches(history), [])
+    reference = sim.run(steps)
+    test.assertTrue(sim.solver.step_history_mismatches(history))
+    sim.load_state(saved)
+    sim.solver.restore_step_history(history)
+    test.assertEqual(sim.solver.step_history_mismatches(history), [])
+    test.assertEqual(sim.run(steps), reference)
+    # The state alone does not replay: the history is what the steps carry.
+    sim.load_state(saved)
+    test.assertNotEqual(sim.run(steps), reference)
+    return history
+
+
+def test_restore_replays_contact_scenes(test, device):
+    """Repeat the steps after a save bit for bit, across contact matching, warm start, patches and propagation."""
+    for name, (options, pipeline_options, scene) in CONTACT_CONFIGS.items():
+        with test.subTest(name):
+            model = _contact_scene(device, torsion=scene.get("torsion", False))
+            sim = _Sim(model, options, pipeline_options, observables=scene.get("observables", False))
+            _check_replay(test, sim, scene.get("warmup", 30), 6)
+
+
+def test_restore_replays_sleeping_islands(test, device):
+    """Replay islands falling asleep and waking, with the latched contact forces of the sleeping ones."""
+    model = _heap(device, nx=3, ny=3, nz=2)
+    options = {"contact_warmstart": True, "enable_sleeping": True, "sleep_quiet_time": 0.05, "iterations": 16}
+    sim = _Sim(model, options, {"contact_matching": "sticky"}, observables=True)
+    sim.run(150)
+    asleep = sim.solver._sleeping.body_awake.numpy() == 0
+    test.assertTrue(asleep.any())
+    # A push wakes one world's boxes during the replayed steps.
+    force = np.zeros((model.body_count, 6), dtype=np.float32)
+    force[int(np.flatnonzero(asleep)[0]), 0] = 2.0
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history)
+    saved = sim.save_state()
+
+    def run():
+        digests = sim.run(3)
+        sim.states[sim.tick % 2].body_f.assign(force)
+        state_in, state_out = sim.states[sim.tick % 2], sim.states[(sim.tick + 1) % 2]
+        sim.pipeline.collide(state_in, sim.contacts)
+        sim.solver.step(state_in, state_out, sim.control, sim.contacts, DT, observables=sim.observables)
+        sim.tick += 1
+        return [*digests, sim.digest(), *sim.run(6)]
+
+    reference = run()
+    test.assertFalse(np.array_equal(sim.solver._sleeping.body_awake.numpy() == 0, asleep))
+    sim.load_state(saved)
+    sim.solver.restore_step_history(history)
+    test.assertEqual(run(), reference)
+
+
+def test_restore_replays_articulated_scenes(test, device):
+    """Replay carried kinematics, delayed velocity terms, rod momenta and Dahl history, and loop closures."""
+    configs = {
+        "carried_kinematics": (
+            _contact_scene(device),
+            {"iterations": 8, "reuse_kinematics": True, "velocity_terms_theta": 0.5, "drive_stiffness_theta": 0.5},
+            1.0 / 200.0,
+        ),
+        "rod_carried": (
+            _rod(device, inextensible=True),
+            {"articulated_contact_response": "propagation", "iterations": 16},
+            1.0 / 240.0,
+        ),
+        "rod_dahl": (_rod(device, inextensible=False), {"iterations": 16}, 1.0 / 240.0),
+    }
+    for name, (model, options, dt) in configs.items():
+        with test.subTest(name):
+            sim = _Sim(
+                model, {"articulation_constraint_max": 256, "warn_constraint_overflow": False, **options}, {}, dt=dt
+            )
+            _check_replay(test, sim, 20, 6)
+
+
+def test_restore_replays_virtual_memory_patches(test, device):
+    """Replay friction patches held in virtual memory, also after the buffer grew between save and restore."""
+    if not _vmm.is_vmm_supported(wp.get_device(device)):
+        test.skipTest("CUDA virtual memory management is not supported on this device")
+    model = _contact_scene(device, worlds=8, rigid_contact_max=400000)
+    overrides = {
+        "virtual_memory_min_worlds": 0,
+        "virtual_memory_patch_min_worlds": 0,
+        "virtual_memory_initial_rows": 16,
+        "virtual_memory_row_block": 32,
+    }
+    options = {**WARM, "free_body_constraint_max": 512, "virtual_memory_buffers": True, "virtual_memory_growth": "sync"}
+    sim = _Sim(model, options, {"contact_matching": "latest", "rigid_contact_max": 400000}, overrides=overrides)
+    patches = sim.solver._friction_patches
+    test.assertTrue(sim.solver.virtual_memory_stats()["patch_vmm_enabled"])
+    test.assertLess(patches._active_capacity, patches.capacity)
+    history = _check_replay(test, sim, 30, 6)
+    saved = sim.save_state()
+    sim.solver.save_step_history(history)
+    reference = sim.run(6)
+    patches.ensure_capacity(2 * patches._active_capacity)
+    sim.load_state(saved)
+    sim.solver.restore_step_history(history)
+    test.assertEqual(sim.run(6), reference)
+
+
+def test_restore_replays_under_graph_capture(test, device):
+    """Save and restore from captured graphs between captured steps."""
+    model = _contact_scene(device)
+    sim = _Sim(model, {**WARM, "update_mass_matrix_interval": 2}, {"contact_matching": "sticky"})
+    sim.run(20)
+    history = sim.solver.step_history(sim.pipeline)
+    with wp.ScopedCapture(device=device) as capture:
+        sim.step()
+        sim.step()
+    steps = capture.graph
+    with wp.ScopedCapture(device=device) as capture:
+        sim.solver.save_step_history(history)
+    save = capture.graph
+    with wp.ScopedCapture(device=device) as capture:
+        sim.solver.restore_step_history(history)
+    restore = capture.graph
+    sim.tick = 20
+    wp.capture_launch(save)
+    saved = sim.save_state()
+    reference = []
+    for _ in range(4):
+        wp.capture_launch(steps)
+        reference.append(sim.digest())
+    sim.load_state(saved)
+    wp.capture_launch(restore)
+    replay = []
+    for _ in range(4):
+        wp.capture_launch(steps)
+        replay.append(sim.digest())
+    test.assertEqual(replay, reference)
+
+
+def test_masked_restore_selects_worlds(test, device):
+    """Restore one world of an articulated scene: it replays, and the other worlds keep their own trajectory."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(_build_four_bar(tip_limits=(-0.3, 0.3)), WORLDS)
+    model = builder.finalize(device=device)
+    options = {
+        "iterations": 16,
+        "enable_joint_limits": True,
+        "friction_anchor_beta": 0.0,
+        "reuse_kinematics": True,
+        "velocity_terms_theta": 0.5,
+        "warn_constraint_overflow": False,
+    }
+    sim = _Sim(model, options, None)
+    sim.run(10)
+    history = sim.solver.step_history()
+    test.assertTrue(history.world_maskable)
+    sim.solver.save_step_history(history)
+    saved = sim.save_state()
+    # An even gap keeps the State the next step reads.
+    sim.run(4)
+    continued = sim.save_state()
+    following = [(sim.step(), sim.save_state())[1] for _ in range(5)]
+    original = _Sim(model, options, None)
+    original.run(10)
+    replayed_original = [(original.step(), original.save_state())[1] for _ in range(5)]
+
+    rows = {
+        "body_q": model.body_world.numpy(),
+        "joint_q": np.repeat(model.joint_world.numpy(), np.diff(model.joint_q_start.numpy())),
+        "joint_qd": np.repeat(model.joint_world.numpy(), np.diff(model.joint_qd_start.numpy())),
+    }
+    rows["body_qd"] = rows["body_q"]
+    sim.load_state(continued)
+    for state, values in zip(sim.states, saved[1], strict=True):
+        for name, array in _state_arrays(state).items():
+            merged = array.numpy()
+            merged[rows[name] == 0] = values[name][rows[name] == 0]
+            array.assign(merged)
+    world_mask = np.zeros(WORLDS + 1, dtype=bool)
+    world_mask[0] = True
+    sim.solver.restore_step_history(history, world_mask=wp.array(world_mask, dtype=wp.bool, device=device))
+    for own, other in zip(replayed_original, following, strict=True):
+        sim.step()
+        current = sim.tick % 2
+        for name, array in _state_arrays(sim.states[current]).items():
+            values = array.numpy()
+            selected = rows[name] == 0
+            np.testing.assert_array_equal(values[selected], own[1][current][name][selected])
+            np.testing.assert_array_equal(values[~selected], other[1][current][name][~selected])
+
+
+def test_masked_restore_rejects_shared_history(test, device):
+    """A masked restore of contact history, which every world shares, raises instead of mixing worlds."""
+    sim = _Sim(_contact_scene(device), WARM, {"contact_matching": "latest"})
+    sim.run(5)
+    history = sim.solver.step_history(sim.pipeline)
+    test.assertFalse(history.world_maskable)
+    sim.solver.save_step_history(history)
+    mask = wp.zeros(WORLDS + 1, dtype=wp.bool, device=device)
+    with test.assertRaisesRegex(ValueError, "world-local"):
+        sim.solver.restore_step_history(history, world_mask=mask)
+
+
+def test_history_belongs_to_its_solver(test, device):
+    """Refuse a restore before any save and a history of another solver."""
+    model = _contact_scene(device)
+    first = SolverSteel(model, **ROWS)
+    second = SolverSteel(model, **ROWS)
+    history = first.step_history()
+    with test.assertRaises(RuntimeError):
+        first.restore_step_history(history)
+    first.save_step_history(history)
+    with test.assertRaises(ValueError):
+        second.restore_step_history(history)
+    test.assertIn("friction_patches.previous.anchor_a", history.buffer_names)
+    test.assertGreater(history.nbytes, 0)
+
+
+def _rod(device, inextensible):
+    builder = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(builder)
+    rod = newton.Rod.create_straight(
+        start=(0.0, 0.0, 0.3), direction=(1.0, 0.0, 0.0), length=0.4, segment_count=8, radius=0.01
+    )
+    stretch = {} if inextensible else {"stretch_stiffness": 1.0e9, "shear_stiffness": 1.0e9}
+    bodies, _ = builder.add_rod(
+        rod=rod, bend_stiffness=0.05, twist_stiffness=0.05, inextensible=inextensible, **stretch
+    )
+    builder.body_flags[int(bodies[0])] = int(newton.BodyFlags.KINEMATIC)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    if not inextensible:
+        model.steel.dahl_eps_max.fill_(0.05)
+        model.steel.dahl_tau.fill_(0.1)
+    return model
+
+
+class TestSteelStepHistory(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_restore_replays_contact_scenes,
+    test_restore_replays_sleeping_islands,
+    test_restore_replays_articulated_scenes,
+    test_restore_replays_virtual_memory_patches,
+    test_restore_replays_under_graph_capture,
+    test_masked_restore_selects_worlds,
+    test_masked_restore_rejects_shared_history,
+    test_history_belongs_to_its_solver,
+):
+    add_function_test(TestSteelStepHistory, _fn.__name__, _fn, devices=get_cuda_test_devices())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

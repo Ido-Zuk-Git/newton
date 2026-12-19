@@ -1,0 +1,422 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Saved cross-step state of a :class:`~newton.solvers.SolverSteel` and its contact matcher."""
+
+from __future__ import annotations
+
+import weakref
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+import numpy as np
+import warp as wp
+
+from ...core.reset import reset_world_selected
+from .friction_patches import _CARRIED_HISTORY_FIELDS
+
+if TYPE_CHECKING:
+    from ...sim.collide import CollisionPipeline
+    from .solver_steel import SolverSteel
+
+# Element kinds of a history buffer's leading axis; a masked restore splits the first group by world.
+_ROWS_WORLD = "world"
+_ROWS_ARTICULATION = "articulation"
+_ROWS_BODY = "body"
+_ROWS_DOF = "dof"
+_ROWS_COORD = "coord"
+_ROWS_CONNECT = "connect"
+_ROWS_SHARED = "shared"
+# A solver-wide tag that names the caller's State object rather than a world's data: a masked restore keeps it.
+_ROWS_TAG = "tag"
+_ROWS_CONTACT = "contact"
+_WORLD_ROWS = (_ROWS_WORLD, _ROWS_ARTICULATION, _ROWS_BODY, _ROWS_DOF, _ROWS_COORD, _ROWS_CONNECT)
+
+_KEY_SENTINEL = wp.constant(wp.int64(0x7FFFFFFFFFFFFFFF))
+
+
+class _Field:
+    """One history buffer: how to find the live array, where it is saved and how a masked restore splits it."""
+
+    def __init__(self, name: str, live: Callable[[], wp.array], rows: str, capacity: int | None = None):
+        self.name = name
+        self.live = live
+        self.rows = rows
+        array = live()
+        shape = tuple(array.shape)
+        if capacity is not None:
+            # A growable virtual-memory buffer is saved at the capacity it can grow to.
+            shape = (capacity, *shape[1:])
+        self.storage = wp.empty(shape, dtype=array.dtype, device=array.device)
+        self.saved_rows = 0
+
+
+class StepHistory:
+    """The cross-step state of a :class:`~newton.solvers.SolverSteel`, saved and restored on the device.
+
+    Allocate it with :meth:`~newton.solvers.SolverSteel.step_history` and fill it with
+    :meth:`~newton.solvers.SolverSteel.save_step_history`; :meth:`~newton.solvers.SolverSteel.restore_step_history`
+    writes it back.
+
+    .. experimental::
+    """
+
+    def __init__(self, solver: SolverSteel, collision_pipeline: CollisionPipeline | None = None):
+        self._solver = weakref.ref(solver)
+        buffers = list(_history_buffers(solver))
+        matcher = collision_pipeline._contact_matcher if collision_pipeline is not None else None
+        if matcher is not None:
+            buffers += [(name, live, _ROWS_CONTACT, None) for name, live in _matcher_buffers(matcher)]
+        self._fields = []
+        seen = set()
+        for buffer in buffers:
+            array = buffer[1]()
+            if array.size and array.ptr not in seen:
+                seen.add(array.ptr)
+                self._fields.append(_Field(*buffer))
+        self._patches = solver._friction_patches if solver._friction_anchors_enabled else None
+        self._row_world = _row_worlds(solver, self._fields)
+        self._buffer_index = 0
+        self._saved = False
+
+    @property
+    def buffer_names(self) -> tuple[str, ...]:
+        """Names of the saved buffers, in save order."""
+        return tuple(field.name for field in self._fields)
+
+    @property
+    def nbytes(self) -> int:
+        """Device bytes this history holds."""
+        return sum(field.storage.size * wp.types.type_size_in_bytes(field.storage.dtype) for field in self._fields)
+
+    @property
+    def world_maskable(self) -> bool:
+        """Whether every buffer splits by world, so a restore accepts a ``world_mask``."""
+        return all(field.rows in (*_WORLD_ROWS, _ROWS_TAG) for field in self._fields)
+
+    def _owner(self, solver: SolverSteel) -> None:
+        if self._solver() is not solver:
+            raise ValueError("This StepHistory belongs to another SolverSteel.")
+
+    def _save(self, solver: SolverSteel) -> None:
+        self._owner(solver)
+        for field in self._fields:
+            live = field.live()
+            count = live.shape[0]
+            wp.copy(field.storage, live, count=live.size)
+            field.saved_rows = count
+        self._buffer_index = solver._buffer_index
+        self._saved = True
+
+    def _restore(self, solver: SolverSteel, world_mask: wp.array[wp.bool] | None) -> None:
+        self._owner(solver)
+        if not self._saved:
+            raise RuntimeError("restore_step_history needs a history filled by save_step_history.")
+        if world_mask is not None:
+            shared = [field.name for field in self._fields if field.rows not in (*_WORLD_ROWS, _ROWS_TAG)]
+            if shared:
+                raise ValueError(f"A masked restore needs world-local history; these buffers are shared: {shared}")
+            for field, row_world in zip(self._fields, self._row_world, strict=True):
+                if row_world is None:
+                    continue
+                live = field.live()
+                rows = live.shape[0]
+                row_bytes = live.size * wp.types.type_size_in_bytes(live.dtype) // rows
+                device = live.device
+                src = wp.array(ptr=field.storage.ptr, dtype=wp.uint8, shape=(rows, row_bytes), device=device)
+                dst = wp.array(ptr=live.ptr, dtype=wp.uint8, shape=(rows, row_bytes), device=device)
+                wp.launch(
+                    _restore_selected_rows,
+                    dim=(rows, row_bytes),
+                    inputs=[src, row_world, world_mask, int(solver.model.world_count)],
+                    outputs=[dst],
+                    device=device,
+                )
+        else:
+            self._restore_all()
+        solver._coupling_history_snapshot_pending = False
+        solver._coupling_history_restore_pending = False
+
+    def _restore_all(self) -> None:
+        for field in self._fields:
+            live = field.live()
+            count = min(field.saved_rows, live.shape[0])
+            elements = count * (live.size // max(live.shape[0], 1))
+            if elements:
+                wp.copy(live, field.storage, count=elements)
+        patches = self._patches
+        if patches is not None:
+            if patches._vmm_enabled:
+                _clear_grown_patch_rows(patches, self._field("friction_patches.previous.valid").saved_rows)
+            # Rows past the saved contact count may hold the discarded steps' patches; the next build clears them.
+            patches._clean_from.fill_(patches._active_capacity)
+        self._solver()._buffer_index = self._buffer_index
+
+    def _mismatches(self, solver: SolverSteel) -> list[str]:
+        self._owner(solver)
+        if not self._saved:
+            raise RuntimeError("step_history_mismatches needs a history filled by save_step_history.")
+        mismatched = []
+        for field in self._fields:
+            live = field.live()
+            count = min(field.saved_rows, live.shape[0])
+            saved = field.storage.numpy()[:count]
+            current = live.numpy()[:count]
+            if field.saved_rows != live.shape[0] and field.rows != _ROWS_CONTACT:
+                mismatched.append(field.name)
+            elif saved.tobytes() != current.tobytes():
+                mismatched.append(field.name)
+        return mismatched
+
+    def _field(self, name: str) -> _Field:
+        return next(field for field in self._fields if field.name == name)
+
+
+def _history_buffers(solver: SolverSteel):
+    """Yield ``(name, live array getter, rows kind, saved capacity)`` for every cross-step buffer of ``solver``."""
+
+    def attr(owner, name):
+        return lambda: getattr(owner, name)
+
+    model = solver.model
+    if model.articulation_count:
+        yield "mass_update_phase", attr(solver, "_mass_update_phase"), _ROWS_ARTICULATION, None
+        yield "mass_update_requested", attr(solver, "_mass_update_requested"), _ROWS_ARTICULATION, None
+    if solver._contact_warmstart and solver._world_count:
+        families = [""]
+        if solver._mf_rows_possible:
+            families.append("mf_")
+        if solver._propagation_active:
+            families.append("propagation_")
+        for prefix in families:
+            for kind in ("impulses", "row_type", "row_parent"):
+                name = f"_ws_prev_{prefix}{kind}"
+                yield f"warm_start.prev_{prefix}{kind}", attr(solver, name), _ROWS_CONTACT, None
+        for name in ("dense_slot", "mf_slot", "propagation_slot", "contact_normal"):
+            if getattr(solver, f"_ws_prev_{name}", None) is not None:
+                yield f"warm_start.prev_{name}", attr(solver, f"_ws_prev_{name}"), _ROWS_CONTACT, None
+        for name in ("dt", "generation", "stream"):
+            yield f"warm_start.history_{name}", attr(solver, f"_ws_history_{name}"), _ROWS_CONTACT, None
+    if solver._friction_anchors_enabled:
+        patches = solver._friction_patches
+        previous = patches.previous
+        for name in sorted(_CARRIED_HISTORY_FIELDS):
+            capacity = None
+            if patches._vmm_enabled:
+                capacity = patches.capacity * (2 if name in ("keys", "indices") else 1)
+            yield f"friction_patches.previous.{name}", attr(previous, name), _ROWS_CONTACT, capacity
+        yield "friction_patches.previous_q", attr(patches, "previous_q"), _ROWS_CONTACT, None
+    if solver._sleeping is not None:
+        sleeping = solver._sleeping
+        for name in _SLEEP_FIELDS:
+            if getattr(sleeping, name, None) is not None:
+                yield f"sleeping.{name}", attr(sleeping, name), _ROWS_SHARED, None
+    if solver._update_mass_matrix_interval > 1:
+        for name, live in _mass_factor_buffers(solver):
+            yield f"mass_factor.{name}", live, _ROWS_SHARED, None
+    if solver._reuse_kinematics_enabled:
+        yield "kinematics.valid", attr(solver, "_fk_id_valid"), _ROWS_ARTICULATION, None
+        yield "kinematics.published_token", attr(solver, "_fk_id_published_token"), _ROWS_TAG, None
+        for name, rows in _CARRIED_KINEMATICS:
+            if getattr(solver, name, None) is not None:
+                yield f"kinematics.{name.lstrip('_')}", attr(solver, name), rows, None
+    rod = solver._rod_material
+    if rod is not None and rod.has_history:
+        for name in ("strain", "stress", "initialized"):
+            yield f"rod.dahl_{name}", attr(rod.history, name), _ROWS_SHARED, None
+    if rod is not None and rod.carried:
+        yield "rod.carried_q", attr(rod, "carried_q"), _ROWS_COORD, None
+        yield "rod.carried_qd", attr(rod, "carried_qd"), _ROWS_DOF, None
+        yield "rod.carried_twist", attr(rod, "carried_twist"), _ROWS_BODY, None
+    if solver._ivt_buffers is not None:
+        for name in ("lag_acc", "qd_published"):
+            yield f"velocity_terms.{name}", (lambda n=name: solver._ivt_buffers[n]), _ROWS_DOF, None
+    if solver._connect_count and solver._articulated_contact_response != "immediate":
+        yield "propagation.connect_anchor", attr(solver, "_propagation_connect_anchor"), _ROWS_CONNECT, None
+    if getattr(solver, "_propagation_colored", False) and getattr(solver, "_color_step", None) is not None:
+        yield "propagation.color_step", attr(solver, "_color_step"), _ROWS_SHARED, None
+
+
+_SLEEP_FIELDS = (
+    "step_stamp",
+    "valid",
+    "art_awake",
+    "quiet_age",
+    "asleep_steps",
+    "previous_root",
+    "body_awake",
+    "body_island",
+    "step_asleep",
+    "last_q",
+    "last_qd",
+    "last_body_q",
+    "last_body_qd",
+    "last_gravity",
+    "changed",
+    "last_parent_wrenches",
+    "last_parent_wrench_history_active",
+    "contact_force_history",
+    "contact_force_history_step",
+    "contact_force_history_generation",
+    "contact_force_history_stream",
+)
+
+# Kinematic and inverse-dynamics terms a step publishes for the next one with ``reuse_kinematics``.
+_CARRIED_KINEMATICS = (
+    ("_articulation_origin", _ROWS_ARTICULATION),
+    ("_body_q_com", _ROWS_BODY),
+    ("_body_I_s", _ROWS_BODY),
+    ("_body_v_s", _ROWS_BODY),
+    ("_body_a_s", _ROWS_BODY),
+    ("_body_f_s", _ROWS_BODY),
+    ("_body_ft_s", _ROWS_BODY),
+    ("_joint_S_s", _ROWS_DOF),
+)
+
+
+def _mass_factor_buffers(solver: SolverSteel):
+    """Yield the joint-space mass matrices and factors a masked refresh keeps between steps."""
+    yield "factor_dt", lambda: solver._mass_factor_dt
+    groups = ["L", "R", "Hinv", "Linv", "ab_U", "ab_S", "ab_Dinv", "ab_diag"]
+    if solver._H_bufs is None:
+        groups.insert(0, "H")
+    else:
+        # Both sets of a double-buffered H, whichever one the next step selects.
+        for index, buffers in enumerate(solver._H_bufs):
+            for size in sorted(buffers):
+                yield f"H_set{index}[{size}]", (lambda i=index, s=size: solver._H_bufs[i][s])
+    for group in groups:
+        by_size = getattr(solver, f"_{group}_by_size", None) or {}
+        for size in sorted(by_size):
+            if by_size[size] is not None and by_size[size].size:
+                yield f"{group}[{size}]", (lambda g=group, s=size: getattr(solver, f"_{g}_by_size")[s])
+    for name in (
+        "_body_I_c",
+        "_body_inertia_terms",
+        "_body_I_s",
+        "_diagonal_inverse_mass",
+        "_fused_drive_dof_K",
+        "_sparse_drive_dof_K",
+        "_ab_body_I_A",
+    ):
+        array = getattr(solver, name, None)
+        if isinstance(array, wp.array) and array.size:
+            yield name.lstrip("_"), (lambda n=name: getattr(solver, n))
+    for size, topo in sorted((getattr(solver, "_sparse_topos_by_size", None) or {}).items()):
+        if topo is not None and isinstance(topo.get("Linv"), wp.array):
+            yield f"sparse_Linv[{size}]", (lambda t=topo: t["Linv"])
+
+
+def _matcher_buffers(matcher):
+    """Yield ``(name, live array getter)`` for the contact matcher's previous-frame buffers."""
+    for name in (
+        "_prev_sorted_keys",
+        "_prev_count",
+        "_prev_frame",
+        "_reset_world_mask",
+        "_prev_pos_world",
+        "_prev_normal",
+        "_prev_claim",
+        "_prev_was_matched",
+        "_prev_row",
+        "_prev_point0",
+        "_prev_point1",
+        "_prev_offset_world0",
+        "_prev_offset_world1",
+        "_prev_separation",
+        "_prev_offset0",
+        "_prev_offset1",
+        "_prev_recovered",
+        "_prev_normal0",
+        "_prev_normal1",
+    ):
+        if getattr(matcher, name, None) is not None:
+            yield f"contact_matcher.{name.lstrip('_')}", (lambda n=name: getattr(matcher, n))
+
+
+def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | None]:
+    """World index of each leading-axis row, ``world_count`` for global entities, per world-local field."""
+    model = solver.model
+    world_count = int(model.world_count)
+
+    def canonical(world):
+        world = np.asarray(world, dtype=np.int32)
+        return np.where((world >= 0) & (world < world_count), world, world_count).astype(np.int32)
+
+    cache: dict[str, np.ndarray] = {}
+
+    def worlds(kind: str) -> np.ndarray:
+        if kind in cache:
+            return cache[kind]
+        if kind == _ROWS_WORLD:
+            values = np.arange(world_count + 1, dtype=np.int32)
+        elif kind == _ROWS_ARTICULATION:
+            values = canonical(model.articulation_world.numpy())
+        elif kind == _ROWS_BODY:
+            values = canonical(model.body_world.numpy())
+        elif kind in (_ROWS_DOF, _ROWS_COORD):
+            starts = (model.joint_qd_start if kind == _ROWS_DOF else model.joint_q_start).numpy()
+            joint_articulation = model.joint_articulation.numpy()
+            articulation_world = model.articulation_world.numpy()
+            joint_world = np.where(
+                joint_articulation >= 0,
+                articulation_world[np.maximum(joint_articulation, 0)],
+                model.joint_world.numpy(),
+            )
+            values = canonical(np.repeat(joint_world, np.diff(starts)))
+        elif kind == _ROWS_CONNECT:
+            values = canonical(solver._connect_world.numpy())
+        else:
+            raise AssertionError(kind)
+        cache[kind] = values
+        return values
+
+    out = []
+    for field in fields:
+        if field.rows not in _WORLD_ROWS:
+            out.append(None)
+            continue
+        rows = field.live().shape[0]
+        values = worlds(field.rows)
+        padded = np.full(rows, world_count, dtype=np.int32)
+        padded[: min(rows, len(values))] = values[:rows]
+        out.append(wp.array(padded, dtype=wp.int32, device=model.device))
+    return out
+
+
+def _clear_grown_patch_rows(patches, saved_rows: int) -> None:
+    """Invalidate patch rows a virtual-memory growth mapped after the history was saved."""
+    rows = patches._active_capacity
+    if rows <= saved_rows:
+        return
+    previous = patches.previous
+    wp.launch(
+        _invalidate_patch_rows,
+        dim=2 * rows - 2 * saved_rows,
+        inputs=[saved_rows, rows, previous.keys, previous.valid],
+        device=previous.valid.device,
+    )
+
+
+@wp.kernel(enable_backward=False)
+def _invalidate_patch_rows(saved_rows: int, rows: int, keys: wp.array[wp.int64], valid: wp.array[wp.int32]):
+    i = wp.tid()
+    keys[2 * saved_rows + i] = wp.int64(_KEY_SENTINEL)
+    if saved_rows + i < rows:
+        valid[saved_rows + i] = 0
+
+
+@wp.kernel(enable_backward=False)
+def _restore_selected_rows(
+    saved: wp.array2d[wp.uint8],
+    row_world: wp.array[wp.int32],
+    world_mask: wp.array[wp.bool],
+    world_count: int,
+    live: wp.array2d[wp.uint8],
+):
+    row, byte = wp.tid()
+    world = row_world[row]
+    if world == world_count:
+        world = -1
+    if reset_world_selected(world, world_mask, world_count):
+        live[row, byte] = saved[row, byte]
