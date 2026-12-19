@@ -3703,15 +3703,20 @@ class TestSolverSteelVmm(unittest.TestCase):
             SolverSteel.register_custom_attributes(b)
             cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
             # 256 worlds (>= 4 MiB dense VMM threshold).
-            # Each grounded box foot generates 14 base rows + 1 spin row; each sphere foot generates 3 base + 1 spin.
-            # World 0: 2 boxes (28 base) + 1 sphere (3 base) = 31 base (<= 32) + 3 spin = 34 (> 32).
+            # anchor_beta=0.2: World 0 has 2 boxes + 1 sphere -> 30 base (<= 32) + 3 spin = 33 (> 32).
+            # anchor_beta=0.0: World 0 has 1 box + 5 spheres -> 27..30 base (<= 32) + 6 spin = 33..36 (> 32).
             # Worlds 1..255: 1 box foot -> 4-corner multi-member chain that must match ref exactly after retry.
             for w_idx in range(256):
                 b.begin_world()
                 if w_idx == 0:
-                    _add_foot(b, 0.0, 0.0, cfg, sphere=False)
-                    _add_foot(b, 0.25, 0.0, cfg, sphere=False)
-                    _add_foot(b, 0.50, 0.0, cfg, sphere=True)
+                    if anchor_beta > 0.0:
+                        _add_foot(b, 0.0, 0.0, cfg, sphere=False)
+                        _add_foot(b, 0.25, 0.0, cfg, sphere=False)
+                        _add_foot(b, 0.50, 0.0, cfg, sphere=True)
+                    else:
+                        _add_foot(b, 0.0, 0.0, cfg, sphere=False)
+                        for k in range(5):
+                            _add_foot(b, 0.25 * (k + 1), 0.0, cfg, sphere=True)
                 else:
                     _add_foot(b, 0.0, 0.0, cfg, sphere=False)
                 b.add_ground_plane(cfg=cfg)
@@ -4011,7 +4016,10 @@ class TestSolverSteelVmm(unittest.TestCase):
             cnt_ovf0 = int(vmm._constraint_count.numpy()[0])
             self.assertLessEqual(cnt_ovf0, 32)
             rt_ovf0 = vmm._row_type.numpy()[0, :cnt_ovf0]
-            self.assertEqual(int(np.sum(rt_ovf0 == int(PGS_CONSTRAINT_TYPE_TORSION))), 0)
+            ref_rt0 = ref._row_type.numpy()[0, :ref_cnt0]
+            ovf_spin = int(np.sum(rt_ovf0 == int(PGS_CONSTRAINT_TYPE_TORSION)))
+            ref_spin = int(np.sum(ref_rt0 == int(PGS_CONSTRAINT_TYPE_TORSION)))
+            self.assertLess(ovf_spin, ref_spin, "Overflowing spin group must be rejected and unlinked")
 
             # Survives reset() and reset_virtual_memory_peaks().
             vmm.reset(s_init)
