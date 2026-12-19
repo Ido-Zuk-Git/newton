@@ -3482,7 +3482,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 normal deprecation period.
             row_schedule: Row order of the matrix-free sweeps.
                 ``"interleaved"`` sweeps every row family in each iteration: the dense rows,
-                the free-body contact rows, then the velocity limits. ``"contact_then_internal"``
+                the free-body contact rows, then the joint-friction rows and the velocity limits.
+                Every schedule sweeps the joint-friction rows after the contact rows of each sweep and
+                of each pinch block solve.
+                ``"contact_then_internal"``
                 runs every iteration of the contact rows first, then every iteration of the
                 internal rows (drive, mimic, connect, joint-limit and joint-friction rows) and
                 the velocity limits. In the position solve, internal-row corrections never reach the
@@ -3491,8 +3494,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``"interleaved"`` or ``"phased"`` there. ``velocity_iterations`` start from the
                 corrected velocities, so they change the output velocity but not the integrated
                 positions. ``"phased"`` approximates the order PhysX uses for grasping: each
-                iteration solves the internal rows, then the contact rows, then the velocity
-                limits, each in a launch of its own; the propagation responses use this order
+                iteration solves the internal rows, then the contact rows, then the joint friction and
+                velocity limits, each in a launch of its own; the propagation responses use this order
                 with ``"interleaved"`` as well. Contact torsion and contact compliance require
                 ``"interleaved"``, and the sparse mass factors are selected only with ``"interleaved"``.
             contact_warmstart: Start each step from the previous step's contact impulses, matched
@@ -12845,12 +12848,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
 
     def _internal_row_phases(self) -> tuple[bool, bool]:
-        """Return whether internal rows and velocity limits can exist (the phases with work)."""
+        """Return whether internal rows (phase 3) and velocity-limit or joint-friction rows (phase 5) can exist."""
         has_internal_rows = bool(
             self._has_drive_rows
             or (self._enable_joint_limits and self._joint_limit_sizes)
             or self._distance_limit_count
-            or self._joint_friction_warp_kernels
             or self._mimic_count
             # The propagation response solves loop closures as propagation rows, not internal rows.
             or (self._connect_count and self._articulated_contact_response == "immediate")
@@ -12862,7 +12864,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 or (self._has_rigid_body_velocity_limits and self._has_free_rigid_bodies)
             )
             and not np.isinf(self._velocity_limit_activation_fraction)
-        )
+        ) or bool(self._joint_friction_warp_kernels)
         return has_internal_rows, has_velocity_limits
 
     def _launch_sparse_diagonal_solve(
@@ -24905,10 +24907,10 @@ def _get_pgs_solve_mf_gs_kernel(
     With ``row_phases`` the launch argument ``row_phase`` restricts a sweep to some row
     families, for the PGS schedules and so a propagation solve can interleave its own rows:
     ``1`` and ``4`` the contact rows (dense and free-body contact, friction and torsion
-    rows), ``2`` the internal rows (drive, mimic, connect, joint-limit and joint-friction
-    rows) and the velocity limits, ``3`` the internal rows without the velocity limits, ``5`` the
-    velocity limits (velocity-limit rows and the fused clamp). ``0`` (the only value
-    without ``row_phases``) sweeps every family.
+    rows), ``2`` the internal rows (drive, mimic, connect and joint-limit rows) and the velocity-limit
+    pass, ``3`` the internal rows without that pass, ``5`` the velocity-limit pass alone (joint-friction
+    rows, then velocity-limit rows and the fused clamp). ``0`` (the only value without ``row_phases``)
+    sweeps every family.
 
     Args:
         max_constraints: Dense row capacity ``M_D`` per world.
@@ -24945,8 +24947,8 @@ def _get_pgs_solve_mf_gs_kernel(
             normal impulse; the other modes solve each contact's normal and tangent rows
             together, once per sweep at its first friction row (dense contacts keep the
             ``"fixed_normal"`` update under ``"coulomb_newton"``).
-        joint_friction: Emit the box projection of the joint-friction rows
-            (``enable_joint_friction``).
+        joint_friction: Sweep the joint-friction rows (``enable_joint_friction``), box-projected, in the
+            velocity-limit pass, after the contact rows.
         contact_compliance: Add ``gamma * lambda`` to every contact-normal residual in each
             sweep (``contact_compliance``); ``gamma`` is zero on rigid rows.
         free_rigid_angular_friction: Solve the rolling pair and spin row that follow free-body
@@ -25401,10 +25403,53 @@ def _get_pgs_solve_mf_gs_kernel(
         if pair_cache
         else ""
     )
-    joint_friction_projection = (
-        f""" else if (row_type == {int(PGS_CONSTRAINT_TYPE_JOINT_FRICTION)}) {{
+    # Joint-friction rows run in the velocity-limit pass, after every contact row of the sweep: a contact row
+    # swept after them would leave its DOF a velocity that their projection never sees in the last sweep.
+    jfric_type = int(PGS_CONSTRAINT_TYPE_JOINT_FRICTION)
+    joint_friction_skip = f"if (row_type == {jfric_type}) continue;" if joint_friction else ""
+    joint_friction_range = (
+        f"""
+    int jfric_lo = m_dense;
+    int jfric_hi = 0;
+    if (velocity_limit_pass) {{
+        for (int i = lane; i < m_dense; i += 32) {{
+            if ((s_meta_dense[i] & {type_mask}) == {jfric_type}) {{
+                jfric_lo = min(jfric_lo, i);
+                jfric_hi = i + 1;
+            }}
+        }}
+        for (int offset = 16; offset > 0; offset >>= 1) {{
+            jfric_lo = min(jfric_lo, __shfl_xor_sync(0xFFFFFFFF, jfric_lo, offset));
+            jfric_hi = max(jfric_hi, __shfl_xor_sync(0xFFFFFFFF, jfric_hi, offset));
+        }}
+    }}"""
+        if joint_friction
+        else ""
+    )
+    joint_friction_pass = (
+        f"""
+            // Joint friction opens the velocity-limit pass, after every contact row of the sweep.
+            for (int i = jfric_lo; i < jfric_hi; i++) {{
+                if ((s_meta_dense[i] & {type_mask}) != {jfric_type}) continue;
+                float denom = s_diag_dense[i];
+                if (denom <= 0.0f) continue;
+                long long row_base = jy_world_base + {jy_stride_term.format(r="i")};
+                float my_sum = 0.0f;
+                for (int d = lane; d < {D}; d += 32) my_sum += J_world.data[row_base + d] * s_v[d];
+                float jv = warp_sum(my_sum);
+                float old_impulse = s_lam_dense[i];
+                float delta = -(jv + s_rhs_dense[i]) / denom;
                 // Joint friction box [-f dt, f dt]; mu holds the bound.
-                new_impulse = fminf(fmaxf(new_impulse, -s_mu_dense[i]), s_mu_dense[i]);
+                float new_impulse = fminf(fmaxf(old_impulse + omega * delta, -s_mu_dense[i]), s_mu_dense[i]);
+                float delta_impulse = new_impulse - old_impulse;
+                // Every lane has read the row's old impulse before lane 0 overwrites it.
+                __syncwarp();
+                if (lane == 0) s_lam_dense[i] = new_impulse;
+                if (delta_impulse != 0.0f) {{
+                    iteration_changed = 1;
+                    for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[row_base + d] * delta_impulse;
+                }}
+                __syncwarp();
             }}"""
         if joint_friction
         else ""
@@ -26405,7 +26450,7 @@ def _get_pgs_solve_mf_gs_kernel(
     }}
     __syncwarp();
 {pair_cache_build}{symmetric_prologue}
-{velocity_limit_range}
+{velocity_limit_range}{joint_friction_range}
 {torsion_link_build}
 {momentum_init}
     for (int iter = 0; iter < iterations; iter++) {{
@@ -26419,7 +26464,7 @@ def _get_pgs_solve_mf_gs_kernel(
 {dense_prefetch_init}
         }}
 {dense_loop_header}
-            {torsion_skip}
+            {torsion_skip}{joint_friction_skip}
             if (row_type == {int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)}) continue;
             if (freeze_drive_rows != 0 && row_type == {int(PGS_CONSTRAINT_TYPE_JOINT_TARGET)}) continue;
 {dense_phase_filter}
@@ -26450,7 +26495,7 @@ def _get_pgs_solve_mf_gs_kernel(
                                                row_type == {int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)})) {{
                 // Contact and joint-limit rows are unilateral; mimic and connect rows are bilateral.
                 new_impulse = 0.0f;
-            }}{joint_friction_projection}
+            }}
             float delta_impulse = new_impulse - old_impulse;
             // Every lane has read this row's old impulse before any lane overwrites it.
             __syncwarp();
@@ -26532,7 +26577,7 @@ def _get_pgs_solve_mf_gs_kernel(
 {torsion_sweep}
         // Velocity limits last: dense joint velocity limits, the fused clamp of driven DOFs,
         // then free-body velocity limits.
-        if (velocity_limit_pass) {{
+        if (velocity_limit_pass) {{{joint_friction_pass}
 {clamp_snapshot}
 {dense_velocity_limit_pass}
 {fused_velocity_clamp_pass}
