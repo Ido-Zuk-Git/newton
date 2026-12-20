@@ -43,6 +43,11 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``provider_response.py`` for the full ``prepare`` / ``finish`` / ``mark_awake`` contract) and the
     ``colored_*`` sweep variants.
 
+    ``sweep_statistics`` (``True``, or a mapping with ``capacity`` and ``snapshot_rows``; default off) records, for
+    every world and every sweep, how far the impulses moved (see ``sweep_statistics.py``). It covers the one-launch
+    colored loop, the general matrix-free CUDA sweep without row phases or packed worlds, and the CPU twin. The
+    solve is unchanged; the records are read from ``solver._sweep_statistics``.
+
     ``drive_effort_saturation`` sets how ``drive_mode="augmented"`` applies
     :attr:`~newton.Model.joint_effort_limit`. ``"explicit"`` (the default) clamps only the explicit drive force; the
     implicit ``dt * kd + dt^2 * ke`` stays in the mass matrix, so a saturated drive still adds that much mass and

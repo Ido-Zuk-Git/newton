@@ -26,6 +26,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
 )
+from .sweep_statistics import PATH_CPU, StatSums, stat_rows, write_record
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -236,6 +237,11 @@ def pgs_solve_mf_gs_cpu(
     row_phase: int,
     friction_start_iteration: int,
     iteration_offset: int,
+    stats_enabled: int,
+    stats_log: wp.array3d[float],
+    stats_cursor: wp.array[int],
+    stats_prev_dense: wp.array2d[float],
+    stats_prev_free: wp.array2d[float],
     # in/out
     world_impulses: wp.array2d[float],
     mf_impulses: wp.array2d[float],
@@ -251,6 +257,9 @@ def pgs_solve_mf_gs_cpu(
     contact rows, ``2`` the internal rows and velocity limits, ``3`` the internal rows,
     ``5`` the velocity limits and ``0`` every family. The world velocity is staged in
     ``v_scratch`` as the CUDA kernel stages it in shared memory.
+
+    With ``stats_enabled`` every sweep appends a record of its move of the impulses to ``stats_log``
+    (:mod:`sweep_statistics`); the solve is the same.
     """
     world = wp.tid()
     m_dense = world_constraint_count[world]
@@ -287,6 +296,13 @@ def pgs_solve_mf_gs_cpu(
             v_scratch[world, d] = v_out[global_dof]
         else:
             v_scratch[world, d] = 0.0
+
+    if stats_enabled != 0:
+        # The impulses the launch starts from are the iterate its first sweep's move is measured against.
+        for i in range(m_dense):
+            stats_prev_dense[world, i] = world_impulses[world, i]
+        for i in range(m_mf):
+            stats_prev_free[world, i] = mf_impulses[world, i]
 
     for it in range(iterations):
         global_iter = iteration_offset + it
@@ -582,6 +598,19 @@ def pgs_solve_mf_gs_cpu(
                 if delta_impulse != 0.0:
                     changed = 1
                     _mf_apply(mf_MiJt_a, mf_MiJt_b, world, i, dof_a, dof_b, delta_impulse, v_scratch)
+
+        if stats_enabled != 0:
+            sums = StatSums()
+            sums = stat_rows(
+                world, 0, 1, m_dense, world_row_type, world_diag, True, world_impulses, stats_prev_dense, sums
+            )
+            sums = stat_rows(world, 0, 1, m_mf, mf_row_type, mf_eff_mass_inv, False, mf_impulses, stats_prev_free, sums)
+            record = stats_cursor[world]
+            pass_start = int(0)
+            if it == 0:
+                pass_start = 1
+            write_record(stats_log, world, record, global_iter, sums, 0, PATH_CPU, pass_start, row_phase)
+            stats_cursor[world] = record + 1
 
         # An exactly stationary sweep is a fixed point once friction rows are active.
         if global_iter >= friction_start_iteration and changed == 0:

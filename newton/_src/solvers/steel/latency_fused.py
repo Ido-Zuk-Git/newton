@@ -35,6 +35,7 @@ from typing import Any
 
 import warp as wp
 
+from . import sweep_statistics as sweep_stats_lib
 from .kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
@@ -49,6 +50,7 @@ from .kernels import (
     propagation_momentum_apply_row,
     propagation_row_unit,
 )
+from .sweep_statistics import StatSums, stat_free_rows, stat_rows, write_record
 
 # Tree groups one fused kernel can carry, one warp each.
 MAX_TREE_SLOTS = 4
@@ -330,6 +332,34 @@ class ExtraArgs:
     every: int
 
 
+@wp.struct
+class StatsArgs:
+    """The sweep statistics buffers (:class:`~newton._src.solvers.steel.sweep_statistics.SweepStatistics`)."""
+
+    log: wp.array3d[float]
+    cursor: wp.array[int]
+    prev_dense: wp.array2d[float]
+    prev_free: wp.array2d[float]
+    prev_prop: wp.array2d[float]
+    snapshot: wp.array3d[float]
+    snapshot_rows: int
+
+
+def _make_extra_args_statistics():
+    """``ExtraArgs`` plus the statistics buffers, for the loop variant that records sweeps."""
+    fields = {name: var.type for name, var in ExtraArgs.vars.items()}
+    fields["sweep_stats"] = wp.array[StatsArgs]
+    return wp.struct(type("ExtraArgsStatistics", (), {"__annotations__": fields, "__module__": __name__}))
+
+
+ExtraArgsStatistics = _make_extra_args_statistics()
+
+
+def extra_args_type(statistics: bool):
+    """The struct type of the loop's optional-stage arguments: with ``statistics``, the one that carries the buffers."""
+    return ExtraArgsStatistics if statistics else ExtraArgs
+
+
 @wp.func
 def _free_refresh(world: int, lane: int, free: ExtraArgs, v_out: wp.array[float], body_qd: wp.array2d[float]):
     """``refresh_propagation_free_body_qd_from_vout`` for one world's free-rigid bodies."""
@@ -345,6 +375,35 @@ def _free_flush(
     world: int,
     lane: int,
     free: ExtraArgs,
+    body_qd: wp.array2d[float],
+    body_impulses: wp.array2d[float],
+    v_out: wp.array[float],
+):
+    """``flush_propagation_free_body_qd_to_vout`` for one world's free-rigid bodies."""
+    for i in range(free.free_world_offsets[world] + lane, free.free_world_offsets[world + 1], 32):
+        body = free.free_bodies[i]
+        dof = free.free_dof_start[i]
+        for r in range(6):
+            v_out[dof + r] = body_qd[body, r]
+            body_impulses[body, r] = 0.0
+
+
+# The same two passes for the loop variant that records sweep statistics (``ExtraArgsStatistics``).
+@wp.func
+def _free_refresh(world: int, lane: int, free: ExtraArgsStatistics, v_out: wp.array[float], body_qd: wp.array2d[float]):
+    """``refresh_propagation_free_body_qd_from_vout`` for one world's free-rigid bodies."""
+    for i in range(free.free_world_offsets[world] + lane, free.free_world_offsets[world + 1], 32):
+        body = free.free_bodies[i]
+        dof = free.free_dof_start[i]
+        for r in range(6):
+            body_qd[body, r] = v_out[dof + r]
+
+
+@wp.func
+def _free_flush(
+    world: int,
+    lane: int,
+    free: ExtraArgsStatistics,
     body_qd: wp.array2d[float],
     body_impulses: wp.array2d[float],
     v_out: wp.array[float],
@@ -384,6 +443,45 @@ def warp_count(tree_slots: int, rods: bool = False) -> int:
 
 # Dot product, squared correction and lookahead, primal motion, squared angular correction and displacement.
 _SweepProgress = wp.types.vector(length=6, dtype=wp.float32)
+
+
+@cache
+def get_statistics_reduction(warps: int):
+    """Block-wide reduction of a sweep's statistics (sums, then maxima); every thread of the block must call it."""
+    sums = 9
+    length = sweep_stats_lib.REDUCTION_LENGTH
+    source = f"""
+#if defined(__CUDA_ARCH__)
+    #pragma unroll
+    for (int i = 0; i < {length}; ++i) {{
+        float v = x[i];
+        for (int d = 16; d; d >>= 1) {{
+            const float o = __shfl_xor_sync(0xffffffff, v, d);
+            v = i < {sums} ? v + o : fmaxf(v, o);
+        }}
+        x[i] = v;
+    }}
+    __shared__ float stat_part[{warps}][{length}];
+    if ((threadIdx.x & 31) == 0) {{
+        #pragma unroll
+        for (int i = 0; i < {length}; ++i) stat_part[threadIdx.x >> 5][i] = x[i];
+    }}
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < {length}; ++i) {{
+        float v = stat_part[0][i];
+        for (int w = 1; w < {warps}; ++w) v = i < {sums} ? v + stat_part[w][i] : fmaxf(v, stat_part[w][i]);
+        x[i] = v;
+    }}
+    __syncthreads();
+#endif
+    return x;
+"""
+
+    @wp.func_native(source)
+    def reduce_statistics(x: StatSums) -> StatSums: ...
+
+    return reduce_statistics
 
 
 @wp.func
@@ -681,6 +779,7 @@ def get_fused_iteration_kernel(
     patch_anchors: bool = False,
     symmetric_momentum: bool = False,
     stateless_velocity_limits: bool = False,
+    statistics: bool = False,
 ) -> wp.Kernel:
     """Build the fused loop kernel for one solver configuration.
 
@@ -688,6 +787,10 @@ def get_fused_iteration_kernel(
     ``(propagate, refresh, refresh_takes_levels)`` per tree group in the order of the ``slots`` argument (a
     level-walk refresh also reads ``TreeArgs``' level order), and ``gemv_native`` is
     ``None`` without cached responses. Launch with ``dim=[world_count]`` and ``32 * warp_count(...)`` threads.
+
+    With ``statistics`` the loop records each sweep's move of the impulses (:mod:`sweep_statistics`) into the buffers
+    of ``ExtraArgsStatistics``; the solve is otherwise the same. The kernel then takes ``extra`` as
+    ``wp.array[ExtraArgsStatistics]`` (see :func:`extra_args_type`).
     """
     n_slots = len(tree_natives)
     # Without generalized or free-body rows (every articulation a rod tree) the row phases are compiled out.
@@ -699,6 +802,9 @@ def get_fused_iteration_kernel(
     rod_propagate = rod_natives[0] if has_rods else None
     rod_refresh = rod_natives[1] if has_rods else None
     block_threads = 32 * (2 + n_slots + int(has_rods))
+    if statistics and (momentum or has_rods):
+        raise ValueError("sweep statistics do not cover the rod trees' propagation momentum")
+    reduce_statistics = get_statistics_reduction(block_threads // 32) if statistics else None
     momentum_step = momentum_step_native(block_threads) if momentum else None
     # SolverSteel(nesterov_momentum=True): the split sweep's own Nesterov, for solves without rod-tree momentum.
     advance_momentum = (
@@ -795,6 +901,22 @@ def get_fused_iteration_kernel(
                 extra[0].momentum_t[world] = 1.0
             _block_sync()
         momentum_age = int(0)
+        if wp.static(statistics):
+            # The impulses the solve starts from are the iterate the first sweep's move is measured against.
+            stats = extra[0].sweep_stats[0]
+            stat_cursor = stats.cursor[world]
+            for r in range(t, rows_n, wp.static(block_threads)):
+                stats.prev_prop[world, r] = propagation_impulses[world, r]
+            if wp.static(has_rows):
+                for r in range(
+                    t, wp.min(rows.constraint_count[world], rows.impulses.shape[1]), wp.static(block_threads)
+                ):
+                    stats.prev_dense[world, r] = rows.impulses[world, r]
+                for r in range(
+                    t, wp.min(rows.mf_constraint_count[world], rows.mf_impulses.shape[1]), wp.static(block_threads)
+                ):
+                    stats.prev_free[world, r] = rows.mf_impulses[world, r]
+            _block_sync()
         for i in range(iterations):
             g = iteration_offset + i
             if wp.static(split_momentum):
@@ -972,7 +1094,42 @@ def get_fused_iteration_kernel(
                 # The next lookahead reads phase 5 across the whole block.
                 if wp.static(split_momentum):
                     _block_sync()
+            if wp.static(statistics):
+                # The sweep is complete (phase 5 ran on warp 0): measure how far each row moved, then log it.
+                _block_sync()
+                sums = StatSums()
+                sums = stat_rows(
+                    world, t, wp.static(block_threads), rows_n, colored.row_type, colored.eff_mass_inv, False,
+                    propagation_impulses, stats.prev_prop, sums,
+                )  # fmt: skip
+                if wp.static(has_rows):
+                    sums = stat_rows(
+                        world, t, wp.static(block_threads),
+                        wp.min(rows.constraint_count[world], rows.impulses.shape[1]),
+                        rows.row_type, rows.diag, True, rows.impulses, stats.prev_dense, sums,
+                    )  # fmt: skip
+                    sums = stat_free_rows(
+                        world, t, wp.static(block_threads),
+                        wp.min(rows.mf_constraint_count[world], rows.mf_impulses.shape[1]),
+                        rows.mf_meta, rows.mf_impulses, stats.prev_free, sums,
+                    )  # fmt: skip
+                sums = wp.static(reduce_statistics)(sums)
+                record = stat_cursor + i
+                if record < stats.log.shape[1]:
+                    if stats.snapshot_rows > 0:
+                        for r in range(t, stats.snapshot_rows, wp.static(block_threads)):
+                            stats.snapshot[world, record, r] = propagation_impulses[world, r]
+                    if t == 0:
+                        pass_start = int(0)
+                        if i == 0:
+                            pass_start = 1
+                        write_record(stats.log, world, record, g, sums, momentum_age, wp.static(sweep_stats_lib.PATH_FUSED), pass_start, 0)  # fmt: skip
+        if wp.static(statistics):
+            if t == 0:
+                stats.cursor[world] = stat_cursor + iterations
 
+    if statistics:
+        steel_fused_propagation_loop.__annotations__["extra"] = wp.array[ExtraArgsStatistics]
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
         steel_fused_propagation_loop
     )

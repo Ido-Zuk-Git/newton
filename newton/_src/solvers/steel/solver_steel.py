@@ -51,6 +51,7 @@ from . import dense_trisolve as _dense_trisolve
 from . import rod_chain_fk as _rod_chain_fk
 from . import rod_tree as _rod_tree
 from . import serial_units as _serial_units
+from . import sweep_statistics as _sweep_statistics_lib
 from . import vmm as _vmm
 from ._testing import current_kernel_overrides
 from .contact_adhesion import (
@@ -4288,6 +4289,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stacklevel=2,
             )
         self._kernel_overrides = current_kernel_overrides()
+        # Test seam: record each sweep's move of the impulses (sweep_statistics.py). Off unless the override is given.
+        self._sweep_statistics_config = _sweep_statistics_lib.parse_option(
+            self._kernel_overrides.get("sweep_statistics")
+        )
+        self._sweep_statistics = None
+        self._cpu_stats_off = None
         kernel_options = {
             "mass_solve": mass_solve,
             "parallel_tree_ab_factor_max_articulations": parallel_tree_ab_factor_max_articulations,
@@ -12032,6 +12039,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             # A native sweep needs its own history only if it owns a full group of iterations.
             if self._nesterov_momentum and (not split_momentum or self._row_schedule == "contact_then_internal"):
                 self._allocate_mf_gs_momentum_scratch()
+            elif self._sweep_statistics_config is not None and not row_phases and model.device.is_cuda:
+                self._allocate_mf_gs_momentum_scratch()
             if not model.device.is_cuda:
                 # CPU fallback: _launch_mf_gs_phase runs the world-serial twin of the native kernel.
                 self._pgs_solve_mf_gs_kernels = {}
@@ -12053,7 +12062,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 }
             else:
                 self._pgs_solve_mf_gs_kernels = {
-                    0: self._pgs_solve_mf_gs_kernel_for_phase(worlds_per_warp=self._mfgs_worlds_per_warp)
+                    0: self._pgs_solve_mf_gs_kernel_for_phase(
+                        worlds_per_warp=self._mfgs_worlds_per_warp, sweep_statistics=self._sweep_statistics_config
+                    )
                 }
             if model.device.is_cuda:
                 self._pgs_solve_mf_gs_kernel = next(iter(self._pgs_solve_mf_gs_kernels.values()))
@@ -12063,6 +12074,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             # propagation sweep still carries Nesterov's history across its launches.
             self._setup_split_momentum(model)
         self._setup_contact_unit_sweep(model)
+        self._setup_sweep_statistics(model)
         self._setup_latency_fused(model)
         # Pinch blocks of the propagation response (see propagation_block): built wherever a world can hold a contact
         # between two articulations, at least one of them not a free body; allocated here, outside any graph capture.
@@ -12252,8 +12264,18 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _allocate_mf_gs_momentum_scratch(self) -> None:
         mf_rows = self._mf_meta_packed.shape[1] // 4
-        width = 2 * (self._articulation_constraint_max + mf_rows)
-        self._momentum_scratch = wp.empty((self._world_count, width), device=self.model.device)
+        width = 2 * (self._articulation_constraint_max + mf_rows) if self._nesterov_momentum else 0
+        config = self._sweep_statistics_config
+        if config is not None:
+            # The sweep statistics of the general sweep follow the momentum history (``_add_sweep_statistics``).
+            width += (
+                self._articulation_constraint_max + mf_rows + 1 + config.capacity * _sweep_statistics_lib.NUM_FIELDS
+            )
+        if config is not None:
+            # Zeroed: the statistics' cursors start at 0 (Nesterov's history is written before it is read).
+            self._momentum_scratch = wp.zeros((self._world_count, width), device=self.model.device)
+        else:
+            self._momentum_scratch = wp.empty((self._world_count, width), device=self.model.device)
 
     def _setup_split_momentum(self, model: Model) -> None:
         """Keep the iterate across kernel boundaries for phased and propagation solves."""
@@ -21088,10 +21110,27 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(row_phase),
                 int(friction_start_iteration),
                 int(iteration_offset),
+                *self._cpu_sweep_statistics_inputs(),
             ],
             outputs=[self._impulses, self._mf_impulses, self._cpu_mf_gs_v, self._v_out],
             device=self.model.device,
         )
+
+    def _cpu_sweep_statistics_inputs(self) -> list:
+        """The CPU twin's statistics arguments: the buffers with the seam on, else empty stand-ins."""
+        buffers = self._sweep_statistics
+        if buffers is None:
+            if self._cpu_stats_off is None:
+                device = self.model.device
+                self._cpu_stats_off = (
+                    wp.zeros((1, 1, 1), dtype=wp.float32, device=device),
+                    wp.zeros(1, dtype=wp.int32, device=device),
+                    wp.zeros((1, 1), dtype=wp.float32, device=device),
+                )
+            log, cursor, prev = self._cpu_stats_off
+            return [0, log, cursor, prev, prev]
+        buffers.paths.add(_sweep_statistics_lib.PATH_CPU)
+        return [1, buffers.log, buffers.cursor, buffers.prev_dense, buffers.prev_free]
 
     def _snapshot_propagation_cache_twists(self) -> None:
         """Keep the active bodies' twists before a sweep; the cached responses add to them."""
@@ -21627,6 +21666,32 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._launch_gather_unit_meta(body_a, body_b)
         return body_a, body_b, rhs
 
+    def _setup_sweep_statistics(self, model) -> None:
+        """Allocate the buffers of the sweep statistics seam (``kernel_overrides({"sweep_statistics": ...})``)."""
+        config = self._sweep_statistics_config
+        if config is None:
+            return
+        propagation = getattr(self, "_propagation_impulses", None)
+        mf_impulses = getattr(self, "_mf_impulses", None)
+        general = model.device.is_cuda and 0 in self._pgs_solve_mf_gs_kernels and not self._propagation_active
+        self._sweep_statistics = _sweep_statistics_lib.SweepStatistics(
+            config,
+            self._world_count,
+            self._articulation_constraint_max if self._max_world_dofs else 0,
+            mf_impulses.shape[1] if mf_impulses is not None and self._max_world_dofs else 0,
+            propagation.shape[1] if propagation is not None and self._propagation_active else 0,
+            model.device,
+        )
+        if general:
+            # The general sweep keeps its records in the momentum scratch, behind Nesterov's history.
+            mf_rows = self._mf_meta_packed.shape[1] // 4
+            self._sweep_statistics.attach_scratch(
+                self._momentum_scratch,
+                (2 * (self._articulation_constraint_max + mf_rows) if self._nesterov_momentum else 0)
+                + self._articulation_constraint_max
+                + mf_rows,
+            )
+
     def _setup_latency_fused(self, model) -> None:
         """Build the one-launch colored propagation loop (latency mode) when this configuration supports it.
 
@@ -21744,7 +21809,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         tree.D_inv = self._propagation_tree_D_inv
         # The optional stages: the rod warp's chains by world (every rod group's articulations in one list) and
         # the momentum.
-        extra = latency_fused.ExtraArgs()
+        statistics = self._sweep_statistics is not None
+        extra = latency_fused.extra_args_type(statistics)()
         extra.free_world_offsets = int_array(np.searchsorted(body_world[bodies], world_edges))
         extra.free_bodies = int_array(bodies)
         extra.free_dof_start = int_array(dof_start)
@@ -21777,6 +21843,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             extra.momentum_beta = self._momentum_beta
             extra.row_contact = self._propagation_row_contact
             extra.unit_response = self._contact_unit_response
+        if statistics:
+            buffers = self._sweep_statistics
+            stats_args = latency_fused.StatsArgs()
+            stats_args.log = buffers.log
+            stats_args.cursor = buffers.cursor
+            stats_args.prev_dense = buffers.prev_dense
+            stats_args.prev_free = buffers.prev_free
+            stats_args.prev_prop = buffers.prev_prop
+            stats_args.snapshot = buffers.snapshot
+            stats_args.snapshot_rows = int(buffers.snapshot_rows)
+            extra.sweep_stats = wp.array([stats_args], dtype=latency_fused.StatsArgs, device=device)
+            buffers.paths.add(_sweep_statistics_lib.PATH_FUSED)
         cache = latency_fused.CacheArgs()
         cache.world_flag = self._propagation_cache_world_flag
         cache.body_count = self._propagation_cache_body_count
@@ -21793,7 +21871,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             wp.array([cache], dtype=latency_fused.CacheArgs, device=device),
             wp.array([tree], dtype=latency_fused.TreeArgs, device=device),
             wp.array(tree_slots or [latency_fused.TreeSlot()], dtype=latency_fused.TreeSlot, device=device),
-            wp.array([extra], dtype=latency_fused.ExtraArgs, device=device),
+            wp.array([extra], dtype=latency_fused.extra_args_type(statistics), device=device),
         )
         self._latency_fused = True
 
@@ -21855,6 +21933,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Rod trees stepped by their factorization keep their twists between sweeps (see the per-pass refresh).
             rod_refresh_every=any(size not in self._tree_dynamics_sizes for size in rod_sizes),
             momentum=self._propagation_momentum,
+            statistics=self._sweep_statistics is not None,
         )
         try:
             # A kernel past the static shared-memory limit is rejected here, not mid-step.
@@ -25125,6 +25204,7 @@ def _get_pgs_solve_mf_gs_kernel(
     skip_factored_rows: bool = False,
     world_rows: int | None = None,
     worlds_per_warp: int = 1,
+    sweep_statistics: "_sweep_statistics_lib.SweepStatisticsConfig | None" = None,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -26978,6 +27058,21 @@ def _get_pgs_solve_mf_gs_kernel(
         if stateless_velocity_limits and has_dense_velocity_limit_rows:
             snippet = _accumulate_velocity_limit_impulses(snippet)
 
+    if sweep_statistics is not None:
+        unsupported = {
+            "worlds_per_warp > 1": G > 1,
+            "row_phases": row_phases,
+            "skip_local_internal_worlds": skip_local_internal_worlds,
+            "stream_mf_lambda": stream_mf_lambda,
+            "factor_coordinates": factor_coordinates,
+        }
+        blocked = [label for label, on in unsupported.items() if on]
+        if blocked:
+            raise ValueError(f"sweep statistics are not supported with {', '.join(blocked)}")
+        snippet = _add_sweep_statistics(
+            snippet, M_D, M_MF, 2 * (M_D + M_MF) if nesterov_momentum else 0, sweep_statistics.capacity
+        )
+
     if G > 1:
         # The packed prologue defines the lane-mask helpers after the world's lanes.
         snippet = _pack_mf_gs_worlds(snippet, G)
@@ -27041,6 +27136,8 @@ def _get_pgs_solve_mf_gs_kernel(
         name += f"_wr{world_rows}"
     if G > 1:
         name += f"_g{G}"
+    if sweep_statistics is not None:
+        name += f"_sweepstats{sweep_statistics.capacity}"
     if skip_local_internal_worlds:
         return _mf_gs_skip_local_kernel(snippet, name + "_local")
 
@@ -27243,6 +27340,96 @@ def _mf_gs_kernel_name(
         f"{'_momentum' if nesterov_momentum else ''}"
         f"{'_anchors' if nesterov_momentum and patch_anchors else ''}"
     )
+
+
+def _add_sweep_statistics(snippet: str, M_D: int, M_MF: int, offset: int, capacity: int) -> str:
+    """Record every sweep's move of the impulses in the general sweep (:mod:`sweep_statistics`).
+
+    The statistics buffers share ``momentum_scratch`` with Nesterov's history: each world's row holds the
+    history (``offset`` floats, none without momentum), then the previous dense and free-body impulses, the number
+    of recorded sweeps and ``capacity`` records of ``NUM_FIELDS`` floats. The solve is untouched: the added code
+    only reads the row impulses at the end of each sweep and writes into that region.
+    """
+    n = _sweep_statistics_lib.NUM_FIELDS
+    contact = int(PGS_CONSTRAINT_TYPE_CONTACT)
+    friction = int(PGS_CONSTRAINT_TYPE_FRICTION)
+    setup = f"""
+    // Sweep statistics: the impulses a sweep's move is measured against, then one record per sweep.
+    float* const sws_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")} + {offset}];
+    float* const sws_prev_m = sws_prev_d + {M_D};
+    float* const sws_cursor = sws_prev_m + {M_MF};
+    float* const sws_log = sws_cursor + 1;
+    for (int i = lane; i < m_dense; i += 32) sws_prev_d[i] = s_lam_dense[i];
+    for (int i = lane; i < m_mf; i += 32) sws_prev_m[i] = s_lam_mf[i];
+    __syncwarp();
+"""
+    head = "    for (int iter = 0; iter < iterations; iter++) {"
+    snippet = _replace_once(snippet, head, setup + head)
+    block = f"""
+        {{
+            // Sweep statistics: sums over the rows of each family of the squared move per effective mass.
+            __syncwarp();
+            float sw_sum[12];
+            for (int q = 0; q < 12; ++q) sw_sum[q] = 0.0f;
+            for (int i = lane; i < m_dense; i += 32) {{
+                const float lam = s_lam_dense[i];
+                const float move = lam - sws_prev_d[i];
+                sws_prev_d[i] = lam;
+                const float diag = world_diag.data[off_dense + i];
+                if (diag > 0.0f) {{
+                    const float m = 1.0f / diag;
+                    const int rt = world_row_type.data[off_dense + i];
+                    const int fam = rt == {contact} ? 0 : (rt == {friction} ? 1 : 2);
+                    sw_sum[fam] += move * move / m;
+                    sw_sum[3 + fam] += lam * lam / m;
+                    sw_sum[6 + fam] += 1.0f;
+                    sw_sum[9 + fam] = fmaxf(sw_sum[9 + fam], fabsf(move) / m);
+                }}
+            }}
+            for (int i = lane; i < m_mf; i += 32) {{
+                const int4 meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + i * 4]);
+                const float lam = s_lam_mf[i];
+                const float move = lam - sws_prev_m[i];
+                sws_prev_m[i] = lam;
+                const float m = __int_as_float(meta.y);
+                if (m > 0.0f) {{
+                    const int rt = meta.w & {MF_META_ROW_TYPE_MASK};
+                    const int fam = rt == {contact} ? 0 : (rt == {friction} ? 1 : 2);
+                    sw_sum[fam] += move * move / m;
+                    sw_sum[3 + fam] += lam * lam / m;
+                    sw_sum[6 + fam] += 1.0f;
+                    sw_sum[9 + fam] = fmaxf(sw_sum[9 + fam], fabsf(move) / m);
+                }}
+            }}
+            for (int q = 0; q < 12; ++q) {{
+                for (int d = 16; d; d >>= 1) {{
+                    const float o = __shfl_xor_sync(0xFFFFFFFF, sw_sum[q], d);
+                    sw_sum[q] = q < 9 ? sw_sum[q] + o : fmaxf(sw_sum[q], o);
+                }}
+            }}
+            if (lane == 0) {{
+                const int record = (int)sws_cursor[0];
+                if (record < {capacity}) {{
+                    float* const out = sws_log + (long long)record * {n};
+                    out[0] = (float)global_iter;
+                    for (int f = 0; f < 3; ++f) {{
+                        out[1 + f] = sw_sum[f];
+                        out[4 + f] = sw_sum[9 + f];
+                        out[7 + f] = sw_sum[3 + f];
+                        out[10 + f] = sw_sum[6 + f];
+                    }}
+                    out[13] = 0.0f;
+                    out[14] = {_sweep_statistics_lib.PATH_GENERAL}.0f;
+                    out[15] = iter == 0 ? 1.0f : 0.0f;
+                    out[16] = 0.0f;
+                }}
+                sws_cursor[0] = (float)(record + 1);
+            }}
+            __syncwarp();
+        }}
+"""
+    marker = "        // An exactly stationary sweep is a fixed point once friction rows are active; later\n"
+    return _replace_once(snippet, marker, block + marker)
 
 
 def _skip_leading_factored_rows(snippet: str, D: int, *, symmetric_momentum: bool = False) -> str:
