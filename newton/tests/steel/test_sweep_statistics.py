@@ -277,10 +277,10 @@ def test_general_sweep_records_without_changing_the_solve(test, device):
     """The general CUDA sweep logs each sweep and the trajectory is unchanged bit for bit."""
     for nesterov in (False, True):
         with test.subTest(nesterov=nesterov):
-            model = _arm_model(device)
+            model = _boxes_model(device)
             options = {
                 "iterations": 8,
-                "articulated_contact_response": "immediate",
+                "solve_mode": "matrix_free",
                 "nesterov_momentum": nesterov,
                 "kernel": {"general_sweep_worlds_per_warp": 1},
             }
