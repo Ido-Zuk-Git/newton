@@ -37,6 +37,7 @@ from .differentiable_barrier import (
     pgs_barrier_adjoint,
 )
 from .differentiable_implicit import (
+    VELOCITY_LIMIT_HELD_TOLERANCE,
     cholesky_adjoint_left,
     cholesky_adjoint_phi,
     cholesky_adjoint_right,
@@ -256,6 +257,7 @@ _FORWARD_UNCONVERGED = wp.constant(16)
 _FORWARD_LAYOUT = wp.constant(32)
 _BARRIER_BAND_DROPPED = wp.constant(64)
 _IMPLICIT_LEAST_SQUARES = wp.constant(128)
+_VELOCITY_LIMIT_HISTORY = wp.constant(256)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -277,9 +279,11 @@ class DifferentiableOptions:
     friction coefficients as constant, and requires no PhysX drive rows. Friction patches pool each region's normal
     load in the friction cone. Mimic rows are held as equalities, and joint and rigid-body velocity-limit rows while
     their impulse is positive. Under ``velocity_limit_mode="stateless"`` a velocity-limit impulse only grows during
-    the solve, so on coupled DOFs it can stay
-    positive with the row's velocity inside the limit; that value depends on the sweep history. A world with such a
-    row, or with rows it cannot otherwise linearize, or whose system is singular, gets NaN input adjoints.
+    the solve, so on coupled DOFs it can stay positive with the row's velocity inside the limit; that value depends
+    on the sweep history. The production forward holds such an impulse constant and, with :attr:`world_diagnostics`,
+    flags the world ``VELOCITY_LIMIT_HISTORY``; its gradient misses the history. Under the mirrored forward a world
+    with such a row, or with rows it cannot otherwise linearize, or whose system is singular, gets NaN input
+    adjoints.
     ``"barrier"`` keeps the hard forward and differentiates a log-barrier problem on the same rows instead (see
     :attr:`barrier_energy`); it has the same requirements as ``"implicit"``, and worlds with rows other than contacts,
     point or patch friction, free-body rolling and spin rows, contact torsion, joint and velocity limits and mimic rows
@@ -444,6 +448,10 @@ class DifferentiableDiagnostics:
     IMPLICIT_LEAST_SQUARES = int(_IMPLICIT_LEAST_SQUARES)
     """Flag bit: the rank-deficient implicit adjoint received an incompatible right-hand side and returned the
     equilibrated least-squares projection."""
+    VELOCITY_LIMIT_HISTORY = int(_VELOCITY_LIMIT_HISTORY)
+    """Flag bit, production forward with world diagnostics: a velocity-limit impulse is positive with its row inside
+    the limit, a value that depends on the sweep history (``velocity_limit_mode="stateless"``, or a solve that
+    stopped short). The adjoint holds it constant."""
 
     adjoint_out: wp.array[wp.float32]
     """Norm of the world's adjoints of the output state's joint and body coordinates and velocities when the
@@ -867,7 +875,7 @@ class DifferentiableStep:
         stage_qd = state_in.joint_qd
         if solver._enable_joint_velocity_limits:
             wp.launch(
-                _prescale_joint_velocity_limits,
+                _limiting_velocity_limit_dof,
                 dim=model.articulation_count,
                 inputs=[
                     model.articulation_start,
@@ -877,6 +885,23 @@ class DifferentiableStep:
                     model.joint_dof_dim,
                     model.joint_velocity_limit,
                     model.body_flags,
+                    state_in.joint_qd,
+                ],
+                outputs=[b.velocity_limit_dof],
+                device=device,
+                record_tape=False,
+            )
+            wp.launch(
+                _prescale_joint_velocity_limits,
+                dim=model.articulation_count,
+                inputs=[
+                    model.articulation_start,
+                    model.joint_type,
+                    model.joint_child,
+                    model.joint_qd_start,
+                    model.joint_velocity_limit,
+                    model.body_flags,
+                    b.velocity_limit_dof,
                     state_in.joint_qd,
                 ],
                 outputs=[b.velocity_limit_ratio, b.qd_prescaled],
@@ -1192,7 +1217,9 @@ class DifferentiableStep:
                     model.joint_qd_start,
                     state_out.joint_q,
                     state_out.joint_qd,
-                    int(_FORWARD_UNCONVERGED | _FORWARD_LAYOUT) if self.production_forward else 0,
+                    int(_FORWARD_UNCONVERGED | _FORWARD_LAYOUT | _VELOCITY_LIMIT_HISTORY)
+                    if self.production_forward
+                    else 0,
                 ],
                 outputs=[diagnostics.adjoint_out, diagnostics.adjoint_in, diagnostics.flags],
                 device=device,
@@ -1764,7 +1791,7 @@ class DifferentiableStep:
         if self.pgs_adjoint in ("implicit", "barrier"):
             self._validate_implicit(drives)
         if self.production_forward:
-            self._gather_forward_impulses(b, c, contacts, v_hat, rhs)
+            self._gather_forward_impulses(b, c, contacts, v_hat, rhs, dt)
             if self.world_diagnostics:
                 self._check_forward_residual(b, c, rhs, row_w)
             iterations = 0
@@ -1845,7 +1872,7 @@ class DifferentiableStep:
                 wp.launch(
                     _dense_velocity_limit_sweep,
                     dim=solver._world_count,
-                    inputs=[c.row_count, c.row_type, c.diag, c.C, rhs, c.velocity_limit_input[k]],
+                    inputs=[c.row_count, c.row_type, c.diag, c.C, rhs, 0, c.velocity_limit_input[k]],
                     outputs=[c.velocity_limit_residuals[k], c.impulses[k + 1]],
                     device=device,
                     record_tape=record,
@@ -3423,7 +3450,13 @@ class DifferentiableStep:
         tape.record_func(backward, [c.C, rhs, c.phi, lam, c.diag])
 
     def _gather_forward_impulses(
-        self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts | None, v_hat: wp.array, rhs: wp.array
+        self,
+        b: _StepBuffers,
+        c: _ContactBuffers,
+        contacts: Contacts | None,
+        v_hat: wp.array,
+        rhs: wp.array,
+        dt: float,
     ) -> None:
         """Copy the default step's solved rows into this layout's final impulses; unmapped rows set FORWARD_LAYOUT."""
         solver = self.solver
@@ -3473,11 +3506,9 @@ class DifferentiableStep:
                 record_tape=False,
             )
         if velocity_limits:
-            self._gather_velocity_limit_impulses(b, c, v_hat, rhs)
+            self._gather_velocity_limit_impulses(b, c, v_hat, dt)
 
-    def _gather_velocity_limit_impulses(
-        self, b: _StepBuffers, c: _ContactBuffers, v_hat: wp.array, rhs: wp.array
-    ) -> None:
+    def _gather_velocity_limit_impulses(self, b: _StepBuffers, c: _ContactBuffers, v_hat: wp.array, dt: float) -> None:
         """Joint and rigid-body velocity-limit rows: the accumulated impulses are solved from the velocity the default
         step applied, ``C_ll lambda_l = J_l (qd_forward - v_hat - Y lambda_others)``, since a stateless projection
         keeps only its last visit's impulse. Rows its sweeps left inside the limit with a positive impulse are history;
@@ -3492,8 +3523,10 @@ class DifferentiableStep:
                 wp.zeros(dofs, dtype=wp.float32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.float32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
+                wp.zeros(dofs, dtype=wp.float32, device=device),
+                wp.zeros((worlds, rows), dtype=wp.int32, device=device),
             )
-        v_partial, w, limit_rows = self._velocity_limit_scratch
+        v_partial, w, limit_rows, solved_qd, partner = self._velocity_limit_scratch
         kind = int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
         wp.launch(
             _zero_rows_of_kind,
@@ -3524,6 +3557,28 @@ class DifferentiableStep:
                 device=device,
                 record_tape=False,
             )
+        # The default step damps free roots after its solve; the rows act on the solved velocity.
+        forward_qd = b.forward_joint_qd
+        if solver._free_root_joint_count:
+            wp.copy(solved_qd, forward_qd)
+            wp.launch(
+                _undo_free_root_damping,
+                dim=solver._free_root_joint_count,
+                inputs=[
+                    solver._free_root_joint_indices,
+                    solver.model.joint_qd_start,
+                    solver._kinematic_joint_mask,
+                    solver.model.joint_child,
+                    solver._rigid_body_angular_damping,
+                    solver._rigid_body_linear_damping,
+                    dt,
+                    v_partial,
+                ],
+                outputs=[solved_qd],
+                device=device,
+                record_tape=False,
+            )
+            forward_qd = solved_qd
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
             if solver._ordered_rows:
@@ -3540,7 +3595,7 @@ class DifferentiableStep:
                         c.row_count,
                         c.row_type,
                         c.J[size],
-                        b.forward_joint_qd,
+                        forward_qd,
                         v_partial,
                     ],
                     outputs=[w],
@@ -3559,7 +3614,7 @@ class DifferentiableStep:
                     c.row_count,
                     c.row_type,
                     c.J[size],
-                    b.forward_joint_qd,
+                    forward_qd,
                     v_partial,
                 ],
                 outputs=[w],
@@ -3639,12 +3694,31 @@ class DifferentiableStep:
                     device=device,
                     record_tape=False,
                 )
-            return
+        else:
+            wp.launch(
+                _solve_velocity_limit_impulses,
+                dim=worlds,
+                inputs=[c.row_count, c.row_type, c.C, w],
+                outputs=[limit_rows, lam],
+                device=device,
+                record_tape=False,
+            )
+        # A velocity limit's two rows have opposite Jacobians, so the solves leave an arbitrary common impulse on both.
+        partner.zero_()
+        for size in solver._size_groups:
+            wp.launch(
+                _pair_opposed_velocity_limit_rows,
+                dim=(solver._n_arts_by_size[size], rows),
+                inputs=[solver._group_to_art[size], solver._art_to_world, size, c.row_count, c.row_type, c.J[size]],
+                outputs=[partner],
+                device=device,
+                record_tape=False,
+            )
         wp.launch(
-            _solve_velocity_limit_impulses,
-            dim=worlds,
-            inputs=[c.row_count, c.row_type, c.C, w],
-            outputs=[limit_rows, lam],
+            _keep_net_velocity_limit_impulses,
+            dim=(worlds, rows),
+            inputs=[c.row_count, partner],
+            outputs=[lam],
             device=device,
             record_tape=False,
         )
@@ -3662,6 +3736,7 @@ class DifferentiableStep:
         velocity_limits = solver._enable_joint_velocity_limits or (
             solver._has_free_rigid_bodies and solver._has_rigid_body_velocity_limits
         )
+
         if self._skip_dense_C and not torsion and not velocity_limits and len(solver._size_groups) == 0:
             diagnostics.forward_residual.zero_()
             return
@@ -3816,7 +3891,15 @@ class DifferentiableStep:
                 wp.launch(
                     _dense_velocity_limit_sweep,
                     dim=worlds,
-                    inputs=[c.row_count, c.row_type, c.diag, c.C, rhs, limit_input],
+                    inputs=[
+                        c.row_count,
+                        c.row_type,
+                        c.diag,
+                        c.C,
+                        rhs,
+                        int(not solver._stateless_velocity_limits),
+                        limit_input,
+                    ],
                     outputs=[limit_residuals, target],
                     device=device,
                     record_tape=False,
@@ -3824,6 +3907,15 @@ class DifferentiableStep:
 
         def measure():
             sweep(lam, first)
+            if velocity_limits:
+                wp.launch(
+                    _flag_velocity_limit_history,
+                    dim=worlds,
+                    inputs=[c.row_count, c.row_type, c.C, rhs, lam, self.forward_residual_tolerance],
+                    outputs=[diagnostics.flags],
+                    device=device,
+                    record_tape=False,
+                )
             diagnostics.forward_residual.zero_()
             wp.launch(
                 _forward_row_residual,
@@ -5223,6 +5315,7 @@ class _StepBuffers:
         self.v_hat = zeros(dofs)
         self.qd_prescaled = zeros(dofs)
         self.velocity_limit_ratio = zeros(max(model.articulation_count, 1))
+        self.velocity_limit_dof = wp.zeros(max(model.articulation_count, 1), dtype=wp.int32, device=device)
         self.solve_tmp = zeros(dofs)
         self.v_gyro = zeros(dofs)
         self.gyro_iterates = zeros((max(solver._free_root_joint_count, 1), _GYRO_MAX_MICROSTEPS + 1), wp.vec3)
@@ -8763,6 +8856,7 @@ def _dense_velocity_limit_sweep(
     diag: wp.array2d[float],
     C: wp.array3d[float],
     rhs: wp.array2d[float],
+    releasable: int,
     impulses_in: wp.array2d[float],
     # outputs
     residuals: wp.array2d[float],
@@ -8771,6 +8865,7 @@ def _dense_velocity_limit_sweep(
     """dense_velocity_limit_phase: each violated side applies its overshoot correction, unrelaxed.
 
     The default stores only the latest correction; the step's impulse is their sum, which is what this keeps.
+    With ``releasable`` each row is projected onto ``lambda >= 0`` instead, as ``velocity_limit_mode="releasable"``.
     """
     world = wp.tid()
     m = row_count[world]
@@ -8788,13 +8883,16 @@ def _dense_velocity_limit_sweep(
             residuals[world, row] = w
             residual = residuals[world, row]
             impulse_out = impulses_in[world, row]
-            if diag[world, row] > 0.0 and residual < 0.0:
-                impulse_out = impulses_in[world, row] - residual / diag[world, row]
+            if diag[world, row] > 0.0:
+                if releasable != 0:
+                    impulse_out = wp.max(impulses_in[world, row] - residual / diag[world, row], 0.0)
+                elif residual < 0.0:
+                    impulse_out = impulses_in[world, row] - residual / diag[world, row]
             impulses_out[world, row] = impulse_out
 
 
-@wp.kernel
-def _prescale_joint_velocity_limits(
+@wp.kernel(enable_backward=False)
+def _limiting_velocity_limit_dof(
     articulation_start: wp.array[int],
     joint_type: wp.array[int],
     joint_child: wp.array[int],
@@ -8804,15 +8902,13 @@ def _prescale_joint_velocity_limits(
     body_flags: wp.array[wp.int32],
     joint_qd: wp.array[float],
     # outputs
-    ratio_out: wp.array[float],
-    joint_qd_out: wp.array[float],
+    limiting_dof: wp.array[int],
 ):
-    """prescale_joint_velocity_limits into a separate output, with the ratio stored before it is applied."""
+    """The DOF that sets prescale_joint_velocity_limits' ratio for each articulation, or -1 when none is limited."""
     art = wp.tid()
-    joint_start = articulation_start[art]
-    joint_end = articulation_start[art + 1]
-    ratio = float(1.0)
-    for j in range(joint_start, joint_end):
+    smallest = float(1.0)
+    limiting = int(-1)
+    for j in range(articulation_start[art], articulation_start[art + 1]):
         jtype = joint_type[j]
         if (body_flags[joint_child[j]] & BodyFlags.KINEMATIC) == 0 and (
             jtype == JointType.PRISMATIC or jtype == JointType.REVOLUTE or jtype == JointType.D6
@@ -8821,18 +8917,46 @@ def _prescale_joint_velocity_limits(
                 dof = joint_qd_start[j] + axis
                 limit = joint_velocity_limit[dof]
                 qd_abs = wp.abs(joint_qd[dof])
-                if limit > 0.0 and wp.isfinite(limit) and qd_abs > 0.0:
-                    ratio = wp.min(ratio, limit / qd_abs)
+                if limit > 0.0 and wp.isfinite(limit) and qd_abs > 0.0 and limit / qd_abs < smallest:
+                    smallest = limit / qd_abs
+                    limiting = dof
+    limiting_dof[art] = limiting
+
+
+@wp.kernel
+def _prescale_joint_velocity_limits(
+    articulation_start: wp.array[int],
+    joint_type: wp.array[int],
+    joint_child: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_velocity_limit: wp.array[float],
+    body_flags: wp.array[wp.int32],
+    limiting_dof: wp.array[int],
+    joint_qd: wp.array[float],
+    # outputs
+    ratio_out: wp.array[float],
+    joint_qd_out: wp.array[float],
+):
+    """prescale_joint_velocity_limits into a separate output, with the ratio stored before it is applied.
+
+    The ratio is formed from the limiting DOF alone: a minimum carried through a loop would credit its adjoint to
+    the last DOF the loop visited.
+    """
+    art = wp.tid()
+    ratio = float(1.0)
+    dof = limiting_dof[art]
+    if dof >= 0:
+        ratio = joint_velocity_limit[dof] / wp.abs(joint_qd[dof])
     ratio_out[art] = ratio
-    for j2 in range(joint_start, joint_end):
-        jtype2 = joint_type[j2]
-        scaled = (body_flags[joint_child[j2]] & BodyFlags.KINEMATIC) == 0 and (
-            jtype2 == JointType.PRISMATIC or jtype2 == JointType.REVOLUTE or jtype2 == JointType.D6
+    for j in range(articulation_start[art], articulation_start[art + 1]):
+        jtype = joint_type[j]
+        scaled = (body_flags[joint_child[j]] & BodyFlags.KINEMATIC) == 0 and (
+            jtype == JointType.PRISMATIC or jtype == JointType.REVOLUTE or jtype == JointType.D6
         )
-        for dof2 in range(joint_qd_start[j2], joint_qd_start[j2 + 1]):
+        for dof2 in range(joint_qd_start[j], joint_qd_start[j + 1]):
             value = joint_qd[dof2]
-            if scaled and ratio_out[art] < 1.0:
-                value = joint_qd[dof2] * ratio_out[art]
+            if scaled and ratio < 1.0:
+                value = joint_qd[dof2] * ratio
             joint_qd_out[dof2] = value
 
 
@@ -9740,6 +9864,36 @@ def _flag_unconverged_worlds(residual: wp.array[float], tolerance: float, flags:
 
 
 @wp.kernel(enable_backward=False)
+def _flag_velocity_limit_history(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    C: wp.array3d[float],
+    rhs: wp.array2d[float],
+    lam: wp.array2d[float],
+    velocity_floor: float,
+    flags: wp.array[int],
+):
+    """Set or clear VELOCITY_LIMIT_HISTORY: a velocity-limit row the implicit adjoint holds constant as stuck."""
+    world = wp.tid()
+    m = row_count[world]
+    stuck = int(0)
+    for i in range(m):
+        if (
+            row_type[world, i] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+            and C[world, i, i] * lam[world, i] > velocity_floor
+        ):
+            w = rhs[world, i]
+            for j in range(m):
+                w += C[world, i, j] * lam[world, j]
+            if w > VELOCITY_LIMIT_HELD_TOLERANCE * (wp.abs(rhs[world, i]) + C[world, i, i] * lam[world, i]):
+                stuck = 1
+    bits = flags[world] - (flags[world] & _VELOCITY_LIMIT_HISTORY)
+    if stuck != 0:
+        bits = bits | _VELOCITY_LIMIT_HISTORY
+    flags[world] = bits
+
+
+@wp.kernel(enable_backward=False)
 def _adopt_refined_impulses(
     row_count: wp.array[int], flags: wp.array[int], refined: wp.array2d[float], impulses: wp.array2d[float]
 ):
@@ -9869,6 +10023,41 @@ def _solve_velocity_limit_impulses(
 
 
 @wp.kernel(enable_backward=False)
+def _undo_free_root_damping(
+    free_root_joint_indices: wp.array[int],
+    joint_qd_start: wp.array[int],
+    kinematic_joint_mask: wp.array[int],
+    joint_child: wp.array[int],
+    body_angular_damping: wp.array[float],
+    body_linear_damping: wp.array[float],
+    dt: float,
+    partial_qd: wp.array[float],
+    joint_qd: wp.array[float],
+):
+    """Divide each active free root's velocity by the decay the integrator applied after the solve.
+
+    A root damped to rest keeps ``partial_qd``, so its velocity-limit rows take no impulse.
+    """
+    root_index = wp.tid()
+    joint = free_root_joint_indices[root_index]
+    if kinematic_joint_mask[joint] != 0:
+        return
+    d = joint_qd_start[joint]
+    child = joint_child[joint]
+    linear_scale = wp.max(1.0 - body_linear_damping[child] * dt, 0.0)
+    angular_scale = wp.max(1.0 - body_angular_damping[child] * dt, 0.0)
+    for i in range(3):
+        if linear_scale > 0.0:
+            joint_qd[d + i] = joint_qd[d + i] / linear_scale
+        else:
+            joint_qd[d + i] = partial_qd[d + i]
+        if angular_scale > 0.0:
+            joint_qd[d + 3 + i] = joint_qd[d + 3 + i] / angular_scale
+        else:
+            joint_qd[d + 3 + i] = partial_qd[d + 3 + i]
+
+
+@wp.kernel(enable_backward=False)
 def _velocity_limit_row_change_ordered(
     world_group_start: wp.array[int],
     world_groups: wp.array[int],
@@ -9893,6 +10082,55 @@ def _velocity_limit_row_change_ordered(
         for d in range(n_dofs):
             value += J_group[idx, row, d] * (forward_qd[start + d] - partial_qd[start + d])
     change[world, row] = change[world, row] + value
+
+
+@wp.kernel(enable_backward=False)
+def _pair_opposed_velocity_limit_rows(
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    n_dofs: int,
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    J_group: wp.array3d[float],
+    partner: wp.array2d[int],
+):
+    """Pair each velocity-limit row with the later row of the same articulation whose Jacobian is exactly its
+    negative, the two sides of one limit; ``partner`` holds the other row plus one, zero for none."""
+    idx, row = wp.tid()
+    world = art_to_world[group_to_art[idx]]
+    if world < 0:
+        return
+    m = row_count[world]
+    if row >= m or row_type[world, row] != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+        return
+    nonzero = int(0)
+    for d in range(n_dofs):
+        if J_group[idx, row, d] != 0.0:
+            nonzero = 1
+    if nonzero == 0:
+        return
+    for other in range(row + 1, m):
+        if row_type[world, other] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+            opposed = int(1)
+            for d in range(n_dofs):
+                if J_group[idx, other, d] != -J_group[idx, row, d]:
+                    opposed = 0
+            if opposed != 0:
+                partner[world, row] = other + 1
+                partner[world, other] = row + 1
+                return
+
+
+@wp.kernel(enable_backward=False)
+def _keep_net_velocity_limit_impulses(row_count: wp.array[int], partner: wp.array2d[int], impulses: wp.array2d[float]):
+    """Subtract the common part of each opposed pair's impulses, which leaves their net impulse unchanged."""
+    world, row = wp.tid()
+    other = partner[world, row] - 1
+    if row >= row_count[world] or other <= row:
+        return
+    shared = wp.max(wp.min(impulses[world, row], impulses[world, other]), 0.0)
+    impulses[world, row] = impulses[world, row] - shared
+    impulses[world, other] = impulses[world, other] - shared
 
 
 def _crba_gathers(body: np.ndarray, dofs: np.ndarray, art_dof_start: np.ndarray, body_count: int, device):
