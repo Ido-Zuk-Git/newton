@@ -85,9 +85,10 @@ def _arm_model(device, worlds=2):
     return builder.finalize(device=device)
 
 
-def _rollout(model, *, statistics, steps=6, **solver_options):
-    """Step a solver and return (solver, body_q history)."""
+def _rollout(model, *, statistics, steps=6, kernel=None, **solver_options):
+    """Step a solver and return (solver, body_q history); ``kernel`` adds kernel overrides."""
     overrides = {"sweep_statistics": statistics} if statistics else {}
+    overrides.update(kernel or {})
     with warnings.catch_warnings(), kernel_overrides(overrides):
         warnings.filterwarnings("ignore", category=NewtonWarning)
         solver = SolverSteel(
@@ -281,7 +282,7 @@ def test_general_sweep_records_without_changing_the_solve(test, device):
                 "iterations": 8,
                 "articulated_contact_response": "immediate",
                 "nesterov_momentum": nesterov,
-                "general_sweep_worlds_per_warp": 1,
+                "kernel": {"general_sweep_worlds_per_warp": 1},
             }
             solver, with_stats = _rollout(model, statistics=True, steps=10, **options)
             _, without = _rollout(model, statistics=False, steps=10, **options)
