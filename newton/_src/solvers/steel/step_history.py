@@ -205,7 +205,7 @@ class StepHistory:
         if patches is not None:
             if patches._vmm_enabled:
                 _clear_grown_patch_rows(patches, self._field("friction_patches.previous.valid").saved_rows)
-            # Rows past the saved contact count may hold the discarded steps' patches; the next build clears them.
+            # Rows mapped after the save hold the discarded steps' bytes; the next build resets their keys and flags.
             patches._clean_from.fill_(patches._active_capacity)
         self._solver()._buffer_index = self._buffer_index
 
