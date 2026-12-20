@@ -33,6 +33,7 @@ from newton._src.solvers.steel.solver_steel import _get_joint_limit_warp_kernel,
 from newton.solvers import SolverBase, SolverSteel
 from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.steel._fixtures import (
+    IGNORED_JOINT_FRICTION_WARNING,
     IGNORED_JOINT_LIMITS_WARNING,
     _build_four_bar,
     _trajectory,
@@ -420,6 +421,109 @@ def test_ignored_limits_warning_counts_only_simulated_dynamic_dofs(test, device)
     root_view = solver.view("root")
     test.assertFalse(bool(root_view.joint_enabled.numpy()[hinge]))
     np.testing.assert_array_equal(root_view.coupling_disabled_joints.numpy(), [hinge])
+
+
+def _ignored_friction_warnings(**options) -> tuple[list[warnings.WarningMessage], object]:
+    """Construct ``SolverSteel(**options)`` and return its ignored-joint-friction warnings and the solver."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver = SolverSteel(**options)
+    return [w for w in caught if IGNORED_JOINT_FRICTION_WARNING in str(w.message)], solver
+
+
+def test_disabled_joint_friction_warns_at_construction(test, device):
+    """Warn once per default construction, counting each tree DOF with positive friction; explicit options are silent."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(builder)
+    parent, joints = -1, []
+    for kind, friction in (("revolute", 0.5), ("revolute", 0.0), ("prismatic", 0.1)):
+        link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+        add = builder.add_joint_revolute if kind == "revolute" else builder.add_joint_prismatic
+        joints.append(add(parent, link, axis=newton.Axis.Z, friction=friction))
+        parent = link
+    link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+    joints.append(
+        builder.add_joint_d6(
+            parent,
+            link,
+            angular_axes=[
+                newton.ModelBuilder.JointDofConfig(axis=newton.Axis.X, friction=0.3),
+                newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Y),
+            ],
+        )
+    )
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    test.assertEqual(model.joint_dof_count, 5)
+
+    ignored, solver = _ignored_friction_warnings(model=model, enable_joint_limits=False)
+    test.assertEqual(len(ignored), 1, [str(w.message) for w in ignored])
+    test.assertIs(ignored[0].category, newton.NewtonWarning)
+    test.assertIn("of 3 joint DOF(s)", str(ignored[0].message))
+    test.assertIn("enable_joint_friction=True", str(ignored[0].message))
+    test.assertIn("enable_joint_friction=False", str(ignored[0].message))
+    test.assertEqual(ignored[0].filename, __file__)
+    test.assertIs(solver.enable_joint_friction, False)
+
+    # Friction rows require CUDA, so enable_joint_friction=True is checked only there.
+    for enabled in (False, True) if device.is_cuda else (False,):
+        with test.subTest(enable_joint_friction=enabled):
+            ignored, solver = _ignored_friction_warnings(
+                model=model, enable_joint_limits=False, enable_joint_friction=enabled
+            )
+            test.assertFalse(ignored)
+            test.assertIs(solver.enable_joint_friction, enabled)
+
+    # A load coefficient alone is ignored friction too.
+    model.joint_friction.zero_()
+    model.steel.joint_friction_load_coefficient.fill_(0.2)
+    ignored, _ = _ignored_friction_warnings(model=model, enable_joint_limits=False)
+    test.assertEqual(len(ignored), 1)
+    test.assertIn("of 5 joint DOF(s)", str(ignored[0].message))
+
+    # The builder's default joint friction is zero, so a model that never sets it is silent.
+    ignored, _ = _ignored_friction_warnings(model=_build_default_limit_chain(device, 3), enable_joint_limits=False)
+    test.assertFalse(ignored)
+
+
+def test_ignored_friction_warning_counts_only_simulated_dynamic_dofs(test, device):
+    """Leave kinematic DOFs and joints another coupled entry simulates out of the ignored-friction warning."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    builder.add_shape_box(root, hx=0.1, hy=0.1, hz=0.1)
+    builder.add_shape_box(child, hx=0.1, hy=0.1, hz=0.1)
+    free = builder.add_joint_free(root)
+    hinge = builder.add_joint_revolute(root, child, axis=newton.Axis.Z, friction=0.5)
+    builder.add_articulation([free, hinge])
+    kinematic = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), is_kinematic=True)
+    pin = builder.add_joint_revolute(-1, kinematic, axis=newton.Axis.Z, friction=0.5)
+    builder.add_articulation([pin])
+    model = builder.finalize(device=device)
+
+    ignored, _ = _ignored_friction_warnings(model=model)
+    test.assertEqual(len(ignored), 1, [str(w.message) for w in ignored])
+    test.assertIn("of 1 joint DOF(s)", str(ignored[0].message))
+
+    # The entry that owns the hinge sets the option; the other entry still holds the hinge, disabled.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(
+                    name="root", solver=SolverSteel, bodies=[root, kinematic], joints=[free, pin], shapes=[0, 1]
+                ),
+                SolverCoupled.Entry(
+                    name="hinge",
+                    solver=lambda view: SolverSteel(view, enable_joint_friction=False),
+                    bodies=[child],
+                    joints=[hinge],
+                ),
+            ],
+        )
+    test.assertFalse([str(w.message) for w in caught if IGNORED_JOINT_FRICTION_WARNING in str(w.message)])
+    np.testing.assert_array_equal(solver.view("root").coupling_disabled_joints.numpy(), [hinge])
 
 
 def _build_default_limit_chain(device, count: int, limit: float | None = None):
@@ -895,6 +999,11 @@ for _name, _func in (
     (
         "test_ignored_limits_warning_counts_only_simulated_dynamic_dofs",
         test_ignored_limits_warning_counts_only_simulated_dynamic_dofs,
+    ),
+    ("test_disabled_joint_friction_warns_at_construction", test_disabled_joint_friction_warns_at_construction),
+    (
+        "test_ignored_friction_warning_counts_only_simulated_dynamic_dofs",
+        test_ignored_friction_warning_counts_only_simulated_dynamic_dofs,
     ),
 ):
     add_function_test(TestSteelJointLimitActivationGap, _name, _func, devices=all_devices)
@@ -2849,6 +2958,48 @@ class TestSteelJointFriction(unittest.TestCase):
                     self.assertAlmostEqual(z, 0.0, delta=1.0e-5)
                 self.assertLess(abs(float(states[0].joint_qd.numpy()[0])), 1.0e-3)
 
+    def test_pinched_parent_holds_its_slider(self):
+        """Hold a slider whose parent two regularized contacts pinch, and slide it above breakaway at its speed."""
+        # Worlds: friction far above the load (two of them), and an effort past the friction against damping.
+        frictions, efforts, damping = (0.5, 5.0, 0.5), (0.0, 0.0, 0.6), 0.5
+        # Position-driven jaws engage the pinch blocks, which solve the grasp's contacts after each sweep.
+        cases = [
+            ("fixed", {}),
+            ("fixed", {"row_schedule": "phased"}),
+            ("fixed", {"articulated_contact_response": "propagation"}),
+            ("driven", {"pinch_blocks": True}),
+            ("driven", {"pinch_blocks": True, "row_schedule": "phased"}),
+            ("driven", {"pinch_blocks": True, "articulated_contact_response": "propagation"}),
+        ]
+        for jaws, route in cases:
+            with self.subTest(jaws=jaws, **route):
+                model = _pinched_slider_model(frictions, damping=damping, driven_jaws=jaws == "driven")
+                slides = np.arange(len(frictions)) * (model.joint_dof_count // len(frictions)) + 6
+                coords = np.arange(len(frictions)) * (model.joint_coord_count // len(frictions)) + 7
+                pipeline = newton.CollisionPipeline(model, broad_phase="nxn", include_static_kinematic_pairs=False)
+                contacts = pipeline.contacts()
+                solver = _friction_solver(model, contact_regularization=0.01, **route)
+                states, control = [model.state(), model.state()], model.control()
+                joint_f = control.joint_f.numpy()
+                joint_f[slides] = efforts
+                control.joint_f.assign(joint_f)
+                newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+                q = [states[0].joint_q.numpy()[coords]]
+                for step in range(200):
+                    pipeline.collide(states[0], contacts)
+                    solver.step(states[0], states[1], control, contacts, 0.001)
+                    states.reverse()
+                    if step in (99, 199):
+                        q.append(states[0].joint_q.numpy()[coords])
+                if route.get("pinch_blocks"):
+                    block = solver._immediate_block or solver._propagation_block
+                    self.assertEqual(int(block.any_block.numpy()[0]), 1)
+                np.testing.assert_allclose(q[2][:2] - q[0][:2], 0.0, atol=1.0e-7)
+                np.testing.assert_allclose(states[0].joint_qd.numpy()[slides[:2]], 0.0, atol=1.0e-5)
+                # The jittering sleeve moves the slider's speed by about 1 %; its mean over the last 100 ms is steadier.
+                speed = float(q[2][2] - q[1][2]) / 0.1
+                self.assertAlmostEqual(speed, (efforts[2] - frictions[2]) / damping, delta=4.0e-3)
+
     def test_heterogeneous_worlds_match_isolated_worlds(self):
         """Solve per-world friction rows in worlds with different DOF counts and coefficients."""
         single = _single_dof_model("revolute")
@@ -3657,6 +3808,55 @@ def _vertical_slider_model(*, mass, half, friction):
     return builder.finalize()
 
 
+def _pinched_slider_model(frictions, *, damping, driven_jaws=False):
+    """A free sleeve held up by two jaws that overlap it, with a contact-free tray on a slider along +x.
+
+    The jaws are kinematic bodies, or with ``driven_jaws`` 1 kg links that position drives push into the sleeve."""
+    builder = newton.ModelBuilder()
+    massless = newton.ModelBuilder.ShapeConfig(density=0.0)
+    for friction in frictions:
+        world = newton.ModelBuilder()
+        sleeve = world.add_link(mass=0.004, inertia=wp.mat33(np.diag([8.0e-7, 1.0e-6, 1.4e-6])))
+        tray = world.add_link(
+            com=wp.vec3(0.0007, 0.0, 0.0047), mass=0.008, inertia=wp.mat33(np.diag([9.0e-7, 1.9e-6, 2.6e-6]))
+        )
+        root = world.add_joint_free(sleeve)
+        start = world.joint_q_start[root]
+        world.joint_q[start : start + 7] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        world.add_shape_box(sleeve, hx=0.026, hy=0.018, hz=0.008, cfg=massless)
+        slide = world.add_joint_prismatic(
+            sleeve,
+            tray,
+            axis=(1.0, 0.0, 0.0),
+            friction=friction,
+            armature=0.0,
+            target_kd=damping,
+            actuator_mode=newton.JointTargetMode.VELOCITY,
+        )
+        world.add_articulation([root, slide])
+        for side in (-1.0, 1.0):
+            # Each jaw overlaps the sleeve by 0.3 mm (a driven jaw starts at contact).
+            if driven_jaws:
+                jaw = world.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+                joint = world.add_joint_prismatic(
+                    -1,
+                    jaw,
+                    parent_xform=wp.transform((0.0, side * 0.022, 1.0), wp.quat_identity()),
+                    axis=(0.0, 1.0, 0.0),
+                    target_q=-side * 3.0e-4,
+                    target_ke=2.0e4,
+                    target_kd=200.0,
+                    actuator_mode=newton.JointTargetMode.POSITION_VELOCITY,
+                )
+                world.add_articulation([joint])
+            else:
+                pose = wp.transform((0.0, side * 0.0217, 1.0), wp.quat_identity())
+                jaw = world.add_body(xform=pose, mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3), is_kinematic=True)
+            world.add_shape_box(jaw, hx=0.008, hy=0.004, hz=0.006, cfg=massless)
+        builder.add_world(world)
+    return builder.finalize()
+
+
 def _pendulum_model(*, friction, mass=1.0, offset=0.3, inertia=0.01, fixed_base=False):
     """Hinge about +y with the center of mass on the link's +x axis, optionally below a fixed base link."""
     builder = newton.ModelBuilder()
@@ -3911,7 +4111,32 @@ def test_distance_joint_max_holds_a_falling_weight(test, device):
             test.assertLess(distances.max(), 0.4 + 1.0e-3)
             test.assertGreater(distances.max(), 0.4 - 1.0e-3)
     # Joint limits are opt-in for DISTANCE joints as for every other joint.
-    test.assertGreater(_tether_distances(model, body, 240)[-1], 1.0)
+    with test.assertWarnsRegex(newton.NewtonWarning, IGNORED_JOINT_LIMITS_WARNING):
+        test.assertGreater(_tether_distances(model, body, 240)[-1], 1.0)
+
+
+def test_ignored_limits_warning_counts_root_distance_bounds(test, device):
+    """Count a root DISTANCE joint whose bounds ``enable_joint_limits=True`` enforces in the ignored-limits warning."""
+    for lower, upper, kinematic, count in (
+        (0.1, 1.0, False, 1),
+        (-1.0, 0.0, False, 1),
+        (0.1, -1.0, False, 1),
+        (-1.0, -1.0, False, 0),
+        (0.0, MAXVAL, False, 0),
+        (0.1, 1.0, True, 0),
+    ):
+        with test.subTest(lower=lower, upper=upper, kinematic=kinematic):
+            builder = _tether_builder(start=(0.3, 0.0, 1.0), lower=lower, upper=upper, gravity=False)
+            if kinematic:
+                builder.body_flags[0] = int(BodyFlags.KINEMATIC)
+            model = builder.finalize(device=device)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                SolverSteel(model)
+            ignored = [str(w.message) for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]
+            test.assertEqual(len(ignored), min(count, 1), ignored)
+            if count:
+                test.assertIn(f"of {count} joint DOF(s)", ignored[0])
 
 
 def test_distance_joint_min_holds_an_approaching_weight(test, device):
@@ -4479,6 +4704,10 @@ class TestSteelDistanceJointLimits(unittest.TestCase):
 
 for _name, _func in (
     ("test_distance_joint_max_holds_a_falling_weight", test_distance_joint_max_holds_a_falling_weight),
+    (
+        "test_ignored_limits_warning_counts_root_distance_bounds",
+        test_ignored_limits_warning_counts_root_distance_bounds,
+    ),
     ("test_distance_joint_min_holds_an_approaching_weight", test_distance_joint_min_holds_an_approaching_weight),
     ("test_taut_distance_joint_swings_like_a_pendulum", test_taut_distance_joint_swings_like_a_pendulum),
     ("test_distance_joint_below_a_link_is_rejected", test_distance_joint_below_a_link_is_rejected),

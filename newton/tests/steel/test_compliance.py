@@ -1395,8 +1395,10 @@ def test_colored_mixed_routes_match_immediate(test, device):
             traces[response] = trace
         with test.subTest(nesterov_momentum=momentum):
             if momentum is None:
-                # Only immediate runs momentum's roundoff correction, so the routes part by rounding that accumulates
-                # with the step count (1.2e-6 after 60 steps on an RTX 4090); a route mismatch grows much faster.
+                # Only immediate runs momentum's roundoff correction, so the routes part by rounding, in the velocities
+                # (the poses stay within 1.5e-8 over these 60 steps). The gap grows in jumps with the step count: on an
+                # RTX 4090 it is 1.2e-6 from step 54, 1.8e-6 from step 186, 2.4e-6 at 400 and 2.7e-5 at 421. A route
+                # mismatch grows much faster.
                 gap = np.abs(traces["colored"] - traces["immediate"]).max(axis=1)
                 bound = 1.0e-6 + 1.0e-7 * np.arange(1, len(gap) + 1)
                 test.assertTrue(
